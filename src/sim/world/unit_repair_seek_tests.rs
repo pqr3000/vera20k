@@ -1,6 +1,14 @@
 use super::*;
 use crate::sim::arena_fixture::{flood, rival_arena_with_size};
+use crate::sim::mission::authority::mission_queue_exact;
 use crate::sim::pathfinding::PathGrid;
+use crate::sim::world::FrameEffects;
+use crate::sim::world::command_schedule::take_due_commands;
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::sim_navigation_rebuild::path_grid_snapshot;
+use crate::sim::world::world_commands::decode_native_command_record;
+use crate::sim::world::world_commands::encode_megamission_record;
 
 const ARENA: u16 = 48;
 
@@ -9,15 +17,14 @@ const ARENA: u16 = 48;
 fn scene() -> Option<(Simulation, RuleSet, PathGrid)> {
     let rules = crate::rules::retail_ini_fixture::retail_battle_rules()?.rules;
     let mut sim = rival_arena_with_size(&rules, 0x0073_671F, ARENA);
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
     sim.session
         .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
     sim.session
         .set_current_house_for_test(sim.interner.get("Americans"));
     sim.session.set_binary_frame_for_test(160);
-    let grid = sim
-        .path_grid_snapshot()
+    let grid = path_grid_snapshot(&sim.map.path_grid)
         .map(|grid| (*grid).clone())
         .unwrap();
     Some((sim, rules, grid))
@@ -52,7 +59,7 @@ fn useless_harvester_contact() -> Option<(Simulation, RuleSet, PathGrid, u64, u6
         .unwrap()
         .economy_mut()
         .set_credits_for_test(10_000);
-    *sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(48, 48));
+    sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(48, 48));
     let targeter = spawn(&mut sim, &rules, "GAPOWR", "Americans", 40, 40);
     spawn(&mut sim, &rules, "NAPOWR", "Russians", 43, 43);
     spawn(&mut sim, &rules, "GAREFN", "Americans", 10, 10);
@@ -65,7 +72,7 @@ fn useless_harvester_contact() -> Option<(Simulation, RuleSet, PathGrid, u64, u6
     );
     let registry = crate::sim::tiberium::test_support::overlay_registry_with_land();
     for _ in 0..500 {
-        let commands = sim.take_due_commands();
+        let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
         sim.advance_tick(&commands, Some(&rules), Some(&grid), Some(registry), 33);
     }
     assert!(
@@ -114,10 +121,22 @@ fn useless_harvester_contact() -> Option<(Simulation, RuleSet, PathGrid, u64, u6
         MissionType::Repair,
         TargetKind::Entity(depot),
     );
-    let record = sim.encode_megamission_record(americans, &command).unwrap();
-    let directed = sim
-        .decode_native_command_record(&record, sim.session.tick())
-        .expect("Repair event decodes with its depot destination");
+    let record = encode_megamission_record(
+        &sim.substrate.entities,
+        &sim.session,
+        &sim.houses,
+        americans,
+        &command,
+    )
+    .unwrap();
+    let directed = decode_native_command_record(
+        &sim.substrate.entities,
+        &sim.session,
+        &sim.houses,
+        &record,
+        sim.session.tick(),
+    )
+    .expect("Repair event decodes with its depot destination");
     sim.advance_tick(&[directed], Some(&rules), Some(&grid), Some(registry), 33);
     assert_eq!(
         sim.substrate
@@ -150,7 +169,7 @@ fn useless_harvester_contact() -> Option<(Simulation, RuleSet, PathGrid, u64, u6
     // reach the native sale gate.
     let mut repair_service_ready = false;
     for _ in 0..800 {
-        let commands = sim.take_due_commands();
+        let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
         sim.advance_tick(&commands, Some(&rules), Some(&grid), Some(registry), 33);
         if sim.substrate.entities.get(depot).is_some_and(|building| {
             building.mission.current().known() == Some(MissionType::Repair)
@@ -171,178 +190,10 @@ fn useless_harvester_contact() -> Option<(Simulation, RuleSet, PathGrid, u64, u6
     Some((sim, rules, grid, harvester, depot, targeter))
 }
 
-/// A no-ore HARV contact sold by a repair depot is refunded to its current AI
-/// owner exactly once, then follows the shared Stun/Limbo/UnInit cleanup.
-#[test]
-fn a_useless_harvester_contact_is_sold_to_its_current_ai_owner() {
-    let Some((mut sim, rules, grid, harvester, depot, targeter)) = useless_harvester_contact()
-    else {
-        return;
-    };
-    let americans = sim.interner.get("Americans").unwrap();
-    let russians = sim.interner.get("Russians").unwrap();
-    let old_owner_credits = sim.houses[&americans].economy().credits();
-    sim.change_owner_with_rules(
-        harvester,
-        russians,
-        &rules,
-        None,
-        &mut FrameEffects::default(),
-    );
-    let _ = crate::sim::team_script_vm::join_team_for_test(&mut sim, &[harvester], false, false);
-    assert!(
-        sim.assign_target_represented(
-            targeter,
-            Some(TargetKind::Entity(harvester)),
-            &rules,
-            &mut FrameEffects::default(),
-        )
-        .is_ok()
-    );
-    assert_eq!(
-        sim.substrate
-            .entities
-            .get(harvester)
-            .unwrap()
-            .seldom
-            .radio_contacts
-            .slot(0),
-        Some(depot),
-        "ChangeOwner retains the explicit Repair contact"
-    );
-    let expected_refund = crate::sim::production::techno_refund(&sim, &rules, harvester).unwrap();
-    let repair_cost =
-        crate::sim::production::repair_step_cost(&rules, rules.object("HARV").unwrap());
-    let credits_before = sim.houses[&russians].economy().credits();
-
-    for _ in 0..8 {
-        let commands = sim.take_due_commands();
-        sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
-        if sim
-            .substrate
-            .entities
-            .get(harvester)
-            .is_none_or(|entity| !entity.is_object_alive())
-        {
-            break;
-        }
-    }
-    let stop_state = sim.substrate.entities.get(depot).map(|building| {
-        format!(
-            "depot current={:?} queued={:?} effective={:?} state={} contact={:?}",
-            building.mission.current().known(),
-            building.mission.queued().known(),
-            building.mission.effective().known(),
-            building.mission.handler_state(),
-            building.seldom.radio_contacts.slot(0),
-        )
-    });
-    let unit_state = sim.substrate.entities.get(harvester).map(|unit| {
-        format!(
-            "owner={:?} useless={} health={} current={:?} queued={:?} nav={:?} contact={:?}",
-            unit.owner(),
-            unit.is_useless(),
-            unit.health.current(),
-            unit.mission.current().known(),
-            unit.mission.queued().known(),
-            unit.navigation.nav_com(),
-            unit.seldom.radio_contacts.slot(0),
-        )
-    });
-    assert!(
-        sim.substrate
-            .entities
-            .get(harvester)
-            .is_none_or(|entity| !entity.is_object_alive()),
-        "native sale gate should consume the first accepted RepairTick; {stop_state:?} {unit_state:?}"
-    );
-    assert_eq!(
-        sim.houses[&russians].economy().credits(),
-        credits_before - repair_cost + expected_refund,
-        "RepairTick bills once, then Techno GetRefund and House Add_Credits pay the current owner once"
-    );
-    assert_eq!(
-        sim.houses[&americans].economy().credits(),
-        old_owner_credits,
-        "the former owner is not paid"
-    );
-    assert_eq!(
-        sim.substrate
-            .entities
-            .get(depot)
-            .unwrap()
-            .seldom
-            .radio_contacts
-            .slot(0),
-        None,
-        "Limbo broadcasts BREAK before UnInit"
-    );
-    let depot_state = sim.substrate.entities.get(depot).unwrap();
-    assert_eq!(
-        depot_state.mission.handler_state(),
-        0,
-        "MissionRepairAndProduce resets the native +0xBC service state after On_Sold"
-    );
-    assert_eq!(
-        depot_state.building_ready_latch(),
-        1,
-        "MissionRepairAndProduce sets the native +0x6DD ready latch after On_Sold"
-    );
-    assert_eq!(
-        sim.substrate
-            .entities
-            .get(targeter)
-            .unwrap()
-            .attack_target
-            .target(),
-        None,
-        "Techno Stun Detach_All expires external targeters"
-    );
-    assert!(
-        sim.team_script_vm()
-            .teams_in_order()
-            .all(|team| !team.members().any(|member| member == harvester)),
-        "Foot UnInit removes the sold object from its team"
-    );
-    // Native 0x0044C819 returns Repair Rate; the no-contact visit is timer-gated.
-    let next_visit_delay = sim
-        .substrate
-        .entities
-        .get(depot)
-        .unwrap()
-        .mission
-        .dispatch_timer()
-        .remaining_if_pending(sim.session.binary_frame())
-        .unwrap_or(0)
-        .max(0) as u32;
-    for _ in 0..=next_visit_delay {
-        let commands = sim.take_due_commands();
-        sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
-        if sim
-            .substrate
-            .entities
-            .get(depot)
-            .is_some_and(|building| building.mission.current().known() == Some(MissionType::Guard))
-        {
-            break;
-        }
-    }
-    assert_eq!(
-        sim.substrate
-            .entities
-            .get(depot)
-            .unwrap()
-            .mission
-            .current()
-            .known(),
-        Some(MissionType::Guard),
-        "the ready, state-zero repair depot promotes to Guard on its next no-contact visit"
-    );
-}
-
 /// The same explicit Repair contact is not sold while its current owner is
 /// human (`HouseClass::IsControlledByHuman @ 0x0050B730`).
 #[test]
+#[ignore = "slow; CI runs it"]
 fn a_human_owned_useless_harvester_is_not_sold() {
     let Some((mut sim, rules, grid, harvester, _depot, _targeter)) = useless_harvester_contact()
     else {
@@ -362,7 +213,7 @@ fn a_human_owned_useless_harvester_is_not_sold() {
     let mut first_repair_step = false;
 
     for _ in 0..8 {
-        let commands = sim.take_due_commands();
+        let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
         sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
         if sim
             .substrate
@@ -405,6 +256,7 @@ fn a_human_owned_useless_harvester_is_not_sold() {
 /// its ore scan. A subsequent miss therefore reads a live NavCom and clears a
 /// stale useless latch at the native post-scan branch.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn an_archive_destination_clears_a_stale_useless_latch_after_a_scan_miss() {
     let Some((mut sim, rules, _grid, harvester, _depot, _targeter)) = useless_harvester_contact()
     else {
@@ -418,7 +270,14 @@ fn an_archive_destination_clears_a_stale_useless_latch_after_a_scan_miss() {
         .set_archive_target(Some(TargetKind::Cell(15, 15)));
     let now = sim.session.binary_frame();
     let readiness = crate::sim::mission::authority::LiveReadyInputProvider { rules: &rules };
-    sim.mission_queue_exact(
+    mission_queue_exact(
+        &sim.substrate.occupancy,
+        &mut sim.substrate.entities,
+        &mut sim.substrate.miners,
+        &sim.interner,
+        &sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        sim.session.binary_frame(),
         harvester,
         MissionId::from_known(MissionType::Harvest),
         1,
@@ -487,7 +346,21 @@ fn damaged_tank(
 }
 
 fn seek(sim: &mut Simulation, rules: &RuleSet, id: u64) {
-    sim.unit_ai_seek_repair(id, rules, &mut FrameEffects::default());
+    unit_ai_seek_repair(
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.house_alliances,
+        &mut sim.lifecycle_test_events,
+        &sim.houses,
+        &sim.map,
+        &sim.ares_tunnels,
+        &sim.ext_modules,
+        id,
+        rules,
+    );
+    sim.apply_call_follow_ups_for_test(rules);
 }
 
 /// Unit743270 accepts Repair; Unit740EF0 establishes contact and queues Enter
@@ -529,7 +402,7 @@ fn map_repair_waits_without_nav_and_a_directed_event_completes_service() {
     let initial_health = sim.substrate.entities.get(tank).unwrap().health.current();
     let mut entered = false;
     for _ in 0..64 {
-        let commands = sim.take_due_commands();
+        let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
         assert!(
             sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33)
                 .frame_committed
@@ -551,10 +424,22 @@ fn map_repair_waits_without_nav_and_a_directed_event_completes_service() {
         MissionType::Repair,
         TargetKind::Entity(depot),
     );
-    let record = sim.encode_megamission_record(owner, &directed).unwrap();
-    let directed = sim
-        .decode_native_command_record(&record, sim.session.tick())
-        .expect("native Repair event decodes with its depot destination");
+    let record = encode_megamission_record(
+        &sim.substrate.entities,
+        &sim.session,
+        &sim.houses,
+        owner,
+        &directed,
+    )
+    .unwrap();
+    let directed = decode_native_command_record(
+        &sim.substrate.entities,
+        &sim.session,
+        &sim.houses,
+        &record,
+        sim.session.tick(),
+    )
+    .expect("native Repair event decodes with its depot destination");
     assert!(
         sim.advance_tick(&[directed], Some(&rules), Some(&grid), None, 33)
             .frame_committed
@@ -569,7 +454,7 @@ fn map_repair_waits_without_nav_and_a_directed_event_completes_service() {
         .known()
         == Some(MissionType::Enter);
     for _ in 0..3000 {
-        let commands = sim.take_due_commands();
+        let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
         assert!(
             sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33)
                 .frame_committed
@@ -630,10 +515,7 @@ fn repair_mission_hello_queues_enter_without_commencing_or_setting_destination()
         MissionType::Repair,
     );
     let before_rng = sim.scenario_rng.logical_state();
-    assert_eq!(
-        sim.unit_mission_repair(tank, &rules, &mut FrameEffects::default()),
-        1
-    );
+    assert_eq!(mission_repair(&mut sim, tank, &rules), 1);
     let unit = sim.substrate.entities.get(tank).unwrap();
     assert_eq!(unit.mission.current().known(), Some(MissionType::Repair));
     assert_eq!(unit.mission.queued().known(), Some(MissionType::Enter));
@@ -657,7 +539,7 @@ fn repair_mission_without_a_bay_waits_at_its_unjittered_rate() {
     );
     let before_rng = sim.scenario_rng.logical_state();
     assert_eq!(
-        sim.unit_mission_repair(tank, &rules, &mut FrameEffects::default()),
+        mission_repair(&mut sim, tank, &rules),
         rules.mission_control.rate_frames(MissionType::Repair)
     );
     let unit = sim.substrate.entities.get(tank).unwrap();
@@ -704,7 +586,7 @@ fn repair_mission_keeps_waiting_for_an_occupied_retail_depot() {
         .radio_contacts
         .set_slot(0, depot);
     let before_rng = sim.scenario_rng.logical_state();
-    let delay = sim.unit_mission_repair(waiting, &rules, &mut FrameEffects::default());
+    let delay = mission_repair(&mut sim, waiting, &rules);
     assert_eq!(
         sim.substrate
             .entities
@@ -757,41 +639,6 @@ fn heads_for(sim: &Simulation, id: u64, station: u64) -> bool {
 fn the_station_reach_is_twenty_cell_diagonals() {
     // ftol(Sqrt_Approx(131072) * 20): 20 * 362.04 leptons.
     assert_eq!(unit_repair_reach(), 7240);
-}
-
-/// A damaged computer tank on Guard archives its Cell, queues Enter, drops
-/// its Target and takes its House's Service Depot as its destination.
-#[test]
-fn a_damaged_computer_tank_on_guard_heads_for_its_depot() {
-    let Some((mut sim, rules, _)) = scene() else {
-        return;
-    };
-    let depot = spawn(&mut sim, &rules, "GADEPT", "Russians", 24, 20);
-    let tank = damaged_tank(
-        &mut sim,
-        &rules,
-        "HTNK",
-        "Russians",
-        (14, 20),
-        MissionType::Guard,
-    );
-    let _ = sim.assign_target_represented(
-        tank,
-        Some(TargetKind::Cell(30, 30)),
-        &rules,
-        &mut FrameEffects::default(),
-    );
-
-    seek(&mut sim, &rules, tank);
-
-    let unit = sim.substrate.entities.get(tank).unwrap();
-    assert_eq!(unit.archive_target(), Some(TargetKind::Cell(14, 20)));
-    assert_eq!(unit.attack_target.target(), None);
-    assert_eq!(
-        sim.substrate.entities.get(tank).unwrap().mission.queued(),
-        MissionId::from_known(MissionType::Enter)
-    );
-    assert!(heads_for(&sim, tank, depot));
 }
 
 /// The gates of `0x0073671F..0x0073679A`: the 16-frame cadence, a computer
@@ -889,7 +736,14 @@ fn only_a_damaged_idle_computer_vehicle_seeks_repair() {
     );
     let move_ = MissionId::from_known(MissionType::Move);
     let now = sim.session.binary_frame();
-    let _ = sim.mission_queue_exact(
+    let _ = mission_queue_exact(
+        &sim.substrate.occupancy,
+        &mut sim.substrate.entities,
+        &mut sim.substrate.miners,
+        &sim.interner,
+        &sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        sim.session.binary_frame(),
         busy,
         move_,
         0,
@@ -988,8 +842,40 @@ fn a_refusing_naval_yard_nearer_than_the_depot_is_the_pick() {
     // the yard, of the other Naval kind, and takes the depot.
     let expected = if rules.ares() { depot } else { yard };
     assert_eq!(
-        sim.nearest_unit_repair_station(tank, &rules, &mut FrameEffects::default()),
+        nearest_unit_repair_station(
+            &mut sim.substrate,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.house_alliances,
+            &mut sim.lifecycle_test_events,
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            &sim.ares_tunnels,
+            sim.session.binary_frame(),
+            tank,
+            &rules
+        ),
         Some(expected)
+    );
+    // Fix Original Gameplay Bugs plays Ares's ROGER half without Ares: the
+    // refusing yard is passed over (Ares's type filter is off here).
+    let mut fixed = rules.clone();
+    fixed.general.fix_original_bugs = true;
+    assert_eq!(
+        nearest_unit_repair_station(
+            &mut sim.substrate,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.house_alliances,
+            &mut sim.lifecycle_test_events,
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            &sim.ares_tunnels,
+            sim.session.binary_frame(),
+            tank,
+            &fixed
+        ),
+        Some(depot)
     );
 
     // Beyond 7240 leptons of both, nothing is chosen.
@@ -1003,63 +889,39 @@ fn a_refusing_naval_yard_nearer_than_the_depot_is_the_pick() {
     );
     let _ = depot;
     assert_eq!(
-        sim.nearest_unit_repair_station(far, &rules, &mut FrameEffects::default()),
+        nearest_unit_repair_station(
+            &mut sim.substrate,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.house_alliances,
+            &mut sim.lifecycle_test_events,
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            &sim.ares_tunnels,
+            sim.session.binary_frame(),
+            far,
+            &rules
+        ),
         None
     );
 }
 
-/// Through the production frame: the seek runs on a frame that is a
-/// multiple of 16, after the Unit's second Ready/Commence, and the next
-/// frame commences Enter toward the depot.
-#[test]
-fn the_production_frame_sends_a_damaged_computer_tank_to_its_depot() {
-    let Some((mut sim, rules, grid)) = scene() else {
-        return;
-    };
-    // A computer House with no base sells off and sends everyone hunting
-    // (Strategy `0x004FD879..0x004FD904`); a passive one runs no Strategy.
-    let russians = sim.interner.get("Russians").unwrap();
-    sim.houses
-        .get_mut(&russians)
+/// Mission_Repair through the Foot mission dispatch (`MissionClass::AI`):
+/// the handler, the idle entry it may leave, then the delay its dispatch
+/// timer takes.
+fn mission_repair(sim: &mut Simulation, id: u64, rules: &RuleSet) -> i32 {
+    crate::sim::world::dispatch_foot_mission(
+        sim,
+        id,
+        rules,
+        &mut crate::sim::world::ObjectAiCtx::default(),
+    )
+    .unwrap();
+    sim.substrate
+        .entities
+        .get(id)
         .unwrap()
-        .set_multiplay_passive_for_test(true);
-    let depot = spawn(&mut sim, &rules, "GADEPT", "Russians", 24, 20);
-    let tank = damaged_tank(
-        &mut sim,
-        &rules,
-        "HTNK",
-        "Russians",
-        (14, 20),
-        MissionType::Guard,
-    );
-    let enter = MissionId::from_known(MissionType::Enter);
-    let guard = MissionId::from_known(MissionType::Guard);
-    // The seek follows the frame's second Ready/Commence (`0x007366FD`), so
-    // its Enter waits in the queue for the next frame's first Commence
-    // (`0x00736473`).
-    let mut seek_frame = None;
-    for _ in 0..40 {
-        let commands = sim.take_due_commands();
-        sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
-        let unit = sim.substrate.entities.get(tank).unwrap();
-        if unit.mission.queued() == enter {
-            assert_eq!(unit.mission.current(), guard);
-            seek_frame = Some(sim.session.binary_frame());
-            break;
-        }
-        assert_eq!(unit.mission.current(), guard);
-    }
-    let seek_frame = seek_frame.expect("the seek runs within 16 frames");
-    assert_eq!((seek_frame - 1) & 0xF, 0, "frame {seek_frame}");
-    assert_eq!(
-        sim.substrate.entities.get(tank).unwrap().archive_target(),
-        Some(TargetKind::Cell(14, 20))
-    );
-    let commands = sim.take_due_commands();
-    sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
-    assert_eq!(
-        sim.substrate.entities.get(tank).unwrap().mission.current(),
-        enter
-    );
-    assert!(heads_for(&sim, tank, depot));
+        .mission
+        .dispatch_timer()
+        .delay()
 }

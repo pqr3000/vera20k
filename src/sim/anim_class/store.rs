@@ -2,19 +2,20 @@
 //! counts and local-anim queue, and the effect-anim presentation choice.
 
 use crate::sim::world::Simulation;
-use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::follow_ups::AnimFollowUp;
 use super::{AnimId, AnimObject, AnimRemap};
 use crate::sim::intern::InternedId;
 use crate::sim::touch_log::{TouchLogs, Touched};
+use crate::util::dense_id_map::DenseIdMap;
 use crate::util::lookup_hash::LookupMap;
 
 /// Animation objects by id. Every `&mut AnimObject` goes through the store,
 /// which notes it in a touch log for each [`AnimTouchReader`].
 pub struct AnimStore {
-    pub(super) anims: BTreeMap<AnimId, AnimObject>,
+    anims: DenseIdMap<AnimObject>,
     /// VERA-only: how many stored anims name each owner at `+0xCC`
     /// (`owner_entity`), so [`Self::another_owned_by`] answers the Anim
     /// array scans without walking it. The anims' owners are the truth:
@@ -38,13 +39,17 @@ pub struct AnimStore {
     /// Anim array's readers ([`Self::iter`], [`Self::len`], [`Self::key_at`],
     /// [`Self::values_mut`]), comparison, saves and the world hash leave them
     /// out. They have no owner: the owner writers refuse them.
-    local: BTreeMap<AnimId, AnimObject>,
+    local: DenseIdMap<AnimObject>,
     /// The id the next local anim takes.
     next_local: AnimId,
     /// Local anims Destroy has retired, which the end-of-frame drain removes
     /// ([`Self::drain_local_deletes`]): the shared pending-delete queue is
     /// hashed, so they stay out of it.
     local_deletes: Vec<AnimId>,
+    /// What the anims' constructors and Starts left for the world, in the
+    /// order they left it ([`AnimFollowUp`]). Empty between frames: never
+    /// saved, compared or hashed.
+    follow_ups: Vec<AnimFollowUp>,
 }
 
 /// How a world makes the effect anims (muzzle flashes, impacts, trailers)
@@ -53,7 +58,7 @@ pub struct AnimStore {
 /// once [`Simulation::present_effect_anims`] has asked. The choice decides
 /// the unique ids later objects take, so a save carries it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct EffectAnims {
+pub struct EffectAnims {
     presentation: bool,
 }
 
@@ -146,6 +151,11 @@ impl AnimStore {
         replaced
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_for_test(&mut self, object: AnimObject) -> Option<AnimObject> {
+        self.insert(object)
+    }
+
     pub(crate) fn remove(&mut self, id: AnimId) -> Option<AnimObject> {
         if is_local_anim_id(id) {
             let removed = self.local.remove(&id);
@@ -208,6 +218,7 @@ impl AnimStore {
     }
 
     /// Ares terrain fire: the anims a terrain object owns, in array order.
+    #[cfg(test)]
     pub(crate) fn owned_by_terrain(&self, owner: u64) -> Vec<AnimId> {
         self.anims
             .iter()
@@ -272,7 +283,7 @@ impl AnimStore {
         true
     }
 
-    fn from_anims(anims: BTreeMap<AnimId, AnimObject>) -> Self {
+    fn from_anims(anims: DenseIdMap<AnimObject>) -> Self {
         let mut owner_counts = LookupMap::default();
         for anim in anims.values() {
             count_owner(&mut owner_counts, anim.owner_entity);
@@ -282,9 +293,10 @@ impl AnimStore {
             owner_counts,
             touched: TouchLogs::everything(),
             looks: TouchLogs::everything(),
-            local: BTreeMap::new(),
+            local: DenseIdMap::new(),
             next_local: LOCAL_ANIM_ID_BASE,
             local_deletes: Vec::new(),
+            follow_ups: Vec::new(),
         }
     }
 
@@ -319,10 +331,8 @@ impl AnimStore {
         end: AnimId,
         ids: &mut [AnimId],
     ) -> usize {
-        let from = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-        let stretch = self.local.range((from, std::ops::Bound::Excluded(end)));
         let mut count = 0;
-        for (slot, (&id, _)) in ids.iter_mut().zip(stretch) {
+        for (slot, id) in ids.iter_mut().zip(self.local.range_keys_after(after, end)) {
             *slot = id;
             count += 1;
         }
@@ -372,6 +382,22 @@ impl AnimStore {
         drained
     }
 
+    /// Leave `follow_up` for the world ([`AnimFollowUp`]).
+    pub(crate) fn push_follow_up(&mut self, follow_up: AnimFollowUp) {
+        self.follow_ups.push(follow_up);
+    }
+
+    /// Whether anything is left for the world.
+    #[inline]
+    pub(crate) fn has_follow_ups(&self) -> bool {
+        !self.follow_ups.is_empty()
+    }
+
+    /// What is left for the world, in order, leaving none.
+    pub(crate) fn take_follow_ups(&mut self) -> Vec<AnimFollowUp> {
+        std::mem::take(&mut self.follow_ups)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&AnimId, &AnimObject)> {
         self.anims.iter()
     }
@@ -394,7 +420,7 @@ impl AnimStore {
     }
 
     pub(crate) fn key_at(&self, index: usize) -> Option<AnimId> {
-        self.anims.keys().nth(index).copied()
+        self.anims.nth_key(index)
     }
 
     /// Take `reader`'s touch log, leaving it empty.
@@ -415,7 +441,7 @@ impl AnimStore {
 
 impl Default for AnimStore {
     fn default() -> Self {
-        Self::from_anims(BTreeMap::new())
+        Self::from_anims(DenseIdMap::new())
     }
 }
 
@@ -428,6 +454,7 @@ impl Clone for AnimStore {
             local: self.local.clone(),
             next_local: self.next_local,
             local_deletes: self.local_deletes.clone(),
+            follow_ups: self.follow_ups.clone(),
             ..Self::from_anims(self.anims.clone())
         }
     }
@@ -460,7 +487,7 @@ impl<'de> Deserialize<'de> for AnimStore {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(rename = "AnimStore")]
-        struct Saved(BTreeMap<AnimId, AnimObject>);
+        struct Saved(DenseIdMap<AnimObject>);
         let Saved(anims) = Saved::deserialize(deserializer)?;
         Ok(Self::from_anims(anims))
     }
@@ -494,12 +521,23 @@ impl Simulation {
     /// gamemd's unique ids, Logic order and anim rows holds; real matches,
     /// replays of them and sim-bench turn it on.
     pub fn present_effect_anims(&mut self) {
-        self.effect_anims.presentation = true;
+        present_effect_anims(&mut self.effect_anims)
     }
+}
 
-    /// Whether picture-only effect anims and particle systems run as
-    /// presentation objects ([`Self::present_effect_anims`]).
-    pub(crate) fn effect_anims_presented(&self) -> bool {
-        self.effect_anims.presentation
-    }
+/// Run the effect anims that change nothing but their picture as
+/// presentation anims from now on ([`AnimConstructorInput::Presentation`]),
+/// and such particle systems as presentation systems
+/// ([`Self::spawn_effect_particle_system`]).
+/// Simulations start without, in native order, so a comparison with
+/// gamemd's unique ids, Logic order and anim rows holds; real matches,
+/// replays of them and sim-bench turn it on.
+pub fn present_effect_anims(effect_anims: &mut crate::sim::anim_class::EffectAnims) {
+    effect_anims.presentation = true;
+}
+
+/// Whether picture-only effect anims and particle systems run as
+/// presentation objects ([`Self::present_effect_anims`]).
+pub(crate) fn effect_anims_presented(effect_anims: &crate::sim::anim_class::EffectAnims) -> bool {
+    effect_anims.presentation
 }

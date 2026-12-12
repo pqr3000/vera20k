@@ -62,7 +62,7 @@ fn check_fill(row: &serde_json::Value, rules: &RuleSet) {
     }
     if let Some(count) = input["capture_count"].as_u64() {
         let victims: Vec<_> = (10..10 + count).collect();
-        entity.capture_manager = Some(Box::new(CaptureManagerState::with_victims_for_test(
+        entity.install_capture_manager(Box::new(CaptureManagerState::with_victims_for_test(
             object.pip_max(rules),
             true,
             &victims,
@@ -75,6 +75,7 @@ fn check_fill(row: &serde_json::Value, rules: &RuleSet) {
         }
         entity.set_passenger_role_for_test(PassengerRole::transport(cargo));
     }
+    let mut miner_for_fill = None;
     if let Some(slots) = input["storage"].as_array() {
         let total = int(&row["arithmetic"]["storage_total"]);
         assert!(
@@ -99,15 +100,14 @@ fn check_fill(row: &serde_json::Value, rules: &RuleSet) {
         ];
         let mut miner = Miner::new(MinerKind::War, &MinerConfig::default(), 0);
         miner.set_cargo_for_test(bales.clone());
-        entity.miner = Some(Box::new(miner));
+        miner_for_fill = Some(miner);
         // The same native integer Storage total is already represented by
         // the slave owner's bales. Test its fallback without claiming a
         // complete SLAV draw/lifecycle comparison or inventing new goldens.
         let mut slave_storage = entity.clone();
-        slave_storage.miner = None;
-        slave_storage.seldom.slave = SlaveLink::for_test(None, bales);
+        *slave_storage.seldom.slave = SlaveLink::for_test(None, bales);
         assert_eq!(
-            slave_storage.techno_pip_fill_level(object, rules, None),
+            slave_storage.techno_pip_fill_level(None, object, rules, None),
             int(&row["result"]),
             "slave storage: {row}"
         );
@@ -121,7 +121,7 @@ fn check_fill(row: &serde_json::Value, rules: &RuleSet) {
     );
     assert_eq!(object.pip_max(rules), int(&row["pip_max"]), "{row}");
     assert_eq!(
-        entity.techno_pip_fill_level(object, rules, None),
+        entity.techno_pip_fill_level(miner_for_fill.as_ref(), object, rules, None),
         int(&row["result"]),
         "{row}"
     );
@@ -130,6 +130,7 @@ fn check_fill(row: &serde_json::Value, rules: &RuleSet) {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn base_fill_query_matches_original_on_existing_live_state_owners() {
     let Some(retail) = retail_battle_rules_for_map("XMP03T4.MAP") else {
         return;

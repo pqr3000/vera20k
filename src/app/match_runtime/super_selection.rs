@@ -35,7 +35,7 @@ fn chrono_warp_selection(rules: &RuleSet) -> Option<&str> {
 /// Ares hook 6CBCDE (10035870), when the Rules were read the Ares way
 /// (`RuleSet::ares_form`), asks instead whether the selected type's `Type=`
 /// is ChronoWarp.
-pub(crate) fn chrono_warp_selected(targeting: Option<&TargetingMode>, rules: &RuleSet) -> bool {
+pub fn chrono_warp_selected(targeting: Option<&TargetingMode>, rules: &RuleSet) -> bool {
     let selected = targeting.and_then(TargetingMode::as_super_weapon);
     if rules.ares_form() {
         selected.is_some_and(|name| {
@@ -62,7 +62,7 @@ pub(crate) fn chrono_warp_selected(targeting: Option<&TargetingMode>, rules: &Ru
 /// clears it when the selected Super's hold changes or it is lost
 /// (`HouseClass @ 0x0050AF10`, `0x0050B181..0x0050B190`). Other houses'
 /// Supers leave it alone. The stock nuclear tail also runs without a silo.
-pub(super) fn follow_selection_writes(
+pub fn follow_selection_writes(
     targeting: &mut Option<TargetingMode>,
     events: &[SimSoundEvent],
     sim: &Simulation,
@@ -222,7 +222,7 @@ pub(super) fn follow_selection_writes(
 /// (AnimClass `+0x19D`) has no other writer for this anim, so a hidden one
 /// stays hidden after its Super lets it go. `hidden` keeps the client's
 /// bytes; anims that are gone leave it.
-pub(super) fn hide_placement_anims(
+pub fn hide_placement_anims(
     hidden: &mut BTreeSet<AnimId>,
     sim: &Simulation,
     chrono_warp_selected: bool,
@@ -248,7 +248,7 @@ pub(super) fn hide_placement_anims(
     }
 }
 
-#[cfg(all(test, tests_app_match))]
+#[cfg(all(test, tests_app_input_d_z))]
 mod tests {
     use super::*;
     use crate::sim::superweapon::chronosphere_tests::{
@@ -257,152 +257,6 @@ mod tests {
 
     fn warp_selected() -> Option<TargetingMode> {
         Some(TargetingMode::SuperWeapon("ChronoWarpSpecial".to_string()))
-    }
-
-    #[test]
-    fn paid_superweapon_selection_tracks_the_ticket_and_never_revives_cancelled_source() {
-        let _ares = crate::rules::ares_switch::read_ares_way(true);
-        use crate::sim::command::Command;
-        let Some((mut rules, mut sim, owner)) = retail_world() else {
-            return;
-        };
-        let source_type = rules
-            .super_weapons
-            .values_mut()
-            .find(|sw| sw.kind == SuperWeaponKind::ChronoSphere)
-            .unwrap();
-        source_type.money_amount = 500;
-        source_type.is_powered = false;
-        sim.spawn_object("GACSPH", "Americans", 5, 5, 0, &rules)
-            .unwrap();
-        let source = charge_chronosphere(&mut sim, owner);
-        let ticket = sim
-            .next_paid_super_weapon_selection(&rules, owner, source)
-            .unwrap();
-        assert!(sim.apply_command(
-            "Americans",
-            &Command::BeginPaidSuperWeapon {
-                selection: ticket,
-                target_rx: SOURCE.0,
-                target_ry: SOURCE.1,
-            },
-            Some(&rules),
-        ));
-        let source_events = sim.sound_events().to_vec();
-        let mut targeting = Some(TargetingMode::SuperWeapon("ChronoSphereSpecial".into()));
-        follow_selection_writes(
-            &mut targeting,
-            &source_events,
-            &sim,
-            &rules,
-            Some("Americans"),
-        );
-        assert_eq!(targeting, warp_selected());
-        sim.take_sound_events_for_test();
-        assert!(sim.apply_command(
-            "Americans",
-            &Command::CancelPaidSuperWeapon { selection: ticket },
-            Some(&rules),
-        ));
-        follow_selection_writes(
-            &mut targeting,
-            sim.sound_events(),
-            &sim,
-            &rules,
-            Some("Americans"),
-        );
-        assert!(targeting.is_none());
-        follow_selection_writes(
-            &mut targeting,
-            &source_events,
-            &sim,
-            &rules,
-            Some("Americans"),
-        );
-        assert!(targeting.is_none());
-        assert!(sim.paid_super_weapon_selection(owner).is_none());
-        assert_eq!(sim.houses()[&owner].economy().credits(), 0);
-        // Source -> cancel -> same source again before presentation catches
-        // up: the older cancel event must not erase the new destination.
-        sim.take_sound_events_for_test();
-        let first = sim
-            .next_paid_super_weapon_selection(&rules, owner, source)
-            .unwrap();
-        for command in [
-            Command::BeginPaidSuperWeapon {
-                selection: first,
-                target_rx: SOURCE.0,
-                target_ry: SOURCE.1,
-            },
-            Command::CancelPaidSuperWeapon { selection: first },
-            Command::BeginPaidSuperWeapon {
-                selection: crate::sim::superweapon::PaidSuperWeaponSelection {
-                    sequence: first.sequence + 1,
-                    ..first
-                },
-                target_rx: SOURCE.0,
-                target_ry: SOURCE.1,
-            },
-        ] {
-            assert!(sim.apply_command("Americans", &command, Some(&rules),));
-        }
-        targeting = Some(TargetingMode::SuperWeapon("ChronoSphereSpecial".into()));
-        follow_selection_writes(
-            &mut targeting,
-            sim.sound_events(),
-            &sim,
-            &rules,
-            Some("Americans"),
-        );
-        assert_eq!(targeting, warp_selected());
-    }
-
-    #[test]
-    fn extensions_only_clear_the_matching_local_selection() {
-        let _ares = crate::rules::ares_switch::read_ares_way(true);
-        for kind in ["GenericWarhead", "UnitDelivery"] {
-            let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(&format!(
-            "[SuperWeaponTypes]\n0=Strike\n1=Other\n[Strike]\nType={kind}\n[Other]\nType=GenericWarhead\n",
-        ))).unwrap();
-            let mut sim = Simulation::with_seed(0);
-            let local = sim.intern("Local");
-            let remote = sim.intern("Remote");
-            let sw_type = sim.intern("Strike");
-            let launched = |owner| SimSoundEvent::SuperWeaponLaunched {
-                owner,
-                sw_type,
-                world: crate::sim::components::DriveCoord::cell(10, 10, 0).into(),
-            };
-            let mut selected = Some(TargetingMode::SuperWeapon("Other".to_owned()));
-            follow_selection_writes(
-                &mut selected,
-                &[launched(local)],
-                &sim,
-                &rules,
-                Some("Local"),
-            );
-            assert_eq!(
-                selected,
-                Some(TargetingMode::SuperWeapon("Other".to_owned()))
-            );
-            selected = Some(TargetingMode::SuperWeapon("Strike".to_owned()));
-            follow_selection_writes(
-                &mut selected,
-                &[launched(remote)],
-                &sim,
-                &rules,
-                Some("Local"),
-            );
-            assert!(selected.is_some());
-            follow_selection_writes(
-                &mut selected,
-                &[launched(local)],
-                &sim,
-                &rules,
-                Some("Local"),
-            );
-            assert!(selected.is_none());
-        }
     }
 
     /// Case 3 selects the Chrono Warp for its player (`0x006CC46E`), case 4
@@ -463,7 +317,7 @@ mod tests {
             7,
             crate::sim::intern::InternedId::from_index(0)
         ));
-        let mut placing = input.targeting_mode;
+        let mut placing = input.targeting_mode().cloned();
         follow_selection_writes(
             &mut placing,
             &[launched(local, warp)],

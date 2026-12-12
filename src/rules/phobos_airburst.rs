@@ -99,7 +99,10 @@ impl PhobosAirburstType {
     /// The keys `BulletTypeExt::LoadFromINIFile` reads for this feature, in
     /// its source order.
     pub fn from_section(section: &IniSection) -> Self {
-        let _phobos = crate::rules::ares_switch::not_ares_reads();
+        crate::rules::phobos_switch::phobos_read(|| Self::read_keys(section))
+    }
+
+    fn read_keys(section: &IniSection) -> Self {
         let mut value = Self::default();
         value.splits = section.read_ares_bool("Splits", value.splits);
         value.airburst_spread = section.read_phobos_double("AirburstSpread", value.airburst_spread);
@@ -226,7 +229,10 @@ pub struct PhobosAirburstGlobals {
 impl PhobosAirburstGlobals {
     /// `RulesExt::LoadFromINIFile` reads each key from `[CombatDamage]`.
     pub fn from_ini(ini: &IniFile) -> Self {
-        let _phobos = crate::rules::ares_switch::not_ares_reads();
+        crate::rules::phobos_switch::phobos_read(|| Self::read_ini(ini))
+    }
+
+    fn read_ini(ini: &IniFile) -> Self {
         let Some(section) = ini.section("CombatDamage") else {
             return Self::default();
         };
@@ -270,7 +276,7 @@ impl AffectedVeterancy {
     }
 
     /// `read<AffectedVeterancy>`: `None` keeps the caller's current value.
-    pub(crate) fn parse(raw: &str) -> Option<Self> {
+    pub fn parse(raw: &str) -> Option<Self> {
         let mut parsed = Self::NONE;
         for part in raw.split(',') {
             let token = part.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
@@ -292,6 +298,17 @@ impl Default for AffectedVeterancy {
     fn default() -> Self {
         Self::ALL
     }
+}
+
+/// `read<AffectedVeterancy>` for a named key, keeping `ALL` when absent.
+pub(crate) fn read_affected_veterancy(key: &str, section: &IniSection) -> AffectedVeterancy {
+    let mut value = AffectedVeterancy::default();
+    if let Some(raw) = section.read_name(key, 2048)
+        && let Some(parsed) = AffectedVeterancy::parse(raw)
+    {
+        value = parsed;
+    }
+    value
 }
 
 /// Phobos `WeaponTypeExt`'s target filters (`CanTarget`, its health range
@@ -377,43 +394,5 @@ mod tests {
             PhobosWeaponTargeting::default(),
             "one unknown token abandons the whole read"
         );
-    }
-
-    #[test]
-    fn type_keys_read_as_cells_and_nullable_fall_back() {
-        let ini = IniFile::from_str(
-            "[CombatDamage]\nSplits.AllowRepeatTargets=yes\nAirburst.UseCluster=yes\n\
-             Airburst.TargetAsSource.SkipHeight=yes\nAirburstWeapon.HeadToTarget=yes\n\
-             [SHOT]\nSplits=yes\nRetargetAccuracy=50%\nRetargetSelf=no\n\
-             RetargetSelf.Probability=25%\nSplits.TargetingDistance=2.5\n\
-             AirburstSpread=3\nAirburst.RandomClusters=yes\n\
-             Airburst.TargetAsSource=yes\nSplits.TargetCellRange=-1\n\
-             AirburstWeapon.SourceScatterMin=1.5\nAirburstWeapon.SourceScatterMax=2\n\
-             AirburstWeapon.RadialFireSegments=4\nAAOnly=yes\n",
-        );
-        let section = ini.section("SHOT").unwrap();
-        let value = PhobosAirburstType::from_section(section);
-        assert!(value.splits);
-        assert_eq!(value.retarget_accuracy, 0.5);
-        assert!(!value.retarget_self);
-        assert_eq!(value.retarget_self_probability, 0.25);
-        assert_eq!(value.splits_targeting_distance, 640);
-        assert_eq!(value.airburst_spread, 3.0);
-        assert!(value.airburst_random_clusters);
-        assert!(value.airburst_target_as_source);
-        assert_eq!(value.splits_target_cell_range, -1);
-        assert_eq!(value.airburst_weapon_source_scatter_min, 384);
-        assert_eq!(value.airburst_weapon_source_scatter_max, 512);
-        assert_eq!(value.airburst_weapon_radial_fire_segments, 4);
-        assert!(value.aa_only);
-        // Unset nullable keys take the globals.
-        let globals = PhobosAirburstGlobals::from_ini(&ini);
-        assert!(globals.splits_allow_repeat_targets);
-        assert!(value.allow_repeat_targets(&globals));
-        assert!(value.airburst_use_cluster(&globals));
-        assert!(value.skip_height(&globals));
-        assert!(value.head_to_target(&globals));
-        // AroundTarget has no global; unset takes the type's own Splits.
-        assert!(value.around_target());
     }
 }

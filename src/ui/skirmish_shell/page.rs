@@ -30,7 +30,7 @@ pub const DIALOG: DialogResourceId = DialogResourceId(0x0102);
 
 /// The page's fixed controls by resource id, in paint order. VERA's two
 /// right-panel buttons take ids gamemd's dialog has none of.
-const CONTROLS: [(u16, Target); 18] = [
+const CONTROLS: [(u16, Target); 19] = [
     (0x54E, Target::Checkbox(SkirmishCheckboxId::ShortGame0x54e)),
     (0x693, Target::Checkbox(SkirmishCheckboxId::McvRepacks0x693)),
     (
@@ -53,14 +53,18 @@ const CONTROLS: [(u16, Target); 18] = [
         Target::OwnerDrawButton(OwnerDrawButton::StartGame0x617),
     ),
     (
-        0x7101,
-        Target::OwnerDrawButton(OwnerDrawButton::GameOptions),
-    ),
-    (
         0x5AA,
         Target::OwnerDrawButton(OwnerDrawButton::ChooseMap0x5aa),
     ),
+    (
+        0x7101,
+        Target::OwnerDrawButton(OwnerDrawButton::GameOptions),
+    ),
     (0x7102, Target::OwnerDrawButton(OwnerDrawButton::Setups)),
+    (
+        super::layout::LAYOUT_SWITCH,
+        Target::OwnerDrawButton(OwnerDrawButton::SwitchLayout),
+    ),
     (0x5C0, Target::OwnerDrawButton(OwnerDrawButton::Back0x5c0)),
     (0x6A0, Target::PlayerName0x6a0),
     (0x468, Target::MapPreview0x468),
@@ -92,6 +96,14 @@ const NUMBER_EMPTY: Value = Value::Rgba(Rgba(0x9F, 0, 0, 0xFF));
 /// The row slots' combos: `COMBO + kind * 0x20 + slot`, kind 0 the computer
 /// type, then Side, Color, Start and Team.
 const COMBO: u16 = 0x7200;
+
+/// Whether control `id` is a row slot's Start or Team combo, whose short
+/// captions VERA's wide page centres as its game room does.
+pub fn is_start_or_team(id: i32) -> bool {
+    let first = i32::from(COMBO);
+    (first + 3 * 0x20..first + 5 * 0x20).contains(&id)
+        && (id - first) % 0x20 < SKIRMISH_LONG_ROW_COUNT as i32
+}
 
 fn control(id: u16) -> Option<Target> {
     CONTROLS
@@ -172,7 +184,7 @@ pub struct SkirmishLabels {
     pub random_country: String,
     pub menus: [String; 2],
     pub checkboxes: [String; 5],
-    pub buttons: [String; 5],
+    pub buttons: [String; 6],
     pub headings: [String; 8],
 }
 
@@ -439,11 +451,11 @@ pub fn sync_page(
     for (prop, value) in [
         (Prop::RowCount, rows),
         (Prop::VisibleRows, shown),
-        (Prop::Top, state.first_opponent),
+        (Prop::Top, state.first_opponent()),
     ] {
         page::set(gui, root, OPPONENT_SCROLL, prop, Value::Int(value as i32));
     }
-    let name = Value::Text(state.player_name.clone());
+    let name = Value::Text(state.player_name().to_owned());
     page::set(gui, root, PLAYER_NAME, Prop::Text, name);
     for (index, heading) in (HEADINGS..).zip(&labels.headings) {
         page::set(gui, root, index, Prop::Text, Value::Text(heading.clone()));
@@ -456,7 +468,7 @@ pub fn sync_page(
         let row = state.slot_row(slot);
         let taken = row == 0
             || state
-                .opponents
+                .opponents()
                 .get(row - 1)
                 .is_some_and(super::state::SkirmishShellOpponent::is_active);
         let node = ROW_NUMBER + slot as u16;
@@ -489,17 +501,11 @@ pub fn sync_page(
             Target::Checkbox(checkbox) => {
                 let caption = captions.next().cloned().unwrap_or_default();
                 page::set(gui, root, id, Prop::Text, Value::Text(caption));
-                let checked = match checkbox {
-                    SkirmishCheckboxId::ShortGame0x54e => state.short_game,
-                    SkirmishCheckboxId::McvRepacks0x693 => state.mcv_redeploy,
-                    SkirmishCheckboxId::CratesAppear0x696 => state.crates,
-                    SkirmishCheckboxId::SuperWeapons0x69a => state.super_weapons,
-                    SkirmishCheckboxId::BuildOffAlly0x69d => state.build_off_ally,
-                };
+                let checked = state.checkbox(checkbox);
                 page::set(gui, root, id, Prop::Checked, Value::Bool(checked));
             }
             Target::Trackbar(trackbar) => {
-                let range = state.trackbar_bounds.visual_range(trackbar);
+                let range = state.trackbar_bounds().visual_range(trackbar);
                 for (prop, value) in [
                     (Prop::Min, range.min),
                     (Prop::Max, range.max),
@@ -517,48 +523,27 @@ pub fn sync_page(
     Some(root)
 }
 
-fn checkbox_value(state: &mut SkirmishShellState, id: SkirmishCheckboxId) -> &mut bool {
-    match id {
-        SkirmishCheckboxId::ShortGame0x54e => &mut state.short_game,
-        SkirmishCheckboxId::McvRepacks0x693 => &mut state.mcv_redeploy,
-        SkirmishCheckboxId::CratesAppear0x696 => &mut state.crates,
-        SkirmishCheckboxId::SuperWeapons0x69a => &mut state.super_weapons,
-        SkirmishCheckboxId::BuildOffAlly0x69d => &mut state.build_off_ally,
-    }
-}
-
 /// A slider's thumb position and its value text: the speed's name, the
 /// credits the dialog reads back ([`SkirmishShellState::credits`]) or the
 /// unit count.
 fn trackbar_value(state: &SkirmishShellState, id: SkirmishTrackbarId) -> (i32, String) {
-    let bounds = state.trackbar_bounds;
+    let bounds = state.trackbar_bounds();
     match id {
         SkirmishTrackbarId::GameSpeed0x529 => (
-            SpeedContext::Offline.visual_position(state.game_speed),
-            SpeedContext::Offline.value_text(state.game_speed),
+            SpeedContext::Offline.visual_position(state.game_speed()),
+            SpeedContext::Offline.value_text(state.game_speed()),
         ),
         SkirmishTrackbarId::Credits0x511 => (
-            bounds.credits_visual_position(state.starting_credits),
+            bounds.credits_visual_position(state.starting_credits()),
             state.credits().to_string(),
         ),
-        SkirmishTrackbarId::UnitCount0x50c => (state.unit_count, state.unit_count.to_string()),
+        SkirmishTrackbarId::UnitCount0x50c => (state.unit_count(), state.unit_count().to_string()),
     }
 }
 
 /// Stores the slider's new thumb position; whether the value changed.
 fn set_trackbar_value(state: &mut SkirmishShellState, id: SkirmishTrackbarId, visual: i32) -> bool {
-    let (value, stored) = match id {
-        SkirmishTrackbarId::GameSpeed0x529 => (
-            SpeedContext::Offline.stored_speed(visual),
-            &mut state.game_speed,
-        ),
-        SkirmishTrackbarId::Credits0x511 => (
-            state.trackbar_bounds.credits_from_visual_position(visual),
-            &mut state.starting_credits,
-        ),
-        SkirmishTrackbarId::UnitCount0x50c => (visual, &mut state.unit_count),
-    };
-    std::mem::replace(stored, value) != value
+    state.set_trackbar_visual(id, visual)
 }
 
 /// What the page's widget events do to the session, in order: the cues to
@@ -573,7 +558,7 @@ fn handle(
         match event {
             PageEvent::Cue(cue) => cues.push(cue),
             PageEvent::TextChanged(PLAYER_NAME, name) => {
-                state.player_name = crate::util::native_string::acp_round_trip(&name);
+                state.set_player_name(crate::util::native_string::acp_round_trip(&name));
             }
             PageEvent::Activated(id) => {
                 if let Some(Target::OwnerDrawButton(button)) = control(id) {
@@ -582,24 +567,14 @@ fn handle(
                         OwnerDrawButton::ChooseMap0x5aa => SkirmishShellAction::ChooseMap,
                         OwnerDrawButton::GameOptions => SkirmishShellAction::GameOptions,
                         OwnerDrawButton::Setups => SkirmishShellAction::Setups,
+                        OwnerDrawButton::SwitchLayout => SkirmishShellAction::SwitchLayout,
                         OwnerDrawButton::Back0x5c0 => SkirmishShellAction::BackOrExit,
                     });
                 }
             }
             PageEvent::Toggled(id, on) => {
-                match control(id) {
-                    // VERA: the page ties Short Game to the Bases its Game
-                    // Options hold, as C2 does (`0x0078FB8D`).
-                    Some(Target::Checkbox(SkirmishCheckboxId::ShortGame0x54e))
-                        if state.short_game != on =>
-                    {
-                        crate::skirmish_launch::click_short_game(
-                            &mut state.short_game,
-                            &mut state.session.bases,
-                        );
-                    }
-                    Some(Target::Checkbox(checkbox)) => *checkbox_value(state, checkbox) = on,
-                    _ => {}
+                if let Some(Target::Checkbox(checkbox)) = control(id) {
+                    state.set_checkbox(checkbox, on);
                 }
             }
             PageEvent::Picked(id, row) => {
@@ -611,6 +586,11 @@ fn handle(
                 });
                 if let (Some(combo), Some(item)) = (combo, item) {
                     apply_combo_selection(state, combo, item);
+                    // VERA: playing again after Observer gives the map's
+                    // extra computer row back to its starts.
+                    if combo == SkirmishComboId::Side(0) {
+                        super::state::fit_rows_to_selected_map(state, maps);
+                    }
                 }
             }
             // A pointer-driven change clicks (`0x0061E6DD`); the dialog has no
@@ -665,7 +645,7 @@ fn take_scroll(
         && let Some(root) = controller.root_in(DIALOG)
         && let Some(top) = page::int(controller.gui(), root, OPPONENT_SCROLL, Prop::Top)
     {
-        state.first_opponent = top.max(0) as usize;
+        state.set_first_opponent(top.max(0) as usize);
     }
 }
 
@@ -686,7 +666,6 @@ pub fn route(controller: &mut DialogController, at: Pointer, x: i32, y: i32) -> 
 /// The pointer at `x`, `y` on the page's widgets, VERA's scrollbar beside
 /// the computer rows among them. Returns the cues to play and the button
 /// the user activated.
-#[allow(clippy::too_many_arguments)]
 pub fn pointer(
     controller: &mut DialogController,
     state: &mut SkirmishShellState,
@@ -867,10 +846,14 @@ pub fn hover_target(
     x: i32,
     y: i32,
 ) -> Option<Target> {
-    if state.choose_map_modal.is_some() || state.validation_modal.is_some() {
+    if state.choose_map_modal().is_some() || state.validation_modal().is_some() {
         return None;
     }
-    if state.game_options.is_some() {
+    // The Superweapons page covers Game Options and keeps its own hover.
+    if state.superweapons().is_some() {
+        return None;
+    }
+    if state.game_options().is_some() {
         return super::game_options::hovered(gui).map(Target::GameOptions);
     }
     if let Some(open) = open_combo(gui, state)
@@ -923,7 +906,7 @@ mod tests {
         prop: Prop,
     ) -> Option<Value> {
         let mut state = SkirmishShellState::default();
-        state.first_opponent = first_opponent;
+        state.set_first_opponent(first_opponent);
         edit(&mut state);
         let layout = crate::ui::skirmish_shell::layout::compute_layout_for_rows(800, 600, rows);
         let mut controller = DialogController::default();
@@ -941,6 +924,22 @@ mod tests {
         match number_prop(slot, first_opponent, rows, |_| {}, Prop::Text)? {
             Value::Text(text) => Some(text),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn only_the_start_and_team_combos_centre_on_the_wide_page() {
+        let state = SkirmishShellState::default();
+        for (slot, kind) in (0..SKIRMISH_LONG_ROW_COUNT).flat_map(|s| (0..5).map(move |k| (s, k))) {
+            let id = i32::from(COMBO + kind * 0x20) + slot as i32;
+            let start_or_team = matches!(
+                combo_id(&state, kind, slot),
+                Some(SkirmishComboId::Start(_) | SkirmishComboId::Team(_))
+            );
+            assert_eq!(is_start_or_team(id), start_or_team, "kind {kind} slot {slot}");
+        }
+        for id in [TEAM_MENU, SEAT_MENU, PLAYER_NAME, ROW_NUMBER, OPPONENT_SCROLL] {
+            assert!(!is_start_or_team(i32::from(id)), "{id:#x}");
         }
     }
 
@@ -984,7 +983,7 @@ mod tests {
     #[test]
     fn filling_an_empty_seat_turns_its_number_yellow() {
         let fill_second = |state: &mut SkirmishShellState| {
-            state.opponents[1].row_type = crate::ui::skirmish_shell::state::SkirmishAiRowType::Hard;
+            state.opponents_mut()[1].row_type = crate::ui::skirmish_shell::state::SkirmishAiRowType::Hard;
         };
         assert_eq!(
             number_prop(2, 0, 8, fill_second, Prop::Color),

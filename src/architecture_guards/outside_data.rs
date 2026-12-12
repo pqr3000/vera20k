@@ -20,7 +20,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
 
 use super::{
     blank_comments_and_literals, closing, count_identifier, engine_production_files, source_files,
@@ -49,7 +48,9 @@ const OUTSIDE_DATA_FILES: &[&str] = &[
     "assets/hva_file.rs",
     "assets/ima_adpcm.rs",
     "assets/mix_archive.rs",
+    "assets/mix_archive/external.rs",
     "assets/mix_crypto.rs",
+    "assets/mod_definition.rs",
     "assets/pal_file.rs",
     "assets/pcx_file.rs",
     "assets/shp_decode.rs",
@@ -72,6 +73,7 @@ const OUTSIDE_DATA_FILES: &[&str] = &[
     "map/lighting.rs",
     "map/map_file.rs",
     "map/overlay.rs",
+    "map/packed.rs",
     "map/preview.rs",
     "map/source.rs",
     "map/source/cache.rs",
@@ -107,7 +109,6 @@ const OUTSIDE_DATA_FILES: &[&str] = &[
     "util/config.rs",
     "util/lcw.rs",
     "util/lzo.rs",
-    "util/mod_definition.rs",
     "util/mod_package.rs",
     "util/read_helpers.rs",
     "util/save_codec.rs",
@@ -209,10 +210,16 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
         "binary search splits only after getting its midpoint entry; every entry range is checked against the archive length",
     ),
     (
+        "assets/mix_archive/external.rs",
+        "index",
+        1,
+        "a chunk read takes the smaller of a piece and the bytes the entry has left, and its buffer is the smaller of a piece and the whole entry",
+    ),
+    (
         "assets/mix_crypto.rs",
         "index",
-        5,
-        "fixed RSA key-block sizes over a block the header reader length-checked",
+        2,
+        "the copy takes the smaller of the decoded block and destination lengths for both slices",
     ),
     (
         "assets/pal_file.rs",
@@ -341,12 +348,6 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
         "cell and sample arrays built together, and RGB channels 0..3",
     ),
     (
-        "map/map_file.rs",
-        "index",
-        5,
-        "every cell record read follows the remaining-length check",
-    ),
-    (
         "map/overlay.rs",
         "index",
         2,
@@ -469,8 +470,8 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "net/live_commands/sequenced.rs",
         "expect",
-        5,
-        "the received time is set at the top of the same assembly step; `new` seats the local source in the roster; a desync names sources the assembler checked to be seated",
+        2,
+        "`new` seats the local source in the roster; a desync names sources the assembler checked to be seated",
     ),
     (
         "net/live_commands/sequenced.rs",
@@ -643,7 +644,7 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "rules/ini_parser.rs",
         "index",
-        23,
+        22,
         "slices at boundaries found in the same line and indices into its own entry lists",
     ),
     (
@@ -740,7 +741,7 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
 
 #[test]
 fn outside_data_readers_pin_every_way_they_can_panic() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src_root = super::src_root();
     let files = source_files(&src_root);
     let gated = test_gated_files(files);
     let mut scanned: Vec<(String, String)> = Vec::new();
@@ -761,7 +762,7 @@ fn outside_data_readers_pin_every_way_they_can_panic() {
             .expect("listed files are not test files");
         scanned.push((rel.to_string(), production.to_string()));
     }
-    let relay_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("services/relay-protocol/src");
+    let relay_root = super::repo_root().join("services/relay-protocol/src");
     for &rel in RELAY_WIRE_FILES {
         let path = relay_root.join(rel);
         let source = fs::read_to_string(&path)

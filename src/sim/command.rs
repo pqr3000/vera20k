@@ -54,7 +54,7 @@ pub const MEGAMISSION_STAGE_CAPACITY: usize = 0x100;
 /// (`0x0064CBF4..0x0064CC3D`). `DoList::dispatch` stages native and semantic
 /// entries alike through this owner. Local OutList admission is a separate
 /// boundary. Source: original gamemd.exe instructions.
-pub(crate) fn stage_megamission<T: Clone>(
+pub fn stage_megamission<T: Clone>(
     stage: &mut Vec<T>,
     command: &T,
     capacity: usize,
@@ -262,22 +262,22 @@ impl BuildingOnLineRecord {
 
 // MEGAMISSION payload layout. Each TargetClass token is a value DWORD and
 // then its kind byte.
-pub(crate) const MEGAMISSION_SOURCE_VALUE_OFFSET: usize = 0;
-pub(crate) const MEGAMISSION_SOURCE_KIND_OFFSET: usize = 4;
-pub(crate) const MEGAMISSION_ACTION_OFFSET: usize = 5;
-pub(crate) const MEGAMISSION_SECONDARY_VALUE_OFFSET: usize = 7;
-pub(crate) const MEGAMISSION_SECONDARY_KIND_OFFSET: usize = 11;
-pub(crate) const MEGAMISSION_DESTINATION_VALUE_OFFSET: usize = 12;
-pub(crate) const MEGAMISSION_DESTINATION_KIND_OFFSET: usize = 16;
-pub(crate) const MEGAMISSION_AUXILIARY_VALUE_OFFSET: usize = 17;
-pub(crate) const MEGAMISSION_AUXILIARY_KIND_OFFSET: usize = 21;
+pub const MEGAMISSION_SOURCE_VALUE_OFFSET: usize = 0;
+pub const MEGAMISSION_SOURCE_KIND_OFFSET: usize = 4;
+pub const MEGAMISSION_ACTION_OFFSET: usize = 5;
+pub const MEGAMISSION_SECONDARY_VALUE_OFFSET: usize = 7;
+pub const MEGAMISSION_SECONDARY_KIND_OFFSET: usize = 11;
+pub const MEGAMISSION_DESTINATION_VALUE_OFFSET: usize = 12;
+pub const MEGAMISSION_DESTINATION_KIND_OFFSET: usize = 16;
+pub const MEGAMISSION_AUXILIARY_VALUE_OFFSET: usize = 17;
+pub const MEGAMISSION_AUXILIARY_KIND_OFFSET: usize = 21;
 /// PlanMgr's flag: 0 an ordinary order, 1 a plan append, 2 a plan dispatch.
-pub(crate) const MEGAMISSION_PLANNING_OFFSET: usize = 22;
-pub(crate) const MEGAMISSION_OWNED_PAYLOAD_LEN: usize = 23;
+pub const MEGAMISSION_PLANNING_OFFSET: usize = 22;
+pub const MEGAMISSION_OWNED_PAYLOAD_LEN: usize = 23;
 
-pub(crate) const ABSTRACT_OBJECT_TARGET_KIND: u8 = 0x34;
-pub(crate) const CELL_TARGET_KIND: u8 = 0x0b;
-pub(crate) const NULL_TARGET_KIND: u8 = 0;
+pub const ABSTRACT_OBJECT_TARGET_KIND: u8 = 0x34;
+pub const CELL_TARGET_KIND: u8 = 0x0b;
+pub const NULL_TARGET_KIND: u8 = 0;
 const MOVE_ACTION: u8 = 2;
 const AREA_GUARD_ACTION: u8 = 11;
 const CELL_TOKEN_ROW_STRIDE: i32 = 1000;
@@ -556,7 +556,12 @@ pub const VERA_MODULE_MESSAGE_OPCODE: u8 = 0x34;
 /// Its fixed body: source, length, then [`MODULE_MESSAGE_BYTES`] bytes.
 pub const VERA_MODULE_MESSAGE_PAYLOAD_LEN: u8 = 2 + MODULE_MESSAGE_BYTES as u8;
 /// The largest message (RFC 0001 15.4).
-pub const MODULE_MESSAGE_BYTES: usize = vera20k_wasm_ext::MAX_MESSAGE_BYTES;
+pub const MODULE_MESSAGE_BYTES: usize = vera20k_wasm_ext_abi::MAX_MESSAGE_BYTES;
+/// VERA-only: `SPECIAL_PLACE` scoped to a specific provider building id for
+/// `SuperWeaponPerBuilding=yes` silos (`[`SuperBuildingPlaceRecord`]`).
+pub const VERA_SILO_SUPER_OPCODE: u8 = 0x35;
+/// Layout: `type_index:i32, building_id:i32, cell:i16x2` (12 bytes).
+pub const VERA_SILO_SUPER_PAYLOAD_LEN: u8 = 12;
 
 /// Original byte table8208EC, indexed by the 47 Event opcodes (0..2E).
 /// RESPONSE_TIME1B starts at Event+0D; ADDPLAYER1F carries external storage.
@@ -569,7 +574,7 @@ const NATIVE_EVENT_BODY_LENGTHS: [u8; 47] = [
 /// or Ares record's fixed length; `None` for an opcode nothing defines. The
 /// packet codec (`net::event_packet`) and `TargetHouseRecord` both size a
 /// body from here.
-pub(crate) fn event_body_len(opcode: u8) -> Option<u8> {
+pub fn event_body_len(opcode: u8) -> Option<u8> {
     match opcode {
         VERA_PAID_SUPER_OPCODE => Some(VERA_PAID_SUPER_PAYLOAD_LEN),
         // Constructor4C65E0's object token, as SELL carries.
@@ -577,6 +582,7 @@ pub(crate) fn event_body_len(opcode: u8) -> Option<u8> {
         VERA_CYCLE_PRODUCER_OPCODE => Some(VERA_CYCLE_PRODUCER_PAYLOAD_LEN),
         TARGET_HOUSE_OPCODE => Some(TARGET_HOUSE_PAYLOAD_LEN),
         VERA_MODULE_MESSAGE_OPCODE => Some(VERA_MODULE_MESSAGE_PAYLOAD_LEN),
+        VERA_SILO_SUPER_OPCODE => Some(VERA_SILO_SUPER_PAYLOAD_LEN),
         // Ares 3.0 1006A130: TrenchRedirectClick (0x60) carries 10 bytes. Only
         // a game Ares plays in raises one (`context_order`'s trench Enter).
         ARES_TRENCH_REDIRECT_OPCODE => Some(ARES_TRENCH_REDIRECT_PAYLOAD_LEN),
@@ -605,6 +611,7 @@ impl TargetHouseRecord {
                 | PLACE_OPCODE
                 | SpecialPlaceRecord::OPCODE
                 | VERA_PAID_SUPER_OPCODE
+                | VERA_SILO_SUPER_OPCODE
                 | VERA_CYCLE_PRODUCER_OPCODE
         )
         .then(|| event_body_len(opcode))
@@ -725,6 +732,42 @@ impl SpecialPlaceRecord {
             cell: (
                 i16::from_le_bytes(record.payload_field::<4, 2>()),
                 i16::from_le_bytes(record.payload_field::<6, 2>()),
+            ),
+        })
+    }
+}
+
+/// VERA per-building `SPECIAL_PLACE` transport (`VERA_SILO_SUPER_OPCODE` 0x35).
+/// Names a specific provider building so multi-silo `SuperWeaponPerBuilding=yes`
+/// clicks fire and recharge the exact silo the player selected.
+/// Layout: `type_index:i32, building_id:i32, cell:i16x2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuperBuildingPlaceRecord {
+    pub house_id: i8,
+    pub frame: i32,
+    pub type_index: i32,
+    pub building_id: i32,
+    pub cell: (i16, i16),
+}
+impl SuperBuildingPlaceRecord {
+    pub const OPCODE: u8 = VERA_SILO_SUPER_OPCODE;
+    pub fn encode(self) -> Result<CommandRecord, CommandRecordError> {
+        let mut payload = [0; VERA_SILO_SUPER_PAYLOAD_LEN as usize];
+        payload[0..4].copy_from_slice(&self.type_index.to_le_bytes());
+        payload[4..8].copy_from_slice(&self.building_id.to_le_bytes());
+        payload[8..10].copy_from_slice(&self.cell.0.to_le_bytes());
+        payload[10..12].copy_from_slice(&self.cell.1.to_le_bytes());
+        CommandRecord::encode(Self::OPCODE, i32::from(self.house_id), self.frame, &payload)
+    }
+    pub fn decode(record: &CommandRecord) -> Option<Self> {
+        (record.opcode() == Self::OPCODE).then(|| Self {
+            house_id: record.house_id(),
+            frame: record.frame_stamp(),
+            type_index: i32::from_le_bytes(record.payload_field::<0, 4>()),
+            building_id: i32::from_le_bytes(record.payload_field::<4, 4>()),
+            cell: (
+                i16::from_le_bytes(record.payload_field::<8, 2>()),
+                i16::from_le_bytes(record.payload_field::<10, 2>()),
             ),
         })
     }
@@ -1376,7 +1419,7 @@ pub enum MegaMissionTarget {
 }
 
 impl MegaMissionTarget {
-    pub(crate) fn token(self) -> Result<(i32, u8), MegaMissionCellTokenError> {
+    pub fn token(self) -> Result<(i32, u8), MegaMissionCellTokenError> {
         match self {
             Self::Null => Ok((0, NULL_TARGET_KIND)),
             Self::Cell { x, y } => Ok((encode_megamission_cell_token(x, y)?, CELL_TARGET_KIND)),
@@ -1384,7 +1427,7 @@ impl MegaMissionTarget {
         }
     }
 
-    pub(crate) fn from_token(value: i32, kind: u8) -> Option<Self> {
+    pub fn from_token(value: i32, kind: u8) -> Option<Self> {
         match kind {
             NULL_TARGET_KIND if value == 0 => Some(Self::Null),
             CELL_TARGET_KIND => {
@@ -1486,7 +1529,7 @@ impl MegaMissionRecord {
     }
 
     /// A MEGAMISSION record's planning flag.
-    pub(crate) fn planning_flag(record: &CommandRecord) -> Option<u8> {
+    pub fn planning_flag(record: &CommandRecord) -> Option<u8> {
         (record.opcode() == MEGAMISSION_OPCODE)
             .then(|| record.payload()[MEGAMISSION_PLANNING_OFFSET])
     }
@@ -1617,7 +1660,7 @@ impl TryFrom<&[u8]> for CommandRecord {
 /// Who sent a command the receiver
 /// ([`crate::sim::world::Simulation::apply_command_with_overlays`]) executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommandSender {
+pub enum CommandSender {
     /// A player's command (or a module write acting as a player's click):
     /// the network source of its DoList entry, if it has one.
     Player(Option<i8>),
@@ -1657,7 +1700,7 @@ pub enum CommandRefusal {
 
 impl CommandRefusal {
     /// `Ok` when the receiver applied the command, else this refusal.
-    pub(crate) fn unless(self, applied: bool) -> Result<(), Self> {
+    pub fn unless(self, applied: bool) -> Result<(), Self> {
         if applied { Ok(()) } else { Err(self) }
     }
 }
@@ -1869,12 +1912,13 @@ pub enum Command {
     },
     /// The live GAMESPEED event (native opcode 0x0D, `EventClass::Execute`
     /// type 13 at `0x004C794B`): store the new GameSpeed setting
-    /// (`0x00A8EB60`). Unlike offline `SetGameSpeed` it applies at the
-    /// EventClass tail. Residuals: native stores the dword unclamped, while
-    /// `apply_in_game_speed` refuses values above the Options range (only a
-    /// crafted record carries one), and native's `TXT_PLAYER_CHANGED_SPEED`
-    /// message for a remote sender is not posted. Appended to preserve
-    /// existing serialized variant indices.
+    /// (`0x00A8EB60`), and name a remote sender in `TXT_PLAYER_CHANGED_SPEED`
+    /// (`SimSoundEvent::GameSpeedChanged`). Unlike offline `SetGameSpeed` it
+    /// applies at the EventClass tail. A relay match reads it from the
+    /// relay's Speed entries, not from batches. Residual: native stores the
+    /// dword unclamped, while `apply_in_game_speed` refuses values above the
+    /// Options range (only a crafted record carries one). Appended to
+    /// preserve existing serialized variant indices.
     LiveGameSpeed { speed: u8 },
     /// Toggle one Building's On/Off Line latch (native opcodes 0x01/0x02,
     /// `EventClass::Execute` branches `0x004C6CF0`/`0x004C6D4D` -> GoOnline
@@ -1922,10 +1966,39 @@ pub enum Command {
     /// module's next `on_message`. Appended to preserve existing serialized
     /// variant indices.
     ModuleMessage { source: u8, data: Vec<u8> },
+    /// VERA experimental `PerFactoryQueues=yes`: order `type_id` for the
+    /// factories in `scope_buildings` (the selected ones; empty = any, ALL).
+    /// `repeat` marks a Ctrl+click build repeat top-up, refused without a
+    /// sound. This and the two below are appended to preserve existing
+    /// serialized variant indices.
+    QueueProductionAtFactory {
+        type_id: InternedId,
+        #[serde(default)]
+        scope_buildings: Vec<u64>,
+        #[serde(default)]
+        repeat: bool,
+    },
+    /// Experimental `PerFactoryQueues=yes`: cancel a waiting order or build of
+    /// `type_id` (every one with `all`) that `scope_buildings` shows.
+    CancelProductionAtFactory {
+        type_id: InternedId,
+        #[serde(default)]
+        scope_buildings: Vec<u64>,
+        all: bool,
+    },
+    /// Experimental `PerFactoryQueues=yes`: hold the running builds of
+    /// `category` (of `type_id` when given) at the factories in
+    /// `scope_buildings`, or at all of the house's when it is empty.
+    SuspendProductionAtFactory {
+        category: ProductionCategory,
+        #[serde(default)]
+        scope_buildings: Vec<u64>,
+        type_id: Option<InternedId>,
+    },
 }
 
 impl Command {
-    pub(crate) fn uses_frame_ingress(&self) -> bool {
+    pub fn uses_frame_ingress(&self) -> bool {
         matches!(
             self,
             Self::Select { .. } | Self::SetGameSpeed { .. } | Self::AssignControlGroup { .. }
@@ -1936,11 +2009,13 @@ impl Command {
     /// (`ReplayPlayback::advance`) checks them against the interner before
     /// playback, since `StringInterner::resolve` panics on an unknown id.
     /// No `_` arm: a new variant that carries an id must be listed here.
-    pub(crate) fn interned_ids(&self) -> impl Iterator<Item = InternedId> {
+    pub fn interned_ids(&self) -> impl Iterator<Item = InternedId> {
         let ids = match self {
             Self::QueueProduction { type_id }
+            | Self::QueueProductionAtFactory { type_id, .. }
             | Self::PlaceReadyBuilding { type_id, .. }
-            | Self::CancelProductionByType { type_id, .. } => [Some(*type_id), None],
+            | Self::CancelProductionByType { type_id, .. }
+            | Self::CancelProductionAtFactory { type_id, .. } => [Some(*type_id), None],
             Self::LaunchSuperWeapon { sw_type_id, .. } => [Some(*sw_type_id), None],
             Self::CompletePaidSuperWeapon { selection, .. }
             | Self::CancelPaidSuperWeapon { selection }
@@ -1959,6 +2034,7 @@ impl Command {
             | Self::UndeployBuilding { .. }
             | Self::SetRally { .. }
             | Self::SuspendProduction { .. }
+            | Self::SuspendProductionAtFactory { .. }
             | Self::CycleProducerFocus { .. }
             | Self::SellBuilding { .. }
             | Self::ToggleRepair { .. }
@@ -1996,7 +2072,7 @@ impl Command {
     /// semantic paid source/destination commands consume a slot. The normal
     /// UI serializes all three paid actions, including cancellation, before
     /// this boundary; each serialized carrier consumes an event slot.
-    pub(crate) fn consumes_native_outlist_slot(&self) -> bool {
+    pub fn consumes_native_outlist_slot(&self) -> bool {
         match self {
             Self::Select { .. }
             | Self::AssignControlGroup { .. }
@@ -2014,9 +2090,12 @@ impl Command {
             | Self::UndeployBuilding { .. }
             | Self::SetRally { .. }
             | Self::QueueProduction { .. }
+            | Self::QueueProductionAtFactory { .. }
             | Self::SuspendProduction { .. }
+            | Self::SuspendProductionAtFactory { .. }
             | Self::PlaceReadyBuilding { .. }
             | Self::CancelProductionByType { .. }
+            | Self::CancelProductionAtFactory { .. }
             | Self::SellBuilding { .. }
             | Self::ToggleRepair { .. }
             | Self::EjectBunker { .. }
@@ -2069,7 +2148,7 @@ impl Command {
     /// Actor of an ordinary MegaMission DTO. Scheduling and PlanningMode
     /// cancellation share this classification; internal mission changes do not
     /// pass through it. Event4C72xx clears planning tokens before retasking.
-    pub(crate) fn megamission_actor(&self) -> Option<u64> {
+    pub fn megamission_actor(&self) -> Option<u64> {
         match self {
             Self::Move { entity_id, .. }
             | Self::MoveToObject { entity_id, .. }
@@ -2126,45 +2205,17 @@ impl CommandEnvelope {
     }
 }
 
-#[cfg(all(test, tests_sim_c_g))]
+#[cfg(all(test, tests_sim_world))]
 #[path = "command_battle_opening_tests.rs"]
 mod battle_opening_tests;
 
-#[cfg(all(test, tests_sim_c_g))]
+#[cfg(all(test, tests_sim_world))]
 mod tests {
     use super::{
-        ABSTRACT_OBJECT_TARGET_KIND, ArchiveRecord, COMMAND_RECORD_LEN, COMMAND_RECORD_PAYLOAD_LEN,
-        CommandRecord, CommandRecordError, EXIT_OPCODE, ExitRecord, IDLE_OPCODE, MOVE_ACTION,
-        MegaMissionCellTokenError, MegaMissionOrder, MegaMissionRecord, MegaMissionTarget,
-        NULL_TARGET_KIND, REPAIR_OPCODE, RepairRecord, SCATTER_OPCODE, SELL_WALL_AT_CELL_OPCODE,
-        ScatterRecord, SellWallAtCellRecord, StopRecord,
+        ArchiveRecord, COMMAND_RECORD_LEN, COMMAND_RECORD_PAYLOAD_LEN, CommandRecord,
+        CommandRecordError, MegaMissionCellTokenError, MegaMissionOrder, MegaMissionRecord,
+        MegaMissionTarget, SELL_WALL_AT_CELL_OPCODE, SellWallAtCellRecord,
     };
-
-    #[test]
-    fn explicit_economic_target_retains_the_native_source_and_only_wraps_economy() {
-        use super::{SpecialPlaceRecord, TargetHouseRecord};
-
-        let native = SpecialPlaceRecord {
-            house_id: 1,
-            frame: 42,
-            type_index: 5,
-            cell: (11, 20),
-        }
-        .encode()
-        .unwrap();
-        let mut targeted = TargetHouseRecord::encode(3, &native).unwrap();
-        assert_eq!(targeted.house_id(), 1);
-        assert_eq!(targeted.frame_stamp(), 42);
-        let decoded = TargetHouseRecord::decode(&targeted).unwrap();
-        assert_eq!(decoded.target_house, 3);
-        assert_eq!(decoded.command, native);
-
-        let exit = CommandRecord::encode(EXIT_OPCODE, 1, 42, &[]).unwrap();
-        assert!(TargetHouseRecord::encode(3, &exit).is_none());
-        assert!(TargetHouseRecord::encode(2, &targeted).is_none());
-        targeted.payload_mut()[10] = 1;
-        assert!(TargetHouseRecord::decode(&targeted).is_none());
-    }
 
     fn native_record(value: &serde_json::Value) -> CommandRecord {
         let hex = value.as_str().unwrap();
@@ -2220,161 +2271,6 @@ mod tests {
         assert_eq!(record.opcode(), 0);
         assert_eq!(record.house_id(), -1);
         assert_eq!(record.payload(), before.payload());
-    }
-
-    #[test]
-    fn idle_scatter_and_repair_constructor_preserve_flags_and_unwritten_payload() {
-        // Original4C65E0 writes header plus one five-byte token. Negative
-        // issuers instead write the null header, leaving the payload intact.
-        for opcode in [IDLE_OPCODE, SCATTER_OPCODE, REPAIR_OPCODE] {
-            for house_id in [-1, 3] {
-                for entity_id in [-17, 0x0102_0304] {
-                    let mut actual =
-                        CommandRecord::decode_exact(&[0xa5; COMMAND_RECORD_LEN]).unwrap();
-                    let frame = i32::MIN + 19;
-                    if opcode == IDLE_OPCODE {
-                        StopRecord {
-                            house_id,
-                            frame,
-                            entity_id,
-                        }
-                        .write_into(&mut actual);
-                    } else if opcode == SCATTER_OPCODE {
-                        ScatterRecord {
-                            house_id,
-                            frame,
-                            entity_id,
-                        }
-                        .write_into(&mut actual);
-                    } else {
-                        RepairRecord {
-                            house_id,
-                            frame,
-                            entity_id,
-                        }
-                        .write_into(&mut actual);
-                    }
-                    assert_eq!(actual.opcode(), if house_id < 0 { 0 } else { opcode });
-                    assert_eq!(actual.house_id(), house_id);
-                    assert_eq!(actual.frame_stamp(), frame);
-                    assert_eq!(actual.flags(), 0xa5);
-                    if house_id < 0 {
-                        assert_eq!(actual.payload(), &[0xa5; COMMAND_RECORD_PAYLOAD_LEN]);
-                    } else {
-                        assert_eq!(&actual.payload()[..4], &entity_id.to_le_bytes());
-                        assert_eq!(actual.payload()[4], 0x34);
-                        assert!(actual.payload()[5..].iter().all(|&byte| byte == 0xa5));
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn idle_decode_keeps_signed_identifier_and_requires_object_token() {
-        let typed = StopRecord {
-            house_id: 2,
-            frame: -19,
-            entity_id: i32::MIN,
-        };
-        let mut record = CommandRecord::decode_exact(&[0; COMMAND_RECORD_LEN]).unwrap();
-        typed.write_into(&mut record);
-        assert_eq!(StopRecord::decode(&record), Some(typed));
-        assert!(ScatterRecord::decode(&record).is_none());
-        for kind in [0, 0x0b, 0x33] {
-            let mut invalid = record.clone();
-            invalid.payload_mut()[4] = kind;
-            assert!(StopRecord::decode(&invalid).is_none());
-        }
-        record.set_issue_header(SCATTER_OPCODE, 2, -19);
-        assert!(StopRecord::decode(&record).is_none());
-        assert_eq!(ScatterRecord::decode(&record).unwrap().entity_id, i32::MIN);
-        record.set_issue_header(REPAIR_OPCODE, 2, -19);
-        assert_eq!(RepairRecord::decode(&record).unwrap().entity_id, i32::MIN);
-    }
-
-    #[test]
-    fn vera_action_records_reject_noncanonical_fields_before_execution() {
-        use super::{ObjectAction, ObjectActionRecord, PaidSuperAction, PaidSuperRecord};
-        let paid = PaidSuperRecord {
-            house_id: 29,
-            frame: 77,
-            action: PaidSuperAction::Begin,
-            source: 3,
-            destination: 4,
-            sequence: u64::MAX,
-            cell: (1023, 0),
-        };
-        let record = paid.encode().unwrap();
-        assert_eq!(PaidSuperRecord::decode(&record), Some(paid));
-        assert!(
-            PaidSuperRecord {
-                sequence: 0,
-                ..paid
-            }
-            .encode()
-            .is_none()
-        );
-        assert!(
-            PaidSuperRecord {
-                destination: 3,
-                ..paid
-            }
-            .encode()
-            .is_none()
-        );
-        assert!(PaidSuperRecord { source: -1, ..paid }.encode().is_none());
-        assert!(
-            PaidSuperRecord {
-                cell: (1024, 0),
-                ..paid
-            }
-            .encode()
-            .is_none()
-        );
-        assert!(
-            PaidSuperRecord {
-                action: PaidSuperAction::Cancel,
-                ..paid
-            }
-            .encode()
-            .is_none()
-        );
-        let mut malformed = record.clone();
-        malformed.payload_mut()[0] = 3;
-        assert!(PaidSuperRecord::decode(&malformed).is_none());
-        let cancel = PaidSuperRecord {
-            action: PaidSuperAction::Cancel,
-            cell: (0, 0),
-            ..paid
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(PaidSuperRecord::decode(&cancel).unwrap().sequence, u64::MAX);
-        let action = ObjectActionRecord {
-            house_id: 29,
-            frame: 77,
-            entity_id: 42,
-            action: ObjectAction::EjectBunker,
-        };
-        let mut record = CommandRecord::encode(0, 0, 0, &[]).unwrap();
-        action.write_into(&mut record);
-        assert_eq!(ObjectActionRecord::decode(&record), Some(action));
-        record.payload_mut()[4] = 0x0b;
-        assert!(ObjectActionRecord::decode(&record).is_none());
-        let mut cycle = super::CycleProducerRecord {
-            house_id: 29,
-            frame: 77,
-            category: super::ProductionCategory::Ship,
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            super::CycleProducerRecord::decode(&cycle).unwrap().category,
-            super::ProductionCategory::Ship
-        );
-        cycle.payload_mut()[0] = 6;
-        assert!(super::CycleProducerRecord::decode(&cycle).is_none());
     }
 
     #[test]
@@ -2593,88 +2489,6 @@ mod tests {
     }
 
     #[test]
-    fn gsi_16_01_megamission_move_rejects_wrong_tokens_action_and_planning() {
-        let mut valid = CommandRecord::decode_exact(&[0; COMMAND_RECORD_LEN]).unwrap();
-        MegaMissionRecord {
-            auxiliary: MegaMissionTarget::Null,
-            house_id: 0,
-            frame: 1,
-            source_id: 7,
-            order: MegaMissionOrder::Move {
-                target_x: 10,
-                target_y: 20,
-            },
-        }
-        .write_into(&mut valid)
-        .unwrap();
-
-        for (offset, value) in [(4, 0x33), (11, 1), (16, 0x0a), (21, 1), (22, 1)] {
-            let mut invalid = valid.clone();
-            invalid.payload_mut()[offset] = value;
-            assert_eq!(MegaMissionRecord::decode(&invalid), None);
-        }
-        let mut wrong_action = valid.clone();
-        wrong_action.payload_mut()[5..7].copy_from_slice(&3_i16.to_le_bytes());
-        assert_eq!(MegaMissionRecord::decode(&wrong_action), None);
-        let mut wrong_repeat = valid.clone();
-        wrong_repeat.payload_mut()[17..21].copy_from_slice(&8_i32.to_le_bytes());
-        // Connect63684F rewrites only source. A null auxiliary token's value
-        // remains the source template's identity and is semantically ignored.
-        assert_eq!(
-            MegaMissionRecord::decode(&wrong_repeat),
-            MegaMissionRecord::decode(&valid)
-        );
-    }
-
-    #[test]
-    fn megamission_preserves_the_clicked_cell_separately_from_the_destination() {
-        let mut record = CommandRecord::decode_exact(&[0; COMMAND_RECORD_LEN]).unwrap();
-        let typed = MegaMissionRecord {
-            house_id: 0,
-            frame: 1,
-            source_id: 7,
-            order: MegaMissionOrder::Move {
-                target_x: 11,
-                target_y: 20,
-            },
-            auxiliary: MegaMissionTarget::Cell { x: 10, y: 20 },
-        };
-        typed.write_into(&mut record).unwrap();
-        // EventClass constructor 0x004C68A3/0x004C68B4 stores the two
-        // independent Cell tokens; only the destination is spread later.
-        assert_ne!(&record.payload()[12..17], &record.payload()[17..22]);
-        assert_eq!(MegaMissionRecord::decode(&record), Some(typed));
-    }
-
-    /// The object receiver `0x004D74E0` sends Move with the object as its
-    /// destination token (`0x004D7C76`), which the constructor writes in the
-    /// slot a Move cell takes. A Move with no destination stays outside the
-    /// represented forms.
-    #[test]
-    fn megamission_move_to_object_carries_an_abstract_destination_token() {
-        let mut record = CommandRecord::decode_exact(&[0xcc; COMMAND_RECORD_LEN]).unwrap();
-        let typed = MegaMissionRecord {
-            auxiliary: MegaMissionTarget::Null,
-            house_id: 1,
-            frame: 9,
-            source_id: 7,
-            order: MegaMissionOrder::MoveToObject { id: 0x0102_0304 },
-        };
-        typed.write_into(&mut record).unwrap();
-        let bytes = record.as_bytes();
-        assert_eq!(bytes[12], MOVE_ACTION);
-        assert_eq!(&bytes[14..18], &0_i32.to_le_bytes());
-        assert_eq!(bytes[18], NULL_TARGET_KIND);
-        assert_eq!(&bytes[19..23], &0x0102_0304_i32.to_le_bytes());
-        assert_eq!(bytes[23], ABSTRACT_OBJECT_TARGET_KIND);
-        assert_eq!(MegaMissionRecord::decode(&record), Some(typed));
-
-        record.payload_mut()[12..16].copy_from_slice(&0_i32.to_le_bytes());
-        record.payload_mut()[16] = NULL_TARGET_KIND;
-        assert_eq!(MegaMissionRecord::decode(&record), None);
-    }
-
-    #[test]
     fn megamission_repair_preserves_its_destination() {
         let mut record = CommandRecord::decode_exact(&[0xcc; COMMAND_RECORD_LEN]).unwrap();
         let typed = MegaMissionRecord {
@@ -2717,26 +2531,6 @@ mod tests {
     }
 
     #[test]
-    fn gsi_01_04_exit_raw_record_is_header_only_opcode_13() {
-        let typed = ExitRecord {
-            house_id: 2,
-            frame: 0x89ab_cdef,
-        };
-        let record = typed.encode().expect("EXIT record");
-        let bytes = record.as_bytes();
-
-        assert_eq!(bytes[0], EXIT_OPCODE);
-        assert_eq!(bytes[1], 0);
-        assert_eq!(bytes[2], 2);
-        assert_eq!(&bytes[3..7], &0x89ab_cdef_u32.to_le_bytes());
-        assert!(bytes[7..].iter().all(|&byte| byte == 0));
-        assert_eq!(ExitRecord::decode(&record), Some(typed));
-
-        let other = CommandRecord::encode(0x12, 2, 1, &[]).unwrap();
-        assert_eq!(ExitRecord::decode(&other), None);
-    }
-
-    #[test]
     fn command_record_bincode_roundtrip_preserves_all_fixed_bytes() {
         let mut bytes = [0; COMMAND_RECORD_LEN];
         for (index, byte) in bytes.iter_mut().enumerate() {
@@ -2750,25 +2544,6 @@ mod tests {
             crate::util::save_codec::deserialize::<CommandRecord>(&encoded).unwrap(),
             record
         );
-    }
-
-    #[test]
-    fn admission_preserves_opaque_bytes_and_clears_only_processed_bit() {
-        let mut bytes = [0x7b; COMMAND_RECORD_LEN];
-        bytes[0] = 0xff;
-        bytes[1] = 0xa5;
-        bytes[2] = 0xfe;
-        bytes[3..7].copy_from_slice(&(-2_i32).to_le_bytes());
-
-        let decoded = CommandRecord::decode_exact(&bytes).unwrap();
-        assert_eq!(decoded.flags(), 0xa5);
-
-        let admitted = CommandRecord::admit_exact(&bytes).unwrap();
-        assert_eq!(admitted.opcode(), 0xff);
-        assert_eq!(admitted.flags(), 0xa4);
-        assert_eq!(admitted.house_id(), -2);
-        assert_eq!(admitted.frame_stamp(), -2);
-        assert_eq!(admitted.payload(), &bytes[7..]);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::sim::scenario_bootstrap::{
 };
 use crate::sim::scenario_session::ScenarioSession;
 use crate::skirmish_launch::{
-    PreFillHouseRoster, SKIRMISH_MAX_SLOT_COUNT, SkirmishAiSlot, SkirmishHumanSlot,
+    BotSeat, PreFillHouseRoster, SKIRMISH_MAX_SLOT_COUNT, SkirmishAiSlot, SkirmishHumanSlot,
     SkirmishLaunchMode, SkirmishLaunchOptions, SkirmishLaunchSession,
 };
 use crate::skirmish_modes::MpModeClass;
@@ -73,6 +73,11 @@ pub struct AuthoredMatchStart {
     personal_rules: PersonalRules,
     #[serde(skip_serializing_if = "Option::is_none")]
     campaign_carry_over: Option<CampaignCarryOver>,
+    /// The bot seats (RFC 0001 6j): playback reads each file from the Bots
+    /// folder and checks its digest, as the launch did. Left out while
+    /// empty, so a replay without bots reads as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bot_seats: Vec<BotSeat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,7 +91,7 @@ struct MatchMode {
 }
 
 impl MatchStartBlueprint {
-    pub(super) fn capture(
+    pub fn capture(
         launch: ReplayLaunchInput<'_>,
         admitted: &ScenarioSession,
         options: ReplayStartOptions,
@@ -130,6 +135,7 @@ impl MatchStartBlueprint {
             quick_coop_starts: options.quick_coop_starts,
             personal_rules: options.personal_rules,
             campaign_carry_over: options.campaign_carry_over,
+            bot_seats: launch.bot_seats().to_vec(),
         };
         let launch = if scripted_lockstep(admitted) {
             ReplayLaunch::Campaign(CampaignReplayStart::Slots(facts))
@@ -155,7 +161,7 @@ impl MatchStartBlueprint {
         }
     }
 
-    pub(super) fn map_houses(&self) -> Option<&AuthoredCampaignStart> {
+    pub fn map_houses(&self) -> Option<&AuthoredCampaignStart> {
         match self.launch() {
             ReplayLaunch::Campaign(CampaignReplayStart::MapHouses(start)) => {
                 Some(&start.map_houses)
@@ -170,7 +176,7 @@ impl MatchStartBlueprint {
         &self.launch
     }
 
-    pub(super) fn admitted(&self) -> &ScenarioSession {
+    pub fn admitted(&self) -> &ScenarioSession {
         &self.admitted
     }
 
@@ -178,13 +184,13 @@ impl MatchStartBlueprint {
         self.slot_facts()?.campaign_carry_over.as_ref()
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if let Some(start) = self.map_houses() {
             start.validate()?;
             anyhow::ensure!(
                 self.admitted.execution_topology().is_lockstep()
                     && self.admitted.multiplayer_mode_class().is_none()
-                    && self.admitted.campaign_mission_counter() == Some(start.mission_counter)
+                    && self.admitted.campaign_mission_counter() == Some(start.mission_counter())
                     && self.admitted.rule_policy() == start.rule_policy(),
                 "MapHouses replay disagrees with admitted campaign startup"
             );
@@ -239,7 +245,11 @@ impl MatchStartBlueprint {
         Ok(())
     }
 
-    pub(super) fn launch_descriptor(&self, map_file: &str) -> Result<MatchLaunchDescriptor> {
+    pub(super) fn launch_descriptor(
+        &self,
+        map_file: &str,
+        vera_commander_slots: &[u8],
+    ) -> Result<MatchLaunchDescriptor> {
         self.validate()?;
         let facts = self
             .slot_facts()
@@ -266,14 +276,22 @@ impl MatchStartBlueprint {
             options,
         );
         session.ai_player_count = facts.options.ai_players;
+        session.previous_vera_slots = session
+            .opponents
+            .iter()
+            .map(|opponent| opponent.raw_slot_index)
+            .filter(|slot| !vera_commander_slots.contains(slot))
+            .collect();
         session.retain_recorded_house_roster(facts.constructor_roster.clone());
+        session
+            .set_bot_seats(facts.bot_seats.clone())
+            .map_err(anyhow::Error::msg)
+            .context("invalid replay bot seats")?;
         let mut launch = MatchLaunchDescriptor::from_resolved(session)
             .map_err(anyhow::Error::msg)
             .context("invalid replay launch")?
+            .with_rule_policy(self.admitted.rule_policy())
             .with_control_grants(self.admitted.control_grants().to_vec());
-        if !self.admitted.has_stock_rule_policy() {
-            launch = launch.with_rule_policy(self.admitted.rule_policy());
-        }
         if facts.quick_coop_starts {
             launch = launch.with_quick_coop_starts();
         }

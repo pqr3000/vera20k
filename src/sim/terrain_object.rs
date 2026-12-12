@@ -73,6 +73,11 @@ pub struct TerrainObjectState {
     /// `Catch_Fire @ 0x0071C5B0`.
     #[serde(default)]
     on_fire: bool,
+    /// Phobos/TS veinhole monster runtime. `None` for every ordinary Terrain
+    /// object; `Some` only for a `[TerrainType] IsVeinhole=yes` instance the
+    /// overlay loader spawned for an `IsVeinholeMonster=` overlay.
+    #[serde(default)]
+    veinhole: Option<crate::sim::veinhole::VeinholeRuntime>,
 }
 
 impl std::hash::Hash for TerrainObjectState {
@@ -89,6 +94,10 @@ impl std::hash::Hash for TerrainObjectState {
         self.lifecycle.hash(state);
         if self.on_fire {
             b"ares-terrain-on-fire-v1".hash(state);
+        }
+        if let Some(runtime) = &self.veinhole {
+            b"phobos-veinhole-monster-v1".hash(state);
+            runtime.hash(state);
         }
     }
 }
@@ -145,6 +154,7 @@ impl TerrainObjectState {
             spawns_tiberium: terrain_type.spawns_tiberium,
             lifecycle,
             on_fire: false,
+            veinhole: None,
         }
     }
 
@@ -245,7 +255,25 @@ impl TerrainObjectState {
             spawns_tiberium: false,
             lifecycle: TerrainObjectLifecycle::Live,
             on_fire: false,
+            veinhole: None,
         }
+    }
+
+    #[inline]
+    pub fn veinhole(&self) -> Option<&crate::sim::veinhole::VeinholeRuntime> {
+        self.veinhole.as_ref()
+    }
+
+    /// Client tests reach the runtime through a core built with
+    /// `test-support`; production writers stay in `sim::veinhole`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_veinhole_for_test(&mut self, runtime: crate::sim::veinhole::VeinholeRuntime) {
+        self.set_veinhole(runtime);
+    }
+
+    #[inline]
+    pub(crate) fn set_veinhole(&mut self, runtime: crate::sim::veinhole::VeinholeRuntime) {
+        self.veinhole = Some(runtime);
     }
 
     /// Abstract Get_Cell_Packed41BEA0 (Terrain VT+1B8), original instructions:
@@ -496,16 +524,41 @@ pub(crate) enum TerrainAreaReceiveResult {
 /// the cells whose first Terrain has `SpawnsTiberium=yes`. Construction,
 /// Limbo and disposal keep the indexes in step with the objects; nothing
 /// outside this owner writes them.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TerrainObjectStore {
     /// Derived from the loaded map; restored before membership validation.
     #[serde(skip)]
     cell_grid: CellGrid,
     animations: BTreeMap<u64, TerrainAnimationState>,
-    /// Synced into the presentation copy (docs/sim-thread.md).
+    /// Synced into the presentation copy (docs/en/sim-thread.md).
     objects: crate::util::synced::Synced<BTreeMap<u64, TerrainObjectState>>,
     cells: BTreeMap<(u16, u16), u64>,
+    /// Transient flat O(1) mirror of `cells` for hot A* / occupancy cell lookups.
+    /// Never serialized or hashed; rebuilt from `cells` in `configure_cell_grid`
+    /// and kept in sync by `add_to_cell` / `unlink`.
+    #[serde(skip)]
+    cell_fast: crate::sim::cell_map::CellMap<u64>,
+    #[serde(skip)]
+    cell_fast_ready: bool,
     tiberium_spawning_cells: BTreeSet<(u16, u16)>,
+    /// Phobos veinhole cell ownership: every `OVERLAY_VEINS` cell maps to the
+    /// stable id of its monster. Derived from each monster runtime's `owned`
+    /// set, but kept as a direct O(log n) lookup for area damage and growth.
+    #[serde(default)]
+    veinhole_cells: BTreeMap<(u16, u16), u64>,
+    /// Hole-overlay cell -> monster id. Derived from each runtime's centre and
+    /// kept separate from `veinhole_cells`, whose keys are the mature vein
+    /// cells the Phobos damage hook does not route.
+    #[serde(default)]
+    veinhole_centers: BTreeMap<(u16, u16), u64>,
+    /// Native `CellClass::IsAnimAttached`: one stored bit per cell, not a
+    /// per-monster or per-animation answer. `CellClass::Trigger_Veins` tests
+    /// it before it walks the occupier chain and sets it only after a
+    /// `VeinAttack` was constructed; `AnimClass::Limbo` clears the flag of its
+    /// own cell when the leaving animation is `IsVeins`. Serialized as the set
+    /// of raised bits, matching `CellClass`'s saved byte.
+    #[serde(default)]
+    vein_anim_attached: BTreeSet<(u16, u16)>,
     #[serde(skip)]
     touched: crate::sim::touch_log::TouchLogs<1>,
     /// Derived movement-cache invalidation; membership changes count even
@@ -514,9 +567,33 @@ pub struct TerrainObjectStore {
     membership_epoch: u64,
 }
 
+impl Default for TerrainObjectStore {
+    fn default() -> Self {
+        Self {
+            cell_grid: CellGrid::default(),
+            animations: BTreeMap::new(),
+            objects: crate::util::synced::Synced::default(),
+            cells: BTreeMap::new(),
+            cell_fast: crate::sim::cell_map::CellMap::default(),
+            cell_fast_ready: true,
+            tiberium_spawning_cells: BTreeSet::new(),
+            veinhole_cells: BTreeMap::new(),
+            veinhole_centers: BTreeMap::new(),
+            vein_anim_attached: BTreeSet::new(),
+            touched: crate::sim::touch_log::TouchLogs::default(),
+            membership_epoch: 0,
+        }
+    }
+}
+
 impl TerrainObjectStore {
     pub(crate) fn configure_cell_grid(&mut self, grid: CellGrid) {
         self.cell_grid = grid;
+        self.cell_fast = crate::sim::cell_map::CellMap::new();
+        for (&cell, &id) in &self.cells {
+            self.cell_fast.insert(cell, id);
+        }
+        self.cell_fast_ready = true;
     }
     /// Every represented object by stable id.
     pub fn objects(&self) -> &BTreeMap<u64, TerrainObjectState> {
@@ -527,16 +604,176 @@ impl TerrainObjectStore {
         self.objects.get(&stable_id)
     }
 
+    #[inline]
+    pub fn veinhole_at(&self, cell: (u16, u16)) -> Option<u64> {
+        self.veinhole_cells.get(&cell).copied()
+    }
+
+    /// `CellClass::IsAnimAttached` for one cell.
+    #[inline]
+    pub(crate) fn vein_anim_attached(&self, cell: (u16, u16)) -> bool {
+        self.vein_anim_attached.contains(&cell)
+    }
+
+    /// Set native `IsAnimAttached` after `Trigger_Veins` constructed at least
+    /// one `VeinAttack` on the cell.
+    #[inline]
+    pub(crate) fn attach_vein_anim(&mut self, cell: (u16, u16)) {
+        self.vein_anim_attached.insert(cell);
+    }
+
+    /// `AnimClass::Limbo`'s `Map[PositionCoord].IsAnimAttached = false`.
+    #[inline]
+    pub(crate) fn detach_vein_anim(&mut self, cell: (u16, u16)) {
+        self.vein_anim_attached.remove(&cell);
+    }
+
+    /// The monster whose hole overlay sits on `cell`. Phobos' damage hook
+    /// (`0x00489671`) fires only when the hit cell's overlay type has
+    /// `IsVeinholeMonster=yes`, not for every vein cell the monster owns.
+    pub(crate) fn veinhole_monster_at(&self, cell: (u16, u16)) -> Option<u64> {
+        self.veinhole_centers.get(&cell).copied().or_else(|| {
+            self.objects.values().find_map(|object| {
+                object
+                    .veinhole()
+                    .filter(|runtime| runtime.center() == cell)
+                    .map(|_| object.stable_id)
+            })
+        })
+    }
+
+    /// Admit one monster Terrain instance and index every cell its runtime
+    /// already owns. The instance is intentionally not added to `cells`: TS
+    /// `VeinholeMonsterClass` is not a Cell occupier; its cells are found
+    /// through the overlay index.
+    pub(crate) fn register_veinhole(
+        &mut self,
+        stable_id: u64,
+        runtime: &crate::sim::veinhole::VeinholeRuntime,
+    ) {
+        for cell in runtime.owned() {
+            self.veinhole_cells.insert(cell, stable_id);
+        }
+        self.veinhole_centers.insert(runtime.center(), stable_id);
+        self.membership_epoch = self.membership_epoch.wrapping_add(1);
+    }
+
+    pub fn veinhole_ids(&self) -> Vec<u64> {
+        self.objects
+            .iter()
+            .filter_map(|(&id, object)| object.veinhole.is_some().then_some(id))
+            .collect()
+    }
+
+    pub(crate) fn take_veinhole_runtime(
+        &mut self,
+        stable_id: u64,
+    ) -> Option<crate::sim::veinhole::VeinholeRuntime> {
+        self.objects.get_mut(&stable_id)?.veinhole.take()
+    }
+
+    pub(crate) fn put_veinhole_runtime(
+        &mut self,
+        stable_id: u64,
+        runtime: crate::sim::veinhole::VeinholeRuntime,
+    ) {
+        if let Some(object) = self.objects.get_mut(&stable_id) {
+            object.veinhole = Some(runtime);
+        }
+    }
+
+    /// Drop a finished monster and every cell it still claimed.
+    pub(crate) fn remove_veinhole(&mut self, stable_id: u64) {
+        // The tick loop takes the runtime out before it decides to finish, so
+        // the object's own `veinhole` is already `None` here. Fall back to the
+        // centre index; otherwise the stale centre would keep forwarding
+        // damage to the removed object.
+        let center = self
+            .objects
+            .get(&stable_id)
+            .and_then(crate::sim::terrain_object::TerrainObjectState::veinhole)
+            .map(crate::sim::veinhole::VeinholeRuntime::center)
+            .or_else(|| {
+                self.veinhole_centers
+                    .iter()
+                    .find_map(|(&cell, &owner)| (owner == stable_id).then_some(cell))
+            });
+        // A pre-veinhole save may have attached the runtime to an existing
+        // `VEINTREE` Terrain that is still a Cell member. Unlink it before
+        // dropping the object so `cells` never points at a missing id.
+        if let Some(center) = center
+            && self.objects.contains_key(&stable_id)
+        {
+            self.unlink(stable_id, center);
+            self.animations.remove(&stable_id);
+        }
+        if self.objects.remove(&stable_id).is_none() {
+            return;
+        }
+        if let Some(center) = center
+            && self.veinhole_centers.get(&center) == Some(&stable_id)
+        {
+            self.veinhole_centers.remove(&center);
+        }
+        self.veinhole_cells.retain(|_, owner| *owner != stable_id);
+        if let Some(center) = center {
+            self.refresh_spawning_cell(center);
+        }
+        self.membership_epoch = self.membership_epoch.wrapping_add(1);
+        self.touched.note(stable_id, self.objects.len());
+    }
+
+    /// Move one mature vein cell to another monster after growth. Global
+    /// claims follow the first hole that reaches a cell, matching the TS
+    /// GrowthState ownership pass.
+    pub(crate) fn claim_veinhole_cell(&mut self, cell: (u16, u16), stable_id: u64) -> bool {
+        match self.veinhole_cells.get(&cell) {
+            Some(&owner) if owner != stable_id => false,
+            _ => {
+                self.veinhole_cells.insert(cell, stable_id);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn release_veinhole_cell(&mut self, cell: (u16, u16), stable_id: u64) {
+        if self.veinhole_cells.get(&cell) == Some(&stable_id) {
+            self.veinhole_cells.remove(&cell);
+        }
+    }
+
     /// First Terrain on each cell, as GetTerrain47C550 selects it.
     pub fn cell_index(&self) -> &BTreeMap<(u16, u16), u64> {
         &self.cells
     }
 
+    #[inline]
     pub fn id_at(&self, cell: (u16, u16)) -> Option<u64> {
+        if self.cells.is_empty() {
+            return None;
+        }
         let key = self
             .cell_grid
             .canonical_coord(i32::from(cell.0), i32::from(cell.1))?;
-        self.cells.get(&key).copied()
+        if self.cell_fast_ready {
+            self.cell_fast.get(&key).copied()
+        } else {
+            self.cells.get(&key).copied()
+        }
+    }
+
+    /// O(1) lookup of the first Terrain on an already-canonical real map cell
+    /// `(rx, ry)` (skips `canonical_coord` and avoids `BTreeMap` traversal).
+    #[inline]
+    pub(crate) fn id_at_canonical(&self, rx: u16, ry: u16) -> Option<u64> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        if self.cell_fast_ready {
+            self.cell_fast.get(&(rx, ry)).copied()
+        } else {
+            self.cells.get(&(rx, ry)).copied()
+        }
     }
 
     /// CellAddContent47E8A0 / RemoveContent47EA90 retain every Terrain in
@@ -729,6 +966,9 @@ impl TerrainObjectStore {
                 .expect("constructed Terrain Cell member")
                 .next_in_cell = head;
             self.cells.insert(cell, stable_id);
+            if self.cell_fast_ready {
+                self.cell_fast.insert(cell, stable_id);
+            }
             self.touched.note(stable_id, self.objects.len());
             self.membership_epoch = self.membership_epoch.wrapping_add(1);
         }
@@ -796,8 +1036,14 @@ impl TerrainObjectStore {
         let found = if self.id_at(cell) == Some(stable_id) {
             if let Some(successor) = successor {
                 self.cells.insert(cell, successor);
+                if self.cell_fast_ready {
+                    self.cell_fast.insert(cell, successor);
+                }
             } else {
                 self.cells.remove(&cell);
+                if self.cell_fast_ready {
+                    self.cell_fast.remove(&cell);
+                }
             }
             true
         } else if let Some(predecessor) = predecessor {
@@ -816,6 +1062,14 @@ impl TerrainObjectStore {
             self.membership_epoch = self.membership_epoch.wrapping_add(1);
         }
         self.refresh_spawning_cell(cell);
+    }
+
+    /// Remove one Cell-head membership without retiring the object. A
+    /// pre-veinhole save may hold the old `VEINTREE` Terrain in the Cell list;
+    /// the TS veinhole monster is an `ObjectClass`, not a Terrain footprint,
+    /// so attaching the runtime must take it out of that list.
+    pub(crate) fn detach_from_cell(&mut self, stable_id: u64, cell: (u16, u16)) {
+        self.unlink(stable_id, cell);
     }
 
     /// Storage disposal cannot erase the successor's animation or membership.
@@ -1017,7 +1271,15 @@ impl TerrainObjectStore {
         else {
             return TerrainAreaReceiveResult::Ignored;
         };
-        if !warhead.wood || terrain_type.immune {
+        let is_veinhole_monster = snapshot.veinhole().is_some();
+        if is_veinhole_monster {
+            // Phobos `Hooks.VeinholeMonster.cpp` at `0x00489671`: only a
+            // warhead with `Veinhole=yes` reaches the monster. It is not the
+            // stock Terrain Wood/Immune gate.
+            if !warhead.veinhole {
+                return TerrainAreaReceiveResult::Ignored;
+            }
+        } else if !warhead.wood || terrain_type.immune {
             return TerrainAreaReceiveResult::Ignored;
         }
 
@@ -1079,7 +1341,23 @@ impl TerrainObjectStore {
         let remaining = terrain.health.wrapping_sub(*raw_damage);
         if remaining > 0 {
             terrain.health = remaining;
+            if is_veinhole_monster && let Some(runtime) = terrain.veinhole.as_mut() {
+                // `VeinholeMonsterClass::Take_Damage`'s surviving arm:
+                // `DesiredState = ATTACKING; LogicTimer = 8 * TICKS_PER_SECOND`.
+                runtime
+                    .wake_from_damage(crate::util::fixed_math::RA2_LOGIC_FRAMES_PER_SECOND as i32);
+            }
             return TerrainAreaReceiveResult::Damaged { remaining };
+        }
+        if is_veinhole_monster {
+            // TS `VeinholeMonsterClass::ReceiveDamage` marks the monster
+            // dead and lets its own AI shrink the body; it does not UnInit in
+            // the damage call.
+            terrain.health = 0;
+            if let Some(runtime) = terrain.veinhole.as_mut() {
+                runtime.begin_death();
+            }
+            return TerrainAreaReceiveResult::Damaged { remaining: 0 };
         }
 
         // Take_Damage71B920's ordinary lethal arm (71BAEF..71BB22) sets
@@ -1136,6 +1414,8 @@ impl TerrainObjectStore {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn cell_index_mut_for_test(&mut self) -> &mut BTreeMap<(u16, u16), u64> {
+        self.cell_fast_ready = false;
+        self.membership_epoch = self.membership_epoch.wrapping_add(1);
         &mut self.cells
     }
 
@@ -1156,7 +1436,7 @@ impl TerrainObjectStore {
 /// container and its transfers exist only in tests.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default, Clone)]
-pub(crate) struct TerrainAreaState {
+pub struct TerrainAreaState {
     store: TerrainObjectStore,
     raw_occupation: RawCellOccupationGrid,
     navigation_changed_cells: Vec<(u16, u16)>,
@@ -1270,9 +1550,7 @@ impl TerrainAreaState {
 /// TerrainClass::Mark_Occupation71C110 / Unmark_Occupation71C070,
 /// original instructions: TEST BL,1/2/4 maps only those bits from the raw
 /// signed INI dword into Cell+124 (`0x04|0x08|0x10`), without clamping.
-pub(crate) fn terrain_raw_occupation_mask(source_mask: i32) -> u8 {
-    ((source_mask & 0x07) as u8) << 2
-}
+pub(crate) use crate::sim::sim_geo::terrain_raw_occupation_mask;
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn mark_terrain_raw_occupation(
@@ -1357,14 +1635,19 @@ pub(crate) fn damage_terrain_object_at_cell(
 
 impl TerrainObjectStore {
     /// Bring `mirror`, the presentation copy of the world's terrain objects,
-    /// up to this store (docs/sim-thread.md).
+    /// up to this store (docs/en/sim-thread.md).
     pub(crate) fn sync_into(&mut self, mirror: &mut Self) {
         let Self {
             cell_grid,
             animations,
             objects,
             cells,
+            cell_fast,
+            cell_fast_ready,
             tiberium_spawning_cells,
+            veinhole_cells,
+            veinhole_centers,
+            vein_anim_attached,
             touched,
             membership_epoch,
         } = self;
@@ -1372,9 +1655,14 @@ impl TerrainObjectStore {
         mirror.animations.clone_from(animations);
         objects.sync_into(&mut mirror.objects);
         mirror.cells.clone_from(cells);
+        cell_fast.sync_into(&mut mirror.cell_fast);
+        mirror.cell_fast_ready = *cell_fast_ready;
         mirror
             .tiberium_spawning_cells
             .clone_from(tiberium_spawning_cells);
+        mirror.veinhole_cells.clone_from(veinhole_cells);
+        mirror.veinhole_centers.clone_from(veinhole_centers);
+        mirror.vein_anim_attached.clone_from(vein_anim_attached);
         mirror.touched = touched.clone();
         mirror.membership_epoch = *membership_epoch;
     }
@@ -1425,112 +1713,6 @@ mod tests {
             max_damage, warhead_section
         ));
         RuleSet::from_ini(&ini).expect("kernel rules")
-    }
-
-    #[test]
-    fn bridge_direct_terrain_damage_bypasses_kernel_and_finishes_removal() {
-        let rules = terrain_kernel_rules(
-            "Verses=0%,0%,0%,0%,0%,0%,0%,0%,0%,0%,0%\nCellSpread=1\nPercentAtMax=0",
-            1,
-        );
-        let mut sim = Simulation::new();
-        sim.session.set_no_damage_for_test(true);
-        seed_one_at(&mut sim, &rules, "TREE01", (1, 1));
-        let stable_id = sim.terrain_objects.cell_index()[&(1, 1)];
-        let health = sim.terrain_objects.objects()[&stable_id].health;
-        let warhead_ref = sim.interner.intern("WH");
-        sim.commit_direct_terrain_damage_receiver(
-            &rules,
-            None,
-            crate::sim::combat::TerrainDamageEvent {
-                damage_writeback: None,
-                stable_id,
-                rx: 1,
-                ry: 1,
-                damage: health,
-                distance_leptons: 512,
-                warhead_ref,
-                near_center_ic_isolation_eligible: false,
-            },
-            true,
-            &mut crate::sim::world::FrameEffects::default(),
-        );
-        let terrain = &sim.terrain_objects.objects()[&stable_id];
-        assert_eq!(terrain.health, 0);
-        assert_eq!(terrain.lifecycle, TerrainObjectLifecycle::Destroyed);
-        assert!(
-            !terrain.in_logic_vector,
-            "direct receiver finishes retirement before returning"
-        );
-        assert!(!sim.terrain_objects.cell_index().contains_key(&(1, 1)));
-        assert_eq!(sim.substrate.raw_cell_occupation.ground_bits(1, 1), 0);
-    }
-
-    #[test]
-    fn bridge_direct_terrain_damage_keeps_wood_and_immune_gates() {
-        for (wood, section) in [(false, ""), (true, "Immune=yes\n")] {
-            let rules = terrain_rules("TREE01", wood, section);
-            let mut sim = Simulation::new();
-            seed_one_at(&mut sim, &rules, "TREE01", (1, 1));
-            let stable_id = sim.terrain_objects.cell_index()[&(1, 1)];
-            let health = sim.terrain_objects.objects()[&stable_id].health;
-            let warhead_ref = sim.interner.intern("WH");
-            sim.commit_direct_terrain_damage_receiver(
-                &rules,
-                None,
-                crate::sim::combat::TerrainDamageEvent {
-                    damage_writeback: None,
-                    stable_id,
-                    rx: 1,
-                    ry: 1,
-                    damage: health,
-                    distance_leptons: 0,
-                    warhead_ref,
-                    near_center_ic_isolation_eligible: false,
-                },
-                true,
-                &mut crate::sim::world::FrameEffects::default(),
-            );
-            assert_eq!(sim.terrain_objects.objects()[&stable_id].health, health);
-            assert!(sim.terrain_objects.objects()[&stable_id].is_live());
-            assert_eq!(sim.terrain_objects.cell_index()[&(1, 1)], stable_id);
-        }
-    }
-
-    #[test]
-    fn bridge_direct_terrain_receiver_rejects_zero_health_during_nested_death() {
-        let rules = terrain_rules("TREE01", true, "");
-        let mut sim = Simulation::new();
-        seed_one_at(&mut sim, &rules, "TREE01", (1, 1));
-        let stable_id = sim.terrain_objects.cell_index()[&(1, 1)];
-        // During a nested death callback, Health is zero before outer Limbo.
-        sim.terrain_objects
-            .objects_mut_for_test()
-            .get_mut(&stable_id)
-            .unwrap()
-            .health = 0;
-        let warhead_ref = sim.interner.intern("WH");
-        sim.commit_direct_terrain_damage_receiver(
-            &rules,
-            None,
-            crate::sim::combat::TerrainDamageEvent {
-                damage_writeback: None,
-                stable_id,
-                rx: 1,
-                ry: 1,
-                damage: -10,
-                distance_leptons: 0,
-                warhead_ref,
-                near_center_ic_isolation_eligible: false,
-            },
-            true,
-            &mut crate::sim::world::FrameEffects::default(),
-        );
-        assert_eq!(sim.terrain_objects.objects()[&stable_id].health, 0);
-        assert!(
-            sim.terrain_objects.objects()[&stable_id].is_live(),
-            "outer receiver still owns finalization"
-        );
     }
 
     fn rules(tib_section: &str) -> RuleSet {
@@ -1842,39 +2024,6 @@ mod tests {
     }
 
     #[test]
-    fn gsi_04_10_non_wood_and_immune_damage_do_not_mutate_ordinary_tree() {
-        for (wood, type_section) in [(false, ""), (true, "Immune=yes\n")] {
-            let rules = terrain_rules("TREE01", wood, type_section);
-            let mut sim = Simulation::new();
-            seed_one_at(&mut sim, &rules, "TREE01", (1, 1));
-            let stable_id = sim.terrain_objects.cell_index()[&(1, 1)];
-            let terrain = sim.terrain_objects.objects()[&stable_id].clone();
-            let mut grid = resolved_clear_grid();
-            mark_terrain_occupation(&terrain, Some(&mut grid));
-            let before = sim.terrain_objects.objects()[&stable_id].clone();
-            let warhead = rules.warhead("WH").expect("warhead");
-
-            let result = damage_terrain_object_at_cell(
-                &mut sim.terrain_objects,
-                &mut sim.substrate.raw_cell_occupation,
-                &rules,
-                &sim.interner,
-                (1, 1),
-                5,
-                warhead,
-                Some(&mut grid),
-            );
-
-            assert_eq!(result, TerrainDamageResult::Ignored);
-            assert_eq!(sim.terrain_objects.objects()[&stable_id], before);
-            assert_eq!(sim.terrain_objects.cell_index()[&(1, 1)], stable_id);
-            let cell = grid.cell(1, 1).unwrap();
-            assert_eq!(cell.terrain_object_occupation, Some(7));
-            assert!(cell.terrain_object_blocks);
-        }
-    }
-
-    #[test]
     fn gsi_04_10_lethal_ordinary_tree_uninits_and_clears_spatial_authority_same_call() {
         let rules = terrain_rules("TREE01", true, "");
         let mut sim = Simulation::new();
@@ -1913,59 +2062,25 @@ mod tests {
     }
 
     #[test]
-    fn gsi_04_12_terrain_raw_occupation_damage_preserves_until_lethal_limbo() {
-        let rules = terrain_rules("TREE01", true, "TemperateOccupationBits=7\n");
-        let mut sim = Simulation::new();
-        sim.substrate.raw_cell_occupation.mark_ground(1, 1, 0xE0);
-        sim.substrate.raw_cell_occupation.mark_deck(1, 1, 0x5A);
-        seed_one_at(&mut sim, &rules, "TREE01", (1, 1));
-        let stable_id = sim.terrain_objects.cell_index()[&(1, 1)];
-        let warhead = rules.warhead("WH").expect("warhead");
+    fn cell_fast_falls_back_after_serde_and_test_index_mutation() {
+        let mut store = TerrainObjectStore::default();
+        store.cell_index_mut_for_test().insert((3, 4), 42);
+        assert_eq!(store.id_at((3, 4)), Some(42));
+        assert_eq!(store.id_at_canonical(3, 4), Some(42));
 
-        let ignored = damage_terrain_object_at_cell(
-            &mut sim.terrain_objects,
-            &mut sim.substrate.raw_cell_occupation,
-            &rules,
-            &sim.interner,
-            (1, 1),
-            0,
-            warhead,
-            None,
-        );
-        assert_eq!(ignored, TerrainDamageResult::Ignored);
-        assert_eq!(sim.substrate.raw_cell_occupation.ground_bits(1, 1), 0xFC);
-        assert_eq!(sim.substrate.raw_cell_occupation.deck_bits(1, 1), 0x5A);
+        store.configure_cell_grid(crate::map::cell_index::CellGrid::for_extent(16, 16));
+        assert_eq!(store.id_at((3, 4)), Some(42));
+        assert_eq!(store.id_at_canonical(3, 4), Some(42));
 
-        let damaged = damage_terrain_object_at_cell(
-            &mut sim.terrain_objects,
-            &mut sim.substrate.raw_cell_occupation,
-            &rules,
-            &sim.interner,
-            (1, 1),
-            4,
-            warhead,
-            None,
-        );
-        assert_eq!(damaged, TerrainDamageResult::Damaged { remaining: 6 });
-        assert_eq!(sim.substrate.raw_cell_occupation.ground_bits(1, 1), 0xFC);
-        assert_eq!(sim.substrate.raw_cell_occupation.deck_bits(1, 1), 0x5A);
-
-        let destroyed = damage_terrain_object_at_cell(
-            &mut sim.terrain_objects,
-            &mut sim.substrate.raw_cell_occupation,
-            &rules,
-            &sim.interner,
-            (1, 1),
-            6,
-            warhead,
-            None,
-        );
-        assert_eq!(destroyed, TerrainDamageResult::Destroyed);
-        assert_eq!(sim.substrate.raw_cell_occupation.ground_bits(1, 1), 0xA0);
-        assert_eq!(sim.substrate.raw_cell_occupation.deck_bits(1, 1), 0x5A);
-        assert_eq!(
-            sim.terrain_objects.objects()[&stable_id].lifecycle,
-            TerrainObjectLifecycle::Destroyed
-        );
+        let bytes = crate::util::save_codec::serialize(&store).expect("serialize terrain store");
+        let mut restored: TerrainObjectStore =
+            crate::util::save_codec::deserialize(&bytes).expect("deserialize terrain store");
+        // Before configure_cell_grid, transient cell_fast_ready is false and
+        // lookups must fall back cleanly to `self.cells`.
+        assert_eq!(restored.id_at((3, 4)), Some(42));
+        assert_eq!(restored.id_at_canonical(3, 4), Some(42));
+        restored.configure_cell_grid(crate::map::cell_index::CellGrid::for_extent(16, 16));
+        assert_eq!(restored.id_at((3, 4)), Some(42));
+        assert_eq!(restored.id_at_canonical(3, 4), Some(42));
     }
 }

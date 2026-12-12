@@ -24,13 +24,12 @@ use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::occupancy::OccupancyGrid;
 use crate::sim::rng::SimRng;
 use crate::sim::world::ObjectSubstrate;
-use crate::util::forked::Forked;
 
 /// Functional infantry sub-cell positions. The original engine uses sub-cells
 /// 2 (NE), 3 (SW), 4 (SE) — three corners of the isometric diamond. Sub-cells
 /// 0 (center) and 1 (NW) are never assigned to infantry by the placement function
 /// (FUN_00481180 explicitly skips them: `if (uVar11 != 0 && uVar11 != 1)`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub const FUNCTIONAL_SUB_CELLS: [u8; 3] = [2, 3, 4];
 
 pub(crate) fn build_blocker_neighbor_counts_with_overlays(
@@ -273,7 +272,7 @@ pub(crate) fn place_infantry_in_native_cell(
     input: DriveCoord,
     priority: bool,
     gate: GroundGate<'_>,
-    rng: &mut Forked<SimRng>,
+    rng: &mut SimRng,
 ) -> Option<u8> {
     let preferred = cell_kernel::infantry_preferred_spot(CellQueryPoint {
         x: input.x,
@@ -320,7 +319,7 @@ pub(crate) fn pick_infantry_sublocation(
     entities: &EntityStore,
     rules: &crate::rules::ruleset::RuleSet,
     interner: &crate::sim::intern::StringInterner,
-    rng: &mut Forked<SimRng>,
+    rng: &mut SimRng,
     coords: DriveCoord,
 ) -> Option<(u8, bool)> {
     use crate::sim::occupancy::RawCellKey;
@@ -368,7 +367,7 @@ impl crate::sim::world::Simulation {
     /// (`0x00443182`) and Mission_Selling's crew (`0x0044A6ED`) ask it so.
     pub(crate) fn place_infantry_in_ground_cell(
         interner: &StringInterner,
-        scenario_rng: &mut Forked<SimRng>,
+        scenario_rng: &mut SimRng,
         substrate: &ObjectSubstrate,
         resolved_terrain: &Option<ResolvedTerrainGrid>,
         rules: &crate::rules::ruleset::RuleSet,
@@ -386,53 +385,29 @@ impl crate::sim::world::Simulation {
         Self::place_infantry_in_ground_key(interner, scenario_rng, substrate, rules, key, point)
     }
 
-    /// PlaceInfantryInCell with useCellCoords (`0x00481212`) on `cell`, the
-    /// two Approach calls (`0x004D5EC6`, `0x004D60E4`): `request` picks the
-    /// spot as [`Self::place_infantry_in_ground_cell`] does, the spot's XY is
-    /// the cell's own origin (its `vt+0x48` centre, low byte cleared) plus the
-    /// spot's offset, and its Z the ground at `request` (`0x00578080` at
-    /// `0x0048146E`). `None` is the empty coordinate.
-    pub(crate) fn place_infantry_spot_in_cell(
-        interner: &StringInterner,
-        scenario_rng: &mut Forked<SimRng>,
-        substrate: &ObjectSubstrate,
-        resolved_terrain: &Option<ResolvedTerrainGrid>,
+    /// [`place_infantry_spot_in_cell`] over this world.
+    pub fn place_infantry_spot_in_cell(
+        &mut self,
         rules: &crate::rules::ruleset::RuleSet,
         cell: crate::map::cell_index::NativeCellIdentity,
         request: DriveCoord,
     ) -> Result<Option<DriveCoord>, String> {
-        let terrain = resolved_terrain
-            .as_ref()
-            .ok_or("PlaceInfantryInCell requires map cells")?;
-        let key = crate::sim::occupancy::RawCellKey::from_native(terrain, cell);
-        let Some(slot) = Self::place_infantry_in_ground_key(
-            interner,
-            scenario_rng,
-            substrate,
+        place_infantry_spot_in_cell(
+            &self.interner,
+            &mut self.scenario_rng,
+            &self.substrate,
+            &self.map.resolved_terrain,
             rules,
-            key,
+            cell,
             request,
-        ) else {
-            return Ok(None);
-        };
-        let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(
-            resolved_terrain.as_ref().unwrap(),
-        );
-        let [x, y] = cell_kernel::native_cell_own_xy(cell, &cells);
-        let z = super::ground_pose::query_ground_height(&cells, request)?;
-        Ok(Some(super::walk_head::selected_head(
-            DriveCoord { x, y, z },
-            slot,
-            z,
-            false,
-        )))
+        )
     }
 
     /// [`place_infantry_in_native_cell`] on `key`'s ground plane without
     /// priority, with the live ground Gate.
     pub(crate) fn place_infantry_in_ground_key(
         world_interner: &StringInterner,
-        scenario_rng: &mut Forked<SimRng>,
+        scenario_rng: &mut SimRng,
         substrate: &ObjectSubstrate,
         rules: &crate::rules::ruleset::RuleSet,
         key: crate::sim::occupancy::RawCellKey,
@@ -453,6 +428,48 @@ impl crate::sim::world::Simulation {
             scenario_rng,
         )
     }
+}
+
+/// PlaceInfantryInCell with useCellCoords (`0x00481212`) on `cell`, the
+/// two Approach calls (`0x004D5EC6`, `0x004D60E4`): `request` picks the
+/// spot as [`crate::sim::world::Simulation::place_infantry_in_ground_cell`] does, the spot's XY is
+/// the cell's own origin (its `vt+0x48` centre, low byte cleared) plus the
+/// spot's offset, and its Z the ground at `request` (`0x00578080` at
+/// `0x0048146E`). `None` is the empty coordinate.
+pub(crate) fn place_infantry_spot_in_cell(
+    interner: &StringInterner,
+    scenario_rng: &mut SimRng,
+    substrate: &ObjectSubstrate,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    rules: &crate::rules::ruleset::RuleSet,
+    cell: crate::map::cell_index::NativeCellIdentity,
+    request: DriveCoord,
+) -> Result<Option<DriveCoord>, String> {
+    let terrain = resolved_terrain
+        .as_ref()
+        .ok_or("PlaceInfantryInCell requires map cells")?;
+    let key = crate::sim::occupancy::RawCellKey::from_native(terrain, cell);
+    let Some(slot) = crate::sim::world::Simulation::place_infantry_in_ground_key(
+        interner,
+        scenario_rng,
+        substrate,
+        rules,
+        key,
+        request,
+    ) else {
+        return Ok(None);
+    };
+    let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(
+        resolved_terrain.as_ref().unwrap(),
+    );
+    let [x, y] = cell_kernel::native_cell_own_xy(cell, &cells);
+    let z = super::ground_pose::query_ground_height(&cells, request)?;
+    Ok(Some(super::walk_head::selected_head(
+        DriveCoord { x, y, z },
+        slot,
+        z,
+        false,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -511,12 +528,16 @@ pub struct CrushTarget {
 
 impl CrushTarget {
     /// Read the crush inputs off a live entity at a known sim frame.
-    pub fn from_entity(entity: &GameEntity, current_frame: u32) -> Self {
+    pub(crate) fn from_entity(
+        entity: &GameEntity,
+        mover_facts: crate::sim::world::MoverFacts,
+        current_frame: u32,
+    ) -> Self {
         Self {
             category: entity.category(),
             crushable: entity.seldom.crushable_facts.crushable(),
             deploy_crush_immune: deploy_crush_immune(entity),
-            omni_crush_resistant: entity.mover_facts.omni_crush_resistant(),
+            omni_crush_resistant: mover_facts.omni_crush_resistant(),
             iron_curtained: crate::sim::superweapon::invulnerability::is_invulnerable(
                 entity.invulnerability.as_ref(),
                 current_frame,
@@ -675,15 +696,17 @@ pub fn crushes(
         return false;
     };
     let crusher_owner = crusher.owner();
-    entities.get(victim_id).is_some_and(|victim| {
-        // The victim's GetCoords XY (vt+0x48, `0x007417FB`) that
-        // `TechnoClass::DistanceSquaredTo` (`0x005F6560`) measures in
-        // `UnitClass::Crush_Or_Prescatter_Cell` (`0x007416A0`).
-        let [x, y] = super::ground_pose::position_world_xy(&victim.position);
-        within_crush_distance_sq(crusher_coord, (x, y))
+    entities
+        .get_in_hot_slot(victim_id)
+        .is_some_and(|(slot, victim)| {
+            // The victim's GetCoords XY (vt+0x48, `0x007417FB`) that
+            // `TechnoClass::DistanceSquaredTo` (`0x005F6560`) measures in
+            // `UnitClass::Crush_Or_Prescatter_Cell` (`0x007416A0`).
+            let [x, y] = super::ground_pose::position_world_xy(&victim.position);
+            within_crush_distance_sq(crusher_coord, (x, y))
             && can_crush(
                 capability,
-                CrushTarget::from_entity(victim, current_frame),
+                CrushTarget::from_entity(victim, entities.mover_facts_at(slot), current_frame),
                 |owner| {
                     crate::sim::combat::combat_weapon::is_ally_by_object(
                         Some(alliances),
@@ -696,7 +719,7 @@ pub fn crushes(
             // UnitCrush741811..741819 skips Object+8D only here;
             // the falling occupant remains crushable for cell entry.
             && !victim.is_falling_down()
-    })
+        })
 }
 
 // ---------------------------------------------------------------------------

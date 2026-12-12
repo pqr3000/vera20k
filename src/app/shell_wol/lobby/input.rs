@@ -2,35 +2,39 @@
 //! their layouts, key presses and the pointer, all through the lobby's
 //! widget tree, with the effects they ask of the app.
 
-use crate::app::frontend::shell_transition;
-use crate::app::{App, AppState};
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::renderer_state::RendererState;
+use crate::app::shell_network_setup::NetworkSetupProtocol;
+use crate::app::shell_wol::{WolEffects, WolRuntime, WolShellOwners, WolVisit};
+use crate::app::strings::Strings;
+use crate::app::ui_sound::UiSound;
+use crate::render::gpu::GpuContext;
 use crate::ui::shell::geom::ShellScale;
 use crate::ui::wol_lobby::*;
 use winit::keyboard::KeyCode;
 
 use super::{WolLobby, dispatch, layout, lobby, lobby_mut, modern_lobby};
-use crate::app::frontend::state::FrontendState;
-use crate::app::process_assets::ProcessAssets;
-use crate::app::renderer_state::RendererState;
-use crate::app::shell_wol::WolVisit;
-use crate::render::gpu::GpuContext;
 
 /// Puts `0x113`'s children and the open popup's on their layouts, the
 /// lists in range and the edits' carets in view (text widths in the box's
 /// authored pixels).
-pub(crate) fn sync(
-    frontend: &mut FrontendState,
-    process_assets: &ProcessAssets,
+pub fn sync(
+    shell_art: &ShellArt,
+    mut wol: Option<&mut crate::app::shell_wol::WolVisit>,
+    account: &crate::app::frontend::online_owners::WolAccountOwner,
+    buddies: &crate::app::shell_wol::buddies::WolBuddies,
+    lobby_globals: &super::WolLobbyGlobals,
+    wol_art: &crate::app::frontend::online_owners::WolArtOwner,
+    strings: &Strings,
     renderer: &RendererState,
 ) {
-    let layout = layout(frontend.wol.as_ref(), &renderer.gpu);
-    let create = create_layout(frontend.wol.as_ref(), &renderer.gpu);
-    let password = password_layout(frontend.wol.as_ref(), &renderer.gpu);
-    let filter = frontend.wol_lobby_globals.room_filter;
+    let layout = layout(wol.as_deref(), &renderer.gpu);
+    let create = create_layout(wol.as_deref(), &renderer.gpu);
+    let password = password_layout(wol.as_deref(), &renderer.gpu);
+    let filter = lobby_globals.room_filter;
     let font = &renderer.bit_font;
-    let Some(lobby) = frontend
-        .wol
-        .as_mut()
+    let Some(lobby) = wol
+        .as_deref_mut()
         .and_then(|visit| visit.lobby.as_deref_mut())
     else {
         return;
@@ -47,101 +51,127 @@ pub(crate) fn sync(
         false => password.rect_of(id),
     });
     ui.scroll_edits(&|text| font.text_width(text));
-    super::player_card::sync(frontend, process_assets, &renderer.gpu);
+    super::player_card::sync(
+        shell_art,
+        wol,
+        account,
+        buddies,
+        lobby_globals,
+        wol_art,
+        strings,
+        &renderer.gpu,
+    );
 }
 
 /// The lobby's own dialog tree (`0x113` and its popups), while the lobby page
-/// takes the keys: `handle_wol_key` reaches [`key_press`] with no page dialog
+/// takes the keys: `wol_key` reaches [`key_press`] with no page dialog
 /// over it, so its edits are the ones the input method edits
 /// (`app::input::ime`).
 #[cfg(target_os = "android")]
-pub(crate) fn ime_gui(state: &AppState) -> Option<&vera20k_gui::Gui> {
-    lobby(state.frontend.wol.as_ref())
+pub fn ime_gui(wol: Option<&WolVisit>) -> Option<&vera20k_gui::Gui> {
+    lobby(wol)
         .filter(|lobby| lobby.interactive())
         .map(|lobby| lobby.ui.gui())
 }
 
 /// The NewEdit that takes keys, for the input method (`app::input::ime`):
-/// `handle_wol_key` reaches [`key_press`] with the lobby page up, no page
+/// `wol_key` reaches [`key_press`] with the lobby page up, no page
 /// dialog and no popup. It is the chat edit while the chat shows, else VERA's
 /// room search. Android routes every GUI edit through `ImeTarget::Gui`.
 #[cfg(not(target_os = "android"))]
-pub(crate) fn ime_edit_rect(
-    frontend: &FrontendState,
+pub fn ime_edit_rect(
+    wol: Option<&WolVisit>,
+    protocol: Option<&NetworkSetupProtocol>,
+    wol_page_takes_input: bool,
     gpu: &GpuContext,
 ) -> Option<crate::ui::shell::geom::RectPx> {
-    let routed = crate::app::input::precedence::route_page(frontend)
-        == crate::app::input::precedence::ScreenPage::Wol
-        && !shell_transition::blocks_shell_input(frontend)
-        && !App::wol_quick_match_verify(frontend.network_setup_protocol.as_ref())
-        && !super::page::open(frontend.wol.as_ref())
-        && App::wol_page_is_lobby(frontend.wol.as_ref());
-    lobby(frontend.wol.as_ref())
-        .filter(|lobby| {
-            routed && lobby.interactive() && lobby.ui.popup.is_none() && lobby.ui.card.is_none()
-        })
+    lobby(wol)
+        .filter(|_| takes_input(wol, protocol, wol_page_takes_input))
         .map(|lobby| {
             let edit = if lobby.ui.shows_chat() { CHAT } else { SEARCH };
-            layout(frontend.wol.as_ref(), gpu)
-                .control_rect(edit)
-                .unwrap_or_default()
+            layout(wol, gpu).control_rect(edit).unwrap_or_default()
+        })
+}
+
+/// The lobby page itself takes the player's input: no slide, Quick Match's
+/// `0x130`, page dialog, popup, player card, box or wait is over it. VERA's
+/// join of a room the player waits for ([`super::join_next_room`]) runs only
+/// then, as Join would.
+pub(super) fn takes_input(
+    wol: Option<&WolVisit>,
+    protocol: Option<&NetworkSetupProtocol>,
+    wol_page_takes_input: bool,
+) -> bool {
+    wol_page_takes_input
+        && !crate::app::shell_wol::wol_quick_match_verify(protocol)
+        && !super::page::open(wol)
+        && crate::app::shell_wol::wol_page_is_lobby(wol)
+        && lobby(wol).is_some_and(|lobby| {
+            lobby.interactive() && lobby.ui.popup.is_none() && lobby.ui.card.is_none()
         })
 }
 
 /// What the lobby's widgets did: their cues, a player card opened and the
 /// dialog's actions, in order.
-fn apply(state: &mut AppState, effects: Vec<WolLobbyEffect>) {
-    for effect in effects {
+fn apply(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+    lobby_effects: Vec<WolLobbyEffect>,
+) {
+    for effect in lobby_effects {
         match effect {
-            WolLobbyEffect::Cue(cue) => App::play_page_cue(
-                &state.frontend,
-                &state.match_state,
-                &state.process_assets,
-                &mut state.audio.sfx_player,
-                cue,
-            ),
-            WolLobbyEffect::Card(name) => super::player_card::opened(
-                state.frontend.wol.as_mut(),
-                &state.platform.window,
-                &name,
-            ),
+            WolLobbyEffect::Cue(cue) => effects.sounds.push(UiSound::from(cue)),
+            WolLobbyEffect::Card(name) => {
+                super::player_card::opened(owners.wol.as_mut(), &rt.platform.window, &name);
+            }
             WolLobbyEffect::CardButton(id) => super::player_card::button(
-                &mut state.frontend,
-                &mut state.platform,
-                &mut state.match_state,
-                &state.process_assets,
-                &state.renderer,
+                owners.wol.as_mut(),
+                owners.wol_account,
+                owners.wol_buddies,
+                owners.wol_lobby_globals,
+                owners.chrome.status_line_mut(),
+                rt.dialogs,
+                &rt.platform.window,
+                rt.session,
+                rt.sim_runtime,
+                rt.strings,
+                rt.renderer,
                 id,
             ),
             WolLobbyEffect::CardCountry(row) => super::player_card::country_picked(
-                &mut state.frontend,
-                state.platform.game_config.as_ref(),
-                &mut state.persistence.options_profile,
+                owners.wol.as_mut(),
+                owners.wol_account,
+                rt.config.game_config(),
+                rt.settings,
                 row,
             ),
-            WolLobbyEffect::CardDismissed => {
-                super::player_card::dismissed(&mut state.frontend, &state.platform.window)
-            }
-            WolLobbyEffect::Action(action) => {
-                if let Some(step) = dispatch(state, action) {
-                    App::apply_step(state, step);
-                }
-            }
+            WolLobbyEffect::CardDismissed => super::player_card::dismissed(
+                owners.wol.as_mut(),
+                owners.chrome.status_line_mut(),
+                &rt.platform.window,
+            ),
+            WolLobbyEffect::Action(action) => dispatch(owners, rt, effects, action),
         }
     }
-    state.frontend.shell_status_line.repaint();
+    owners.chrome.status_line_mut().repaint();
 }
 
-pub(crate) fn key_press(state: &mut AppState, code: Option<KeyCode>, text: Option<&str>) {
+pub fn key_press(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+    code: Option<KeyCode>,
+    text: Option<&str>,
+) {
     use vera20k_gui::{InputEvent, Key};
-    if shell_transition::blocks_shell_input(&state.frontend)
-        || !lobby(state.frontend.wol.as_ref()).is_some_and(WolLobby::interactive)
-        || super::player_card::key_press(state.frontend.wol.as_ref(), code)
+    if !lobby(owners.wol.as_ref()).is_some_and(WolLobby::interactive)
+        || super::player_card::key_press(owners.wol.as_ref(), code)
     {
         return;
     }
     // The edits take no vertical keys.
-    let shift = state.platform.live_modifiers.shift_key();
+    let shift = rt.platform.modifiers.live().shift_key();
     let (key, text) = match crate::ui::shell::controller::gui_input(code, shift, text) {
         Some(InputEvent::Key(Key::Up | Key::Down | Key::PageUp | Key::PageDown)) | None => {
             (None, None)
@@ -150,25 +180,44 @@ pub(crate) fn key_press(state: &mut AppState, code: Option<KeyCode>, text: Optio
         Some(InputEvent::Text(text)) => (None, Some(text)),
         Some(_) => (None, None),
     };
-    sync(&mut state.frontend, &state.process_assets, &state.renderer);
-    let effects = lobby_mut(state.frontend.wol.as_mut())
+    sync(
+        rt.shell_art,
+        owners.wol.as_mut(),
+        owners.wol_account,
+        owners.wol_buddies,
+        owners.wol_lobby_globals,
+        owners.wol_art,
+        rt.strings,
+        rt.renderer,
+    );
+    let lobby_effects = lobby_mut(owners.wol.as_mut())
         .expect("checked")
         .ui
         .key(key, text.as_deref());
-    sync(&mut state.frontend, &state.process_assets, &state.renderer);
-    apply(state, effects);
+    sync(
+        rt.shell_art,
+        owners.wol.as_mut(),
+        owners.wol_account,
+        owners.wol_buddies,
+        owners.wol_lobby_globals,
+        owners.wol_art,
+        rt.strings,
+        rt.renderer,
+    );
+    apply(owners, rt, effects, lobby_effects);
 }
 
-/// The popups follow the lobby page's shell mapping, so they grow with it.
-pub(crate) fn popup_scale(wol: Option<&WolVisit>, gpu: &GpuContext) -> ShellScale {
-    layout(wol, gpu).page.scale
+/// The popups follow the lobby page's shell mapping, so they grow with it,
+/// but stay centred where the page is wide.
+pub fn popup_scale(wol: Option<&WolVisit>, gpu: &GpuContext) -> ShellScale {
+    layout(wol, gpu).page.scale.centred()
 }
 
 fn popup_screen(gpu: &GpuContext) -> (i32, i32) {
-    (gpu.config.width as i32, gpu.config.height as i32)
+    (gpu.config().width as i32, gpu.config().height as i32)
 }
 
-pub(crate) fn create_layout(
+pub fn create_layout(
     wol: Option<&WolVisit>,
     gpu: &GpuContext,
 ) -> crate::ui::shell::modal::WolCreateGameLayout {
@@ -181,7 +230,7 @@ pub(crate) fn create_layout(
     )
 }
 
-pub(crate) fn password_layout(
+pub fn password_layout(
     wol: Option<&WolVisit>,
     gpu: &GpuContext,
 ) -> crate::ui::shell::modal::WolPageLayout {
@@ -191,13 +240,27 @@ pub(crate) fn password_layout(
 
 /// The pointer moved, pressed or released over the popup, else the open
 /// player card, else `0x113`'s children.
-fn pointer(state: &mut AppState, press: Option<bool>) {
-    sync(&mut state.frontend, &state.process_assets, &state.renderer);
-    let (x, y) = state.match_state.input.cursor_px();
-    let Some(lobby) = lobby_mut(state.frontend.wol.as_mut()) else {
+fn pointer(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+    press: Option<bool>,
+) {
+    sync(
+        rt.shell_art,
+        owners.wol.as_mut(),
+        owners.wol_account,
+        owners.wol_buddies,
+        owners.wol_lobby_globals,
+        owners.wol_art,
+        rt.strings,
+        rt.renderer,
+    );
+    let (x, y) = rt.cursor_px;
+    let Some(lobby) = lobby_mut(owners.wol.as_mut()) else {
         return;
     };
-    let effects = lobby.ui.pointer(x, y, press);
+    let lobby_effects = lobby.ui.pointer(x, y, press);
     // Android: a press that lands on one of the lobby's edits arms the keyboard
     // for its own dialog (`0x113`).
     #[cfg(target_os = "android")]
@@ -205,18 +268,25 @@ fn pointer(state: &mut AppState, press: Option<bool>) {
         crate::util::android_ime::arm(crate::ui::wol_lobby::DIALOG.0);
         crate::util::android_ime::request_show();
     }
-    apply(state, effects);
+    apply(owners, rt, effects, lobby_effects);
 }
 
-pub(in crate::app::shell_wol) fn cursor_moved(state: &mut AppState) {
-    pointer(state, None);
+pub(in crate::app::shell_wol) fn cursor_moved(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+) {
+    pointer(owners, rt, effects, None);
 }
 
-pub(in crate::app::shell_wol) fn mouse(state: &mut AppState, pressed: bool) {
-    if shell_transition::blocks_shell_input(&state.frontend)
-        || !lobby(state.frontend.wol.as_ref()).is_some_and(WolLobby::interactive)
-    {
+pub(in crate::app::shell_wol) fn mouse(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+    pressed: bool,
+) {
+    if !lobby(owners.wol.as_ref()).is_some_and(WolLobby::interactive) {
         return;
     }
-    pointer(state, Some(pressed));
+    pointer(owners, rt, effects, Some(pressed));
 }

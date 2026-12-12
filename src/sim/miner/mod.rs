@@ -12,9 +12,12 @@ mod harvest_mission;
 #[cfg(all(test, tests_sim_h_o))]
 pub mod miner_dock;
 pub(crate) mod miner_system;
+pub(crate) mod no_ore_rescan;
 pub(crate) mod ore_scan;
 mod refinery_dock;
+mod store;
 pub(crate) use refinery_dock::UnloadImage;
+pub use store::MinerStore;
 
 #[cfg(all(test, tests_sim_h_o))]
 #[path = "outbound_drive_tests.rs"]
@@ -29,10 +32,22 @@ mod pad_nudge_tests;
 mod no_ore_park_tests;
 
 #[cfg(all(test, tests_sim_h_o))]
+#[path = "factory_miss_tests.rs"]
+mod factory_miss_tests;
+
+#[cfg(all(test, tests_sim_h_o))]
+#[path = "no_ore_rescan_tests.rs"]
+mod no_ore_rescan_tests;
+
+#[cfg(all(test, tests_sim_h_o))]
 #[path = "refinery_reach_tests.rs"]
 mod refinery_reach_tests;
 
-pub(crate) use self::harvest_mission::mission_harvest;
+#[cfg(all(test, tests_sim_h_o))]
+#[path = "store_tests.rs"]
+mod store_tests;
+
+pub use self::harvest_mission::mission_harvest;
 pub(crate) use self::miner_system::extract_bale;
 pub(crate) use self::refinery_dock::{
     clear_unload_anim_for_destination, clear_unload_latch, drain_first_slot, mission_unload,
@@ -204,14 +219,14 @@ impl Default for MinerConfig {
     }
 }
 
-/// A harvester's hold and latches. `sim::miner` writes them; everyone else
-/// reads.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// A harvester's hold and latches. [`MinerStore`] owns every record; the
+/// entity carries no copy.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Miner {
     kind: MinerKind,
     // NOTE: the FSM cursor (`state`) retired from this struct at the
     // substate-authority flip — `MissionCom::handler_state` is the cursor of
-    // record. Read it via `GameEntity::miner_state()`.
+    // record. Read it via `GameEntity::miner_state(Some(record))`.
     /// Retired: the refinery VERA's old player return order pinned. The
     /// order is now gamemd's MEGAMISSION Enter on the refinery
     /// (`Command::MegaMission`), and nothing writes this; a save from before
@@ -289,23 +304,11 @@ impl Miner {
     /// Ares10043740 changes the live Type without reconstructing Unit storage.
     /// Unit Harvest73E5E0 reads the new Type's Storage (+800); only VERA's
     /// derived role/capacity change, not its existing bales or unload state.
-    pub(crate) fn change_type_binding(slot: &mut Option<Box<Self>>, object: &ObjectType) {
-        let kind = miner_kind_for_object(object);
-        if slot.is_none() {
-            let Some(kind) = kind else { return };
-            *slot = Some(Box::new(Self::new(
-                kind,
-                &MinerConfig::default(),
-                object.storage.max(0) as u16,
-            )));
-        }
-        let miner = slot
-            .as_mut()
-            .expect("existing or newly represented storage");
-        miner.kind = kind.unwrap_or(MinerKind::Inactive);
+    pub(crate) fn rebind_type(&mut self, kind: Option<MinerKind>, object: &ObjectType) {
+        self.kind = kind.unwrap_or(MinerKind::Inactive);
         // The constructor's compatibility default is not a current-Type read:
         // a conversion to Storage=0 retains zero rather than a chassis default.
-        miner.capacity_bales = object.storage.max(0) as u16;
+        self.capacity_bales = object.storage.max(0) as u16;
     }
 
     /// The retired return-order refinery (see the field).
@@ -340,7 +343,7 @@ impl Miner {
 
     /// Install a fixture's hold.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_cargo_for_test(&mut self, cargo: Vec<CargoBale>) {
+    pub fn set_cargo_for_test(&mut self, cargo: Vec<CargoBale>) {
         self.cargo = cargo;
     }
 
@@ -380,7 +383,7 @@ pub fn miner_kind_for_object(object: &ObjectType) -> Option<MinerKind> {
         return Some(MinerKind::Slave);
     }
 
-    if !object.harvester {
+    if !object.harvester && !object.weeder {
         return None;
     }
 
@@ -420,6 +423,18 @@ mod tests {
 
         war.teleporter = true;
         assert_eq!(miner_kind_for_object(&war), Some(MinerKind::Chrono));
+
+        let weeder = ObjectType::from_ini_section(
+            "WEEDTRUCK",
+            crate::rules::ini_parser::IniFile::from_str("[WEEDTRUCK]\nWeeder=yes\n")
+                .section("WEEDTRUCK")
+                .expect("section"),
+            crate::rules::object_type::ObjectCategory::Vehicle,
+        );
+        // `Weeder=` alone owns the native harvest mission; `Harvester=` is
+        // not required (Phobos clears the stock gate).
+        assert!(!weeder.harvester);
+        assert_eq!(miner_kind_for_object(&weeder), Some(MinerKind::War));
 
         let non_harvester = ObjectType::from_ini_section(
             "E1",

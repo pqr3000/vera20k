@@ -214,7 +214,11 @@ fn facts(input: &Value, ares: bool) -> FireFacts {
     });
     FireFacts {
         ares,
+        refuses_shore_trees: false,
+        refuses_naval_targeting_cells: false,
+        refuses_crashing: false,
         kratos: flag(&input["kratos"]),
+        phobos: false,
         class,
         frame,
         weapon_index: int(&input["weapon_index"]),
@@ -226,6 +230,7 @@ fn facts(input: &Value, ares: bool) -> FireFacts {
             sinking: flag(&f["sinking"]),
             berserk: flag(&f["berserk"]),
             falling: flag(&f["falling"]),
+            crashing: flag(&f["crashing"]),
             in_open_transport: flag(&f["in_open_transport"]),
             transporter: match f["transporter"].as_str() {
                 None => Transporter::None,
@@ -240,6 +245,7 @@ fn facts(input: &Value, ares: bool) -> FireFacts {
             // The native rows run without Ares: no DisableWeaponTimer.
             weapons_disabled: false,
             module_weapons_disabled: false,
+            transporter_weapons_disabled: false,
             transporter_gunner_open_topped: false,
             transporter_cloaked: false,
             emp_remaining: int(&f["emp_remaining"]),
@@ -300,6 +306,11 @@ fn facts(input: &Value, ares: bool) -> FireFacts {
         firer_type: FirerTypeFacts {
             natural: flag(&ft["natural"]),
             pushy: flag(&ft["pushy"]),
+            // The oracle writes no `+0x600` (stock GetFireError reads it only
+            // inside the selector, a verdict here), so every row's firer
+            // holds the constructor 0 and npatch's NavalTargeting=6 arm
+            // (#2961) reaches no row.
+            naval_targeting: 0,
             land_targeting: int(&ft["land_targeting"]),
             mobile_fire: flag(&ft["mobile_fire"]),
             turret_count: int(&ft["turret_count"]),
@@ -318,6 +329,8 @@ fn facts(input: &Value, ares: bool) -> FireFacts {
                 int(&ft["firing_sync_frame"][1]),
             ],
             jumpjet_turn: flag(&ft["jumpjet_turn"]),
+            no_turret_track_target: flag(&ft["no_turret_track_target"]),
+            fixed_vehicle: flag(&ft["fixed_vehicle"]),
             can_be_occupied: flag(&ft["can_be_occupied"]),
             can_occupy_fire: flag(&ft["can_occupy_fire"]),
             emp_pulse_cannon: flag(&ft["emp_pulse_cannon"]),
@@ -338,6 +351,7 @@ fn facts(input: &Value, ares: bool) -> FireFacts {
             chrono_warp_latch: flag(&t["chrono_warp_latch"]),
             bunkered: flag(&t["bunkered"]),
             sinking: flag(&t["sinking"]),
+            crashing: flag(&t["crashing"]),
             tethered: flag(&t["docked"]),
             health: crate::sim::combat::Health::new(int(&t["health"])),
             parasite_lock_until: int(&t["parasite_lock_until"]),
@@ -602,6 +616,78 @@ fn original_signed_ammo_check() {
         };
         assert_eq!(evaluate(&input, false).0, expected, "{count}");
     }
+}
+
+/// Phobos `NoTurret.TrackTarget` at U4 `0x007410BB`: a turretless Unit that
+/// is rearming may answer FACING so the firing path turns the hull, but only
+/// while it is not warping in and only for a type without a turret. Once the
+/// hull is aligned the earlier REARM still wins and the ROF timer holds fire.
+#[test]
+fn no_turret_track_target_turns_during_rearm() {
+    let corpus: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/spatial_oracle/fire_error.json",
+    ))
+    .unwrap();
+    let row = corpus["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["input"]["name"] == "T45.stopped_time_left.unit")
+        .unwrap();
+    let mut input = resolve(&corpus["defaults"], &row["input"]);
+    input["firer_type"]["no_turret_track_target"] = Value::Bool(true);
+    input["verdicts"]["direction_to_target"] = Value::from(0x4000);
+
+    assert_eq!(evaluate(&input, false).0, FireError::Facing as i32);
+    input["verdicts"]["direction_to_target"] = Value::from(0);
+    assert_eq!(
+        evaluate(&input, false).0,
+        FireError::Rearm as i32,
+        "an aligned hull still waits for the ROF timer"
+    );
+
+    input["firer"]["warping_in"] = Value::from(1);
+    assert_eq!(
+        evaluate(&input, false).0,
+        FireError::Rearm as i32,
+        "warping in skips the tracking arm"
+    );
+    input["firer"]["warping_in"] = Value::from(0);
+    input["firer_type"]["turret"] = Value::from(1);
+    assert_eq!(
+        evaluate(&input, false).0,
+        FireError::Rearm as i32,
+        "a turreted Unit does not turn its hull"
+    );
+    input["firer_type"]["turret"] = Value::from(0);
+    input["firer_type"]["deploy_to_fire"] = Value::Bool(true);
+    input["verdicts"]["deploy_cell_ok"] = Value::Bool(false);
+    input["verdicts"]["direction_to_target"] = Value::from(0x4000);
+    assert_eq!(
+        evaluate(&input, false).0,
+        FireError::Facing as i32,
+        "tracking REARM skips U4's cell query"
+    );
+}
+
+/// A Phobos stationary Vehicle turns the base RANGE answer into ILLEGAL at
+/// `0x0074132B`, so an out-of-range target is not retained for a chase.
+#[test]
+fn fixed_vehicle_out_of_range_is_illegal() {
+    let corpus: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/spatial_oracle/fire_error.json",
+    ))
+    .unwrap();
+    let row = corpus["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["input"]["name"] == "T61.out_of_range.unit")
+        .unwrap();
+    let mut input = resolve(&corpus["defaults"], &row["input"]);
+    assert_eq!(evaluate(&input, false).0, FireError::Range as i32);
+    input["firer_type"]["fixed_vehicle"] = Value::Bool(true);
+    assert_eq!(evaluate(&input, false).0, FireError::Illegal as i32);
 }
 
 /// Retail `rulesmd.ini` through the production reader: the type flags and the

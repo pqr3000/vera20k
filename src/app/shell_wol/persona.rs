@@ -7,28 +7,27 @@ use std::path::Path;
 
 use super::leaf::{self, Pointer};
 use super::service::{self, WolServiceRequest};
-use super::{WolPage, WolProvider};
-use crate::app::frontend::shell_layout;
-use crate::app::frontend::shell_transition::ShellSlideKind;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
+use super::{WolEffects, WolPage, WolProvider, WolRuntime, WolShellOwners, WolSlide, WolVisit};
+use crate::app::frontend::online_owners::{WolAccountOwner, WolArtOwner};
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
+use crate::app::frontend::shell_layout::{self, ShellLayout};
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::persistence::wol_profile::{WolInfoFile, WolPersona};
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
-use crate::app::shell_main_menu::ClientStep;
-use crate::app::shell_wol::WolVisit;
-use crate::app::{App, AppState};
+use crate::app::strings::Strings;
+use crate::app::ui_sound::UiSounds;
 use crate::assets::csf_file::{CsfArg, format_csf};
-use crate::audio::sfx::SfxPlayer;
 use crate::render::gpu::GpuContext;
 use crate::ui::shell::controller::DialogController;
 use crate::ui::shell::page::{self, PageEvent};
+use crate::ui::shell::static_reveal::PresentedKind1Static;
 use crate::ui::wol_persona::*;
 use crate::util::config::GameConfig;
 use vera20k_gui::shell::list::ShellListGeometry;
 use vera20k_gui::{NodeId, Prop, Value};
-use winit::window::Window;
 
 /// Native diagnostics use the file next to VERA.INI; modern online visits
 /// never read or create the legacy account/persona file.
@@ -48,11 +47,11 @@ fn native_info_file(provider: Option<WolProvider>, directory: &Path) -> Option<W
 pub(super) fn load(
     wol: Option<&WolVisit>,
     game_config: Option<&GameConfig>,
-    process_assets: &ProcessAssets,
+    strings: &Strings,
     name: &str,
 ) -> WolPersona {
     match info_file(wol, game_config) {
-        Some(file) => file.load_persona(name, &|key| process_assets.csf_text(key)),
+        Some(file) => file.load_persona(name, &|key| strings.text(key)),
         None => WolPersona::default(),
     }
 }
@@ -62,19 +61,18 @@ pub(super) fn load(
 /// does (`0x00786938`). Online visits have no persona file, so the picks the
 /// player saved in VERA.INI stay instead of becoming Random.
 pub(super) fn take_side_and_color(
-    frontend: &mut FrontendState,
+    wol: Option<&WolVisit>,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
     game_config: Option<&GameConfig>,
-    process_assets: &ProcessAssets,
+    strings: &Strings,
     name: &str,
 ) {
-    if let Some((country, color)) = persona_picks(
-        info_file(frontend.wol.as_ref(), game_config).as_ref(),
-        name,
-        &|key| process_assets.csf_text(key),
-    ) {
-        frontend
-            .multiplayer_shell_runtime
-            .set_side_and_color(country, color);
+    if let Some((country, color)) =
+        persona_picks(info_file(wol, game_config).as_ref(), name, &|key| {
+            strings.text(key)
+        })
+    {
+        multiplayer_shell_runtime.set_side_and_color(country, color);
     }
 }
 
@@ -91,49 +89,50 @@ fn persona_picks(
 pub(super) fn save(
     wol: Option<&WolVisit>,
     game_config: Option<&GameConfig>,
-    process_assets: &ProcessAssets,
+    strings: &Strings,
     persona: &mut WolPersona,
     name: &str,
 ) {
     if let Some(file) = info_file(wol, game_config) {
-        file.save_persona(persona, name, &|key| process_assets.csf_text(key));
+        file.save_persona(persona, name, &|key| strings.text(key));
     }
 }
 
 /// `WOL_Main` entry (`0x0077B322..0x0077B399`): an empty nickname
 /// `[0xB73E40]` becomes AutoLogin, then LastValid.
-pub(super) fn enter_wol_main(frontend: &mut FrontendState, game_config: Option<&GameConfig>) {
-    if !frontend.wol_account.nickname.is_empty() {
+pub(super) fn enter_wol_main(
+    wol: Option<&WolVisit>,
+    wol_account: &mut WolAccountOwner,
+    game_config: Option<&GameConfig>,
+) {
+    if !wol_account.nickname().is_empty() {
         return;
     }
     // The assignment allocates the buffer even for an empty AutoLogin.
-    frontend.wol_account.nickname_allocated = true;
-    let Some(file) = info_file(frontend.wol.as_ref(), game_config) else {
+    wol_account.set_nickname_allocated(true);
+    let Some(file) = info_file(wol, game_config) else {
         return;
     };
     let mut nickname = file.auto_login();
     if nickname.is_empty() {
         nickname = file.last_valid();
     }
-    frontend.wol_account.nickname = nickname;
+    wol_account.set_nickname(nickname);
 }
 
 /// `0x10E`'s init (`0x007989AA`): with a nickname, the persona (loading it
 /// creates the file) fills the heading, the five stats and the update line.
 pub(super) fn welcome_texts(
-    frontend: &FrontendState,
+    wol: Option<&WolVisit>,
+    wol_account: &WolAccountOwner,
     game_config: Option<&GameConfig>,
-    process_assets: &ProcessAssets,
+    strings: &Strings,
 ) -> Vec<(u16, String)> {
-    let nickname = &frontend.wol_account.nickname;
+    let nickname = wol_account.nickname();
     if nickname.is_empty() {
         return Vec::new();
     }
-    profile_texts(
-        process_assets,
-        nickname,
-        &load(frontend.wol.as_ref(), game_config, process_assets, nickname),
-    )
+    profile_texts(strings, nickname, &load(wol, game_config, strings, nickname))
 }
 
 /// `0x0077A9F0`'s texts by control id: the heading (`GUI:UserProfileLabel`,
@@ -141,13 +140,13 @@ pub(super) fn welcome_texts(
 /// (`GUI:UnknownStats` for -1) and the update line (`GUI:WelcomeUpdate`
 /// with both date and time, else `GUI:Blank`).
 pub(super) fn profile_texts(
-    process_assets: &ProcessAssets,
+    strings: &Strings,
     name: &str,
     persona: &WolPersona,
 ) -> Vec<(u16, String)> {
     let stat = |value: i32| {
         if value == -1 {
-            process_assets.csf_text("GUI:UnknownStats")
+            strings.text("GUI:UnknownStats")
         } else {
             value.to_string()
         }
@@ -155,21 +154,18 @@ pub(super) fn profile_texts(
     let heading = if name.is_empty() {
         String::new()
     } else {
-        format_csf(
-            &process_assets.csf_text("GUI:UserProfileLabel"),
-            &[CsfArg::Str(name)],
-        )
+        format_csf(&strings.text("GUI:UserProfileLabel"), &[CsfArg::Str(name)])
     };
     let update = if !persona.update_date.is_empty() && !persona.update_time.is_empty() {
         format_csf(
-            &process_assets.csf_text("GUI:WelcomeUpdate"),
+            &strings.text("GUI:WelcomeUpdate"),
             &[
                 CsfArg::Str(&persona.update_date),
                 CsfArg::Str(&persona.update_time),
             ],
         )
     } else {
-        process_assets.csf_text("GUI:Blank")
+        strings.text("GUI:Blank")
     };
     vec![
         (0x06EF, heading),
@@ -187,9 +183,10 @@ pub(super) fn profile_texts(
 /// 2, saved. Returns whether this user was listed (event 14,
 /// `0x007ABAD8`). A failed result is only logged.
 pub(super) fn user_locales(
-    frontend: &mut FrontendState,
+    mut wol: Option<&mut WolVisit>,
+    wol_account: &WolAccountOwner,
     game_config: Option<&GameConfig>,
-    process_assets: &ProcessAssets,
+    strings: &Strings,
     result: Result<Vec<(String, i32)>, u32>,
 ) -> bool {
     let users = match result {
@@ -199,9 +196,9 @@ pub(super) fn user_locales(
             return false;
         }
     };
-    let nickname = frontend.wol_account.nickname.clone();
+    let nickname = wol_account.nickname().to_owned();
     let mut local = None;
-    if let Some(visit) = frontend.wol.as_mut() {
+    if let Some(visit) = wol.as_deref_mut() {
         for (name, locale) in users {
             if name.eq_ignore_ascii_case(&nickname) {
                 local = Some(locale);
@@ -212,35 +209,28 @@ pub(super) fn user_locales(
     let Some(locale) = local else {
         return false;
     };
-    let mut persona = load(
-        frontend.wol.as_ref(),
-        game_config,
-        process_assets,
-        &nickname,
-    );
+    let mut persona = load(wol.as_deref(), game_config, strings, &nickname);
     persona.set_locale(locale, 2);
-    save(
-        frontend.wol.as_ref(),
-        game_config,
-        process_assets,
-        &mut persona,
-        &nickname,
-    );
+    save(wol.as_deref(), game_config, strings, &mut persona, &nickname);
     true
 }
 
 /// `0x00786BE6..0x00786C07`: `0xFE` runs over the backdrop; its init asks
 /// the service how many locales there are.
-pub(super) fn open_locale_page(frontend: &mut FrontendState, renderer: &RendererState) {
-    let Some(visit) = frontend.wol.as_mut() else {
+pub(super) fn open_locale_page(
+    mut wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
+    renderer: &RendererState,
+) {
+    let Some(visit) = wol.as_deref_mut() else {
         return;
     };
     visit.page = WolPage::Locale(Box::default());
     visit.requests.push(WolServiceRequest::LocaleCount);
-    frontend.shell_controller.reset_to(LOCALE_DIALOG);
+    dialogs.reset_to(LOCALE_DIALOG);
     // OK is created disabled (0x5800000B).
-    if let Some(root) = sync(frontend, renderer) {
-        let gui = frontend.shell_controller.gui_mut();
+    if let Some(root) = sync(wol.as_deref(), dialogs, renderer) {
+        let gui = dialogs.gui_mut();
         page::set(gui, root, ACCEPT, Prop::Enabled, Value::Bool(false));
     }
 }
@@ -248,26 +238,22 @@ pub(super) fn open_locale_page(frontend: &mut FrontendState, renderer: &Renderer
 /// API+0xD0's count fills `0xFE`'s list with `WOL:Locale%02d` (`0x00780A00`,
 /// format `0x0084A684`).
 pub(super) fn locale_count(
-    frontend: &mut FrontendState,
-    process_assets: &ProcessAssets,
+    mut wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
+    strings: &Strings,
     renderer: &RendererState,
     count: i32,
 ) {
     let texts: Vec<(i32, String)> = (0..count.max(0))
-        .map(|locale| {
-            (
-                locale,
-                process_assets.csf_text(&format!("WOL:Locale{locale:02}")),
-            )
-        })
+        .map(|locale| (locale, strings.text(&format!("WOL:Locale{locale:02}"))))
         .collect();
-    let Some(WolPage::Locale(page)) = frontend.wol.as_mut().map(|visit| &mut visit.page) else {
+    let Some(WolPage::Locale(page)) = wol.as_deref_mut().map(|visit| &mut visit.page) else {
         return;
     };
     page.fill(texts);
     let items = page.rows.iter().map(|row| row.text.clone()).collect();
-    if let Some(root) = sync(frontend, renderer) {
-        let gui = frontend.shell_controller.gui_mut();
+    if let Some(root) = sync(wol.as_deref(), dialogs, renderer) {
+        let gui = dialogs.gui_mut();
         page::set(gui, root, LOCALE_LIST, Prop::Items, Value::Items(items));
     }
 }
@@ -275,108 +261,128 @@ pub(super) fn locale_count(
 /// `0x0078766F..0x007876C1`: the empty backdrop, the AutoLoginQuery art and
 /// `0x112`.
 pub(super) fn open_auto_login_query(
-    frontend: &mut FrontendState,
+    wol: Option<&mut WolVisit>,
+    wol_art: &mut WolArtOwner,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
     process_assets: &ProcessAssets,
     renderer: &RendererState,
 ) {
-    let Some(visit) = frontend.wol.as_mut() else {
+    let Some(visit) = wol else {
         return;
     };
     visit.page = WolPage::AutoLoginQuery;
-    super::leaf::open_art(frontend, process_assets, renderer, AUTO_LOGIN_DIALOG);
-    frontend.shell_controller.reset_to(AUTO_LOGIN_DIALOG);
+    super::leaf::open_art(
+        wol_art,
+        shell_layout,
+        process_assets,
+        renderer,
+        AUTO_LOGIN_DIALOG,
+    );
+    dialogs.reset_to(AUTO_LOGIN_DIALOG);
 }
 
 /// `0x112`'s teardown has run: Yes stores the nickname as AutoLogin, No the
-/// Ask flag; `0x0072BCF0` frees the art and the flow returns 1, the
-/// returned step.
-pub(crate) fn commit_auto_login(
-    frontend: &mut FrontendState,
-    game_config: Option<&GameConfig>,
+/// Ask flag; `0x0072BCF0` frees the art and the flow returns 1.
+pub fn commit_auto_login(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
     answer: AutoLoginAnswer,
-) -> ClientStep {
-    super::leaf::free_art(&mut frontend.wol_art, AUTO_LOGIN_DIALOG);
-    if let Some(file) = info_file(frontend.wol.as_ref(), game_config) {
+) {
+    super::leaf::free_art(owners.wol_art, AUTO_LOGIN_DIALOG);
+    if let Some(file) = info_file(owners.wol.as_ref(), rt.config.game_config()) {
         match answer {
-            AutoLoginAnswer::Yes => file.set_auto_login(&frontend.wol_account.nickname),
+            AutoLoginAnswer::Yes => file.set_auto_login(owners.wol_account.nickname()),
             AutoLoginAnswer::No { ask_again } => file.set_ask_auto_login(ask_again),
         }
     }
-    if let Some(visit) = frontend.wol.as_mut() {
+    if let Some(visit) = owners.wol.as_mut() {
         visit.page = WolPage::Backdrop { wait: None };
     }
-    ClientStep::Now(Box::new(service::finish_login))
+    service::finish_login(owners, rt, effects);
 }
 
 /// `0x007A2970`'s modal `0x122` (`0x006241F0`) over the empty backdrop;
 /// its init formats `WOL:AddBuddyQuery` with the opponent (`0x007A2ABC`).
 pub(super) fn open_add_buddy_query(
-    frontend: &mut FrontendState,
+    shell_art: &mut ShellArt,
+    chrome: &mut ShellChromeOwner,
+    mut wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
     process_assets: &ProcessAssets,
+    strings: &Strings,
     renderer: &RendererState,
     options_profile: &RetailOptionsProfile,
     opponent: &str,
 ) {
-    let Some(visit) = frontend.wol.as_mut() else {
+    let Some(visit) = wol.as_deref_mut() else {
         return;
     };
     visit.page = WolPage::AddBuddyQuery(Box::new(AddBuddyQuery {
         opponent: opponent.to_owned(),
     }));
-    frontend.shell_route = crate::app::shell_route::ShellRoute::Wol;
-    let _ = App::ensure_skirmish_shell_chrome(renderer, frontend, process_assets, options_profile);
-    frontend.shell_controller.reset_to(ADD_BUDDY_DIALOG);
-    let question = add_buddy_text(frontend.wol.as_ref(), process_assets).unwrap_or_default();
-    if let Some(root) = sync(frontend, renderer) {
-        let gui = frontend.shell_controller.gui_mut();
+    chrome.set_shell_route(crate::app::shell_route::ShellRoute::Wol);
+    let _ = crate::app::shell_skirmish::ensure_skirmish_shell_chrome(
+        renderer,
+        shell_art,
+        process_assets,
+        options_profile,
+    );
+    dialogs.reset_to(ADD_BUDDY_DIALOG);
+    let question = add_buddy_text(wol.as_deref(), strings).unwrap_or_default();
+    if let Some(root) = sync(wol.as_deref(), dialogs, renderer) {
+        let gui = dialogs.gui_mut();
         page::set(gui, root, TEXT, Prop::Text, Value::Text(question));
     }
 }
 
 /// `0x122` while it exists: the opponent its question names.
 #[derive(Debug, Clone)]
-pub(crate) struct AddBuddyQuery {
-    pub(crate) opponent: String,
+pub struct AddBuddyQuery {
+    pub opponent: String,
 }
 
 /// `0x122`'s question.
-pub(crate) fn add_buddy_text(
-    wol: Option<&WolVisit>,
-    process_assets: &ProcessAssets,
-) -> Option<String> {
+pub fn add_buddy_text(wol: Option<&WolVisit>, strings: &Strings) -> Option<String> {
     let WolPage::AddBuddyQuery(page) = &wol?.page else {
         return None;
     };
     Some(format_csf(
-        &process_assets.csf_text(ADD_BUDDY_TEXT_KEY),
+        &strings.text(ADD_BUDDY_TEXT_KEY),
         &[CsfArg::Str(&page.opponent)],
     ))
 }
 
-/// `0x122`'s teardown has run with Yes or No; the welcome or the online
-/// lobby is the returned step.
-pub(crate) fn commit_add_buddy(
-    frontend: &mut FrontendState,
-    game_config: Option<&GameConfig>,
+/// `0x122`'s teardown has run with Yes or No.
+pub fn commit_add_buddy(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
     yes: bool,
     ask_again: bool,
-) -> ClientStep {
-    if let Some(visit) = frontend.wol.as_mut() {
+) {
+    if let Some(visit) = owners.wol.as_mut() {
         visit.page = WolPage::Backdrop { wait: None };
     }
-    super::quick_match::add_buddy_answered(frontend, game_config, yes, ask_again)
+    super::quick_match::add_buddy_answered(owners, rt, effects, yes, ask_again);
 }
 
 /// `0xFE`'s teardown has run with its result.
-pub(crate) fn commit_locale(state: &mut AppState, locale: i32) {
-    if let Some(visit) = state.frontend.wol.as_mut() {
+pub fn commit_locale(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+    locale: i32,
+) {
+    if let Some(visit) = owners.wol.as_mut() {
         visit.page = WolPage::Backdrop { wait: None };
     }
-    service::locale_chosen(state, locale);
+    service::locale_chosen(owners, rt, effects, locale);
 }
 
 /// The open page's dialog.
-pub(crate) fn dialog(
+pub fn dialog(
     wol: Option<&WolVisit>,
 ) -> Option<crate::ui::shell::descriptor::DialogResourceId> {
     match wol?.page {
@@ -387,7 +393,7 @@ pub(crate) fn dialog(
     }
 }
 
-pub(crate) fn layout(wol: Option<&WolVisit>, gpu: &GpuContext) -> Option<WolPersonaLayout> {
+pub fn layout(wol: Option<&WolVisit>, gpu: &GpuContext) -> Option<WolPersonaLayout> {
     let dialog = dialog(wol)?;
     Some(shell_layout::on(gpu, |w, h, scale| {
         WolPersonaLayout::new(dialog, w, h, scale)
@@ -395,11 +401,15 @@ pub(crate) fn layout(wol: Option<&WolVisit>, gpu: &GpuContext) -> Option<WolPers
 }
 
 /// Builds and places the open page's widgets; the root.
-pub(crate) fn sync(frontend: &mut FrontendState, renderer: &RendererState) -> Option<NodeId> {
-    let layout = layout(frontend.wol.as_ref(), &renderer.gpu)?;
+pub fn sync(
+    wol: Option<&WolVisit>,
+    dialogs: &mut DialogController,
+    renderer: &RendererState,
+) -> Option<NodeId> {
+    let layout = layout(wol, &renderer.gpu)?;
     let dialog = layout.dialog;
     leaf::sync(
-        &mut frontend.shell_controller,
+        dialogs,
         &renderer.bit_font,
         dialog,
         layout.page.scale,
@@ -409,106 +419,79 @@ pub(crate) fn sync(frontend: &mut FrontendState, renderer: &RendererState) -> Op
 }
 
 /// `0xFE`'s list as it shows: its geometry and top row.
-pub(crate) fn list_view(controller: &DialogController) -> Option<(ShellListGeometry, usize)> {
+pub fn list_view(controller: &DialogController) -> Option<(ShellListGeometry, usize)> {
     let gui = controller.gui();
     let list = gui.find_id(leaf::root(controller, LOCALE_DIALOG)?, LOCALE_LIST.into())?;
     Some((gui.list_geometry(list)?, gui.list_view(list)?.top))
 }
 
 pub(super) fn cursor_moved(
-    frontend: &mut FrontendState,
-    window: &Window,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+    wol: Option<&WolVisit>,
+    status_line: &mut PresentedKind1Static,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    cursor_px: (i32, i32),
     renderer: &RendererState,
-    sfx_player: &mut Option<SfxPlayer>,
+    sounds: &mut UiSounds,
 ) {
-    sync(frontend, renderer);
-    leaf::pointer(
-        frontend,
-        window,
-        match_state,
-        process_assets,
-        sfx_player,
-        Pointer::Move,
-    );
+    sync(wol, dialogs, renderer);
+    leaf::pointer(status_line, dialogs, window, cursor_px, sounds, Pointer::Move);
 }
 
-pub(super) fn mouse(state: &mut AppState, pressed: bool) {
-    let Some(root) = sync(&mut state.frontend, &state.renderer) else {
+pub(super) fn mouse(
+    wol: Option<&WolVisit>,
+    status_line: &mut PresentedKind1Static,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    cursor_px: (i32, i32),
+    renderer: &RendererState,
+    effects: &mut WolEffects,
+    pressed: bool,
+) {
+    let Some(root) = sync(wol, dialogs, renderer) else {
         return;
     };
     let events = leaf::pointer(
-        &mut state.frontend,
-        &state.platform.window,
-        &state.match_state,
-        &state.process_assets,
-        &mut state.audio.sfx_player,
+        status_line,
+        dialogs,
+        window,
+        cursor_px,
+        &mut effects.sounds,
         if pressed { Pointer::Down } else { Pointer::Up },
     );
     for event in events {
-        let gui = state.frontend.shell_controller.gui_mut();
-        let close: Option<ClientStep> =
-            match (event, &state.frontend.wol.as_ref().map(|visit| &visit.page)) {
-                // LBN_SELCHANGE (0x00796C3C): OK follows the selection.
-                (PageEvent::Selected(LOCALE_LIST, _), _) => {
-                    page::set(gui, root, ACCEPT, Prop::Enabled, Value::Bool(true));
-                    None
-                }
-                (PageEvent::Activated(id), Some(WolPage::AutoLoginQuery)) => {
-                    WolAutoLoginQuery::activate(id, page::checked(gui, root, DO_NOT_ASK)).map(
-                        |answer| {
-                            ClientStep::Leave(
-                                ShellSlideKind::WolAutoLoginQuery,
-                                Box::new(move |state: &mut AppState| {
-                                    let step = commit_auto_login(
-                                        &mut state.frontend,
-                                        state.platform.game_config.as_ref(),
-                                        answer,
-                                    );
-                                    App::apply_step(state, step);
-                                }),
-                            )
-                        },
-                    )
-                }
-                // Both buttons write [Ask] AddMatchBuddies from Don't Ask
-                // (0x007A2B2F, 0x007A2B66).
-                (PageEvent::Activated(id), Some(WolPage::AddBuddyQuery(_))) => {
-                    let (yes, ask_again) = (id == ACCEPT, !page::checked(gui, root, DO_NOT_ASK));
-                    Some(ClientStep::Leave(
-                        ShellSlideKind::WolAddBuddyQuery,
-                        Box::new(move |state: &mut AppState| {
-                            let step = commit_add_buddy(
-                                &mut state.frontend,
-                                state.platform.game_config.as_ref(),
-                                yes,
-                                ask_again,
-                            );
-                            App::apply_step(state, step);
-                        }),
-                    ))
-                }
-                (PageEvent::Activated(id), Some(WolPage::Locale(locale))) => {
-                    let selected = page::int(gui, root, LOCALE_LIST, Prop::Selected);
-                    locale
-                        .activate(id, selected.and_then(|row| usize::try_from(row).ok()))
-                        .map(|locale| {
-                            ClientStep::Leave(
-                                ShellSlideKind::WolLocale,
-                                Box::new(move |state: &mut AppState| commit_locale(state, locale)),
-                            )
-                        })
-                }
-                _ => None,
-            };
-        if let Some(step) = close {
-            App::apply_step(state, step);
+        let gui = dialogs.gui_mut();
+        let slide = match (event, &wol.map(|visit| &visit.page)) {
+            // LBN_SELCHANGE (0x00796C3C): OK follows the selection.
+            (PageEvent::Selected(LOCALE_LIST, _), _) => {
+                page::set(gui, root, ACCEPT, Prop::Enabled, Value::Bool(true));
+                None
+            }
+            (PageEvent::Activated(id), Some(WolPage::AutoLoginQuery)) => {
+                WolAutoLoginQuery::activate(id, page::checked(gui, root, DO_NOT_ASK))
+                    .map(WolSlide::AutoLogin)
+            }
+            // Both buttons write [Ask] AddMatchBuddies from Don't Ask
+            // (0x007A2B2F, 0x007A2B66).
+            (PageEvent::Activated(id), Some(WolPage::AddBuddyQuery(_))) => {
+                let (yes, ask_again) = (id == ACCEPT, !page::checked(gui, root, DO_NOT_ASK));
+                Some(WolSlide::AddBuddy { yes, ask_again })
+            }
+            (PageEvent::Activated(id), Some(WolPage::Locale(locale))) => {
+                let selected = page::int(gui, root, LOCALE_LIST, Prop::Selected);
+                locale
+                    .activate(id, selected.and_then(|row| usize::try_from(row).ok()))
+                    .map(WolSlide::Locale)
+            }
+            _ => None,
+        };
+        if let Some(slide) = slide {
+            effects.request_slide(slide);
         }
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_online_wol))]
 mod tests {
     use super::*;
 

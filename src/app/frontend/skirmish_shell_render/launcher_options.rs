@@ -6,25 +6,35 @@
 
 use super::gui_paint::{ButtonArt, GuiStyle, SideButtons, paint_gui_styled};
 use super::{chrome::*, *};
+use crate::app::frontend::frontend_owners::MainMenuOwner;
 use crate::app::frontend::menu_page_render::{PanelStatic, paint_panel_statics};
-use crate::app::frontend::state::FrontendState;
-use crate::app::input::ime::ImeState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
-use crate::app::process_assets::ProcessAssets;
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
+use crate::app::frontend::shell_cursor::ShellCursorContext;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::input::menus_state::MatchMenusState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::state::MatchPresentationState;
 use crate::app::renderer_state::RendererState;
 use crate::app::state::PlatformState;
+use crate::app::strings::Strings;
+use crate::app::types::ImeState;
 use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::BitFont;
 use crate::render::hud_paint::{HudPaint, Material};
+use crate::render::movie_backdrop::{WidePage, beside_panel};
 use crate::ui::main_menu_dialogs::options::OptionsDialogState;
 use crate::ui::main_menu_dialogs::options::shell::{Control, LauncherOptionsLayout};
+use crate::ui::shell::controller::DialogController;
 use crate::ui::shell::geom::{RectPx, ShellAlign, ShellScale};
+use crate::ui::shell::slide::ShellFrameWave;
 use crate::util::time::Instant;
 
 /// How the page's right-hand column buttons paint ([`paint_page`]).
 #[derive(Clone, Copy)]
-pub(crate) enum ColumnArt {
+pub enum ColumnArt {
     /// Not at all: a slide's column covers them, or the box has none.
     Hidden,
     /// On the launcher panel's art, the page that shows lit (612B70
@@ -41,12 +51,13 @@ pub(crate) enum ColumnArt {
 /// 3, MNBTTN centred on the control; the right-hand column's in `column`.
 /// Captions under `covered` are left out: a box draws all its art before its
 /// text, so that text would otherwise show through the list.
-pub(crate) fn paint_page(
+pub fn paint_page(
     ime: &ImeState,
     bit_font: &BitFont,
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+    shell_art: &ShellArt,
+    dialogs: &DialogController,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
     dialog: &OptionsDialogState,
     scale: ShellScale,
     column: ColumnArt,
@@ -64,24 +75,16 @@ pub(crate) fn paint_page(
     };
     let style = GuiStyle {
         art_of: Some(&art),
+        in_game_menu: matches!(column, ColumnArt::Side(_)),
         side: match column {
             ColumnArt::Side(side) => Some(side),
             _ => None,
         },
         ..Default::default()
     };
-    if frontend.skirmish_shell_chrome.is_some() {
+    if shell_art.skirmish_chrome().is_some() {
         return paint_gui_styled(
-            ime,
-            bit_font,
-            frontend,
-            match_state,
-            process_assets,
-            gui,
-            panel,
-            scale,
-            covered,
-            style,
+            ime, bit_font, shell_art, dialogs, rules, strings, gui, panel, scale, covered, style,
         );
     }
     // Without the control art only the side's column paints: its art is
@@ -100,18 +103,8 @@ pub(crate) fn paint_page(
                 .is_some_and(|art| art == ButtonArt::Side)
         }) {
             super::gui_paint::paint_gui_into(
-                &mut paint,
-                ime,
-                bit_font,
-                frontend,
-                match_state,
-                process_assets,
-                None,
-                gui,
-                node,
-                scale,
-                covered,
-                style,
+                &mut paint, ime, bit_font, shell_art, dialogs, rules, strings, None, gui, node,
+                scale, covered, style,
             );
         }
     }
@@ -120,13 +113,14 @@ pub(crate) fn paint_page(
 
 /// Options' controls on another box's art: VERA's Esc menu shows a few of
 /// them. They paint in submission order, after the box and its buttons.
-pub(crate) fn paint_options_settings(
+pub fn paint_options_settings(
     draw: &mut crate::render::shell_paint::ModalDraw,
     ime: &ImeState,
     bit_font: &BitFont,
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+    shell_art: &ShellArt,
+    dialogs: &DialogController,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
     layout: &LauncherOptionsLayout,
     settings: &OptionsDialogState,
 ) {
@@ -134,9 +128,10 @@ pub(crate) fn paint_options_settings(
     let page = paint_page(
         ime,
         bit_font,
-        frontend,
-        match_state,
-        process_assets,
+        shell_art,
+        dialogs,
+        rules,
+        strings,
         settings,
         layout.scale,
         ColumnArt::Hidden,
@@ -150,7 +145,7 @@ pub(crate) fn paint_options_settings(
 
 /// Shared mode1 launcher frame,60CF00 default background and621E90 composition.
 /// Resource-specific children (such as D5 warning71C) remain with their owner.
-pub(super) fn launcher_background_instances(
+pub fn launcher_background_instances(
     atlas: &SkirmishShellChromeAtlas,
     width: u32,
     height: u32,
@@ -180,31 +175,75 @@ pub(super) fn launcher_background_instances(
     out
 }
 
-pub(crate) fn render_launcher_options(
+/// A wide page's panel and lower strip, over the background the compositor
+/// draws first ([`wide_background`]).
+pub fn wide_panel_instances(
+    atlas: &SkirmishShellChromeAtlas,
+    common: &SkirmishShellLayout,
+) -> Vec<SpriteInstance> {
+    let mut out = Vec::new();
+    push_right_panel_base_instances(&mut out, atlas, common, false);
+    push_wide_lower_strip_instances(&mut out, atlas, common);
+    out
+}
+
+/// Wide `page`'s entry in [`super::in_game_shell::ShellFrameOverlay`], on
+/// `common`'s panel.
+pub fn wide_background(
+    page: WidePage,
+    common: &SkirmishShellLayout,
+) -> (WidePage, [RectPx; 2]) {
+    let beside = beside_panel(common.right_panel.top.x, common.scale);
+    (page, [beside, common.screen])
+}
+
+/// Wide Options' panel, lower strip and heading lines.
+fn wide_options_instances(
+    atlas: &SkirmishShellChromeAtlas,
+    layout: &LauncherOptionsLayout,
+    common: &SkirmishShellLayout,
+) -> Vec<SpriteInstance> {
+    let mut out = wide_panel_instances(atlas, common);
+    for line in layout.wide_heading_lines() {
+        let tint = OWNERDRAW_BEVEL_DARK_RGB_FROM_PACKED_00807A68;
+        push_solid_rect(&mut out, atlas, line, tint, SHELL_CONTROL_DEPTH);
+    }
+    out
+}
+
+pub fn render_launcher_options(
     platform: &mut PlatformState,
     renderer: &mut RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
-    persistence: &PersistenceState,
+    shell_art: &ShellArt,
+    chrome: &mut ShellChromeOwner,
+    main_menu: &mut MainMenuOwner,
+    exit_wave: Option<ShellFrameWave>,
+    dialogs: &DialogController,
+    shell_layout: &ShellLayout,
+    sim_runtime: &SimHost,
+    input: &mut MatchInputState,
+    match_presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
+    cursor_ctx: ShellCursorContext,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> anyhow::Result<()> {
-    use crate::app::frontend::shell_transition::ShellSlideKind;
     let now = Instant::now();
-    let category = frontend
-        .options_dialog
-        .as_ref()
+    let category = main_menu
+        .options_dialog()
         .expect("launcher active")
         .category();
     let layout = crate::app::frontend::shell_layout::launcher_options_layout(
         platform,
         renderer,
-        &frontend.screen,
-        &persistence.options_profile,
+        chrome.screen(),
+        settings,
         category,
     );
-    if let Some(dialog) = frontend.options_dialog.as_mut() {
+    if let Some(dialog) = main_menu.options_dialog_mut() {
         dialog.shell_sync(&layout);
     }
     let scale = layout.scale;
@@ -212,53 +251,55 @@ pub(crate) fn render_launcher_options(
     // pumps no messages until it ends: every child stays blank. The entry
     // slide suppresses the heading, status line, monitor and column buttons
     // (`0x00606800`); the left-side controls paint.
-    let exit_wave = crate::app::frontend::shell_transition::shell_exit_wave(
-        &frontend.shell_exit,
-        ShellSlideKind::Options,
-    )
-    .cloned();
     let leaving = exit_wave.is_some();
-    let wave = exit_wave.or_else(|| frontend.shell_first_paint_slide.clone());
+    let wave = exit_wave.or_else(|| chrome.first_paint_slide().cloned());
     let sliding = wave.is_some();
     // Like the sibling family pages, the monitor shows its current frame
     // with no timer while the entry slide runs.
-    let frames = frontend
-        .skirmish_shell_chrome
-        .as_ref()
+    let frames = shell_art
+        .skirmish_chrome()
         .map_or(0, |atlas| atlas.launcher_warning_frames.len());
     let monitor_frame = if leaving {
         None
     } else {
-        frontend.shell_monitor.paint(now, frames, !sliding)
+        chrome.monitor_mut().paint(now, frames, !sliding)
     };
     let (title, status_label) = if sliding {
         (None, None)
     } else {
-        let title = frontend.shell_page_title.paint(now);
-        let status_text = frontend
-            .options_dialog
-            .as_ref()
+        let title_text = main_menu
+            .options_dialog()
+            .expect("launcher active")
+            .shell_title_text()
+            .to_owned();
+        let title = crate::app::frontend::menu_page_render::paint_shell_page_title(
+            chrome.page_title_mut(),
+            &title_text,
+            now,
+        );
+        let status_text = main_menu
+            .options_dialog()
             .and_then(|dialog| dialog.shell_status_help())
-            .map(|key| process_assets.csf_text(key))
+            .map(|key| strings.text(key))
             .unwrap_or_default();
         let status = crate::app::frontend::menu_page_render::paint_shell_status_line(
-            &mut frontend.shell_status_line,
+            chrome.status_line_mut(),
             status_text,
             layout.status_help,
         );
         (title, status)
     };
-    let dialog = frontend.options_dialog.as_ref().expect("launcher active");
-    let atlas = frontend
-        .skirmish_shell_chrome
-        .as_ref()
-        .expect("launcher atlas");
-    let mut instances = launcher_background_instances(
-        atlas,
-        renderer.render_width(&frontend.screen),
-        renderer.render_height(&frontend.screen),
-        scale,
-    );
+    let dialog = main_menu.options_dialog().expect("launcher active");
+    let atlas = shell_art.skirmish_chrome().expect("launcher atlas");
+    let width = renderer.window_chrome_width(chrome.screen());
+    let height = renderer.window_chrome_height(chrome.screen());
+    let wide_panel = layout
+        .is_wide()
+        .then(|| crate::ui::skirmish_shell::compute_layout_on(scale, width, height));
+    let mut instances = match &wide_panel {
+        Some(common) => wide_options_instances(atlas, &layout, common),
+        None => launcher_background_instances(atlas, width, height, scale),
+    };
     if let Some(frame) = monitor_frame.and_then(|frame| atlas.launcher_warning_frames.get(frame)) {
         push_flag_entry_clipped_centered(
             &mut instances,
@@ -270,11 +311,7 @@ pub(crate) fn render_launcher_options(
     }
     let mut texts = Vec::new();
     if let Some(wave) = wave.as_ref() {
-        let common = crate::ui::skirmish_shell::compute_layout_on(
-            scale,
-            renderer.render_width(&frontend.screen),
-            renderer.render_height(&frontend.screen),
-        );
+        let common = crate::ui::skirmish_shell::compute_layout_on(scale, width, height);
         push_slide_column(
             &mut instances,
             atlas,
@@ -295,11 +332,14 @@ pub(crate) fn render_launcher_options(
     let mut statics = paint_panel_statics(
         &platform.ime,
         &renderer.bit_font,
-        frontend,
-        match_state,
-        process_assets,
+        shell_art,
+        chrome.panel_statics_mut(),
+        dialogs,
+        rules,
+        strings,
         [heading, status],
         scale,
+        super::super::menu_page_render::family_status_strip(scale, width as i32, height as i32),
     );
     let status_texts = statics.split_off(heading_draws.min(statics.len()));
     texts.extend(statics);
@@ -312,9 +352,10 @@ pub(crate) fn render_launcher_options(
         paint_page(
             &platform.ime,
             &renderer.bit_font,
-            frontend,
-            match_state,
-            process_assets,
+            shell_art,
+            dialogs,
+            rules,
+            strings,
             dialog,
             scale,
             column,
@@ -329,9 +370,16 @@ pub(crate) fn render_launcher_options(
     super::in_game_shell::render_shell_frame(
         platform,
         renderer,
-        frontend,
-        match_state,
-        persistence,
+        shell_art,
+        chrome.screen(),
+        None,
+        shell_layout,
+        sim_runtime,
+        input,
+        match_presentation,
+        menus,
+        rules,
+        settings,
         encoder,
         destination,
         super::in_game_shell::InGameShellFrame {
@@ -344,15 +392,17 @@ pub(crate) fn render_launcher_options(
         super::in_game_shell::ShellFrameOverlay {
             controls: popup,
             texts: page.popup_texts,
+            wide_background: wide_panel
+                .map(|common| wide_background(WidePage::Options, &common)),
             ..Default::default()
         },
-        super::in_game_shell::ShellFrameCursor::Visible,
+        super::in_game_shell::ShellFrameCursor::Visible(cursor_ctx),
     )?;
     platform.window.request_redraw();
     Ok(())
 }
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_frontend_render))]
 mod tests {
     use crate::ui::main_menu_dialogs::options::{Zoom, zoom_label};
 

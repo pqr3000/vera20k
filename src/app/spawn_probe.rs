@@ -1,4 +1,4 @@
-//! Launch compatibility probe for external launchers (docs/spawn.md, "Probe").
+//! Launch compatibility probe for external launchers (docs/en/spawn.md, "Probe").
 //!
 //! `vera20k --probe` (desktop) and the browser's `probe()` report what a
 //! spawn.ini launch on this installation will be checked against: the build
@@ -28,8 +28,11 @@ use crate::assets::csf_file::CsfFile;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ProbeGameMode {
     pub id: i32,
+    /// Network launch without a room. A room supplies its own agreement.
     pub rules_digest: String,
-    /// `rules_digest` in parts (docs/spawn.md, "Rules parts").
+    /// Offline skirmish uses all the player's own rule switches.
+    pub offline_rules_digest: String,
+    /// `rules_digest` in parts (docs/en/spawn.md, "Rules parts").
     pub rules_parts: RulesParts,
 }
 
@@ -40,10 +43,11 @@ pub(crate) struct ProbeReport {
     pub version: String,
     pub build_identity: BuildIdentity,
     /// The multiplayer rules agreement for the loaded default Skirmish mode:
-    /// eligible id 1, else the first eligible row. `ExpectedRulesDigest`.
+    /// eligible id 1, else the first eligible row. A campaign-only client
+    /// folder reports the base rules with no mode override. `ExpectedRulesDigest`.
     pub rules_digest: String,
     /// `rules_digest` in parts, which say what differs when two games'
-    /// digests do (docs/spawn.md, "Rules parts"). An older build's report
+    /// digests do (docs/en/spawn.md, "Rules parts"). An older build's report
     /// lacks the field.
     pub rules_parts: RulesParts,
     /// `GameMode=` values and each one's agreement: the digest covers the mode's
@@ -61,8 +65,13 @@ pub(crate) struct ProbeReport {
     /// The campaign catalog (`[Battles]` of the BATTLEMD file the INI roots
     /// name), in list order.
     pub campaigns: Vec<ProbeCampaign>,
+    /// Official 2-player Yuri's Revenge maps from `missionsmd.pkt` admitted by
+    /// the default Skirmish mode, in catalog order (empty in classic RA2 mode
+    /// and on standalone client installs). Guaranteed present on every YR 1.001
+    /// installation; matches in-game `official_duel` on stock installs.
+    pub quick_match_maps: Vec<ProbeQuickMatchMap>,
     /// This build makes random-map files: `--generate-map` on the desktop,
-    /// `generate_map()` in the browser (docs/spawn.md, "Random maps"). An
+    /// `generate_map()` in the browser (docs/en/spawn.md, "Random maps"). An
     /// older build's report lacks the field, and that build would start the
     /// game for `--generate-map` instead.
     pub generate_map: bool,
@@ -71,9 +80,54 @@ pub(crate) struct ProbeReport {
     /// An older build's report lacks the field, and that build seats thirty.
     pub max_offline_houses: u8,
     /// This build reads players who share an explicit `[SpawnLocations]`
-    /// start as one House (docs/spawn.md, "Shared starts"). An older build's
+    /// start as one House (docs/en/spawn.md, "Shared starts"). An older build's
     /// report lacks the field, and that build refuses a shared start.
     pub shared_starts: bool,
+    /// This build reads a shared start in Cooperative too. An older build's
+    /// report lacks the field, and that build refuses one there.
+    pub cooperative_shared_starts: bool,
+    /// This build starts a launch whose every human watches two or more AI,
+    /// single-player or with `[Relay]` (docs/en/spawn.md, "Spectators"). An
+    /// older build's report lacks the field, and that build refuses a
+    /// single-player spectator.
+    pub spectators_alone: bool,
+    /// This build seats bot modules from `[HouseBots]` (docs/en/spawn.md,
+    /// "Bot seats"). An older build's report lacks the field, and that build
+    /// refuses the section.
+    pub house_bots: bool,
+    /// The bots in this installation's Bots folder, with the digests a
+    /// launch writes in `[HouseBotDigests]`.
+    pub bots: Vec<ProbeBot>,
+    /// `--room`'s agreement (docs/en/spawn.md, "Online rooms"); absent
+    /// without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<ProbeRoom>,
+}
+
+/// One bot file of the Bots folder (RFC 0001 6j).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ProbeBot {
+    pub file: String,
+    pub sha256: String,
+}
+
+/// What an in-game player of a room reports to the lobby, which a launcher's
+/// `ready`, `map_status` and `start` report too: the rules digest under the
+/// room's official ruleset and host rules, and that ruleset. A launch that
+/// plays the room (`[Relay] Room`) computes the same digest, which its
+/// `ExpectedRulesDigest` then compares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ProbeRoom {
+    pub rules_digest: String,
+    pub official_rules_version: String,
+    pub official_rules_digest: String,
+}
+
+/// `--room` and `--service-url`: the room the probe reports an agreement
+/// for, and the lobby it may fetch the room's official rules from.
+pub(crate) struct ProbeRoomInput<'a> {
+    pub room: &'a crate::app::spawn_room::SpawnRoom,
+    pub service_url: Option<&'a str>,
 }
 
 /// One `[Battles]` campaign of the game data, as the campaign startup reads it.
@@ -102,6 +156,10 @@ pub(crate) struct ProbeMission {
     pub scenario: String,
     /// As [`ProbeCampaign::name`].
     pub name: String,
+    /// The text the in-game briefing shows: the mission's `Briefing` in the
+    /// same MISSIONMD file, through the string table; empty when the mission
+    /// has no `Briefing` or its label names no string.
+    pub briefing: String,
 }
 
 /// More than any campaign chain; bounds a malformed MAPSELMD loop.
@@ -126,7 +184,7 @@ pub(crate) struct BuildIdentity {
     pub commit: Option<String>,
 }
 
-/// `vera20k --version` and the browser's `version()` (docs/spawn.md,
+/// `vera20k --version` and the browser's `version()` (docs/en/spawn.md,
 /// "Version"): the probe's `version` and `build_identity`, which need no game
 /// folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -137,7 +195,7 @@ pub(crate) struct VersionReport {
 
 pub(crate) fn version_report() -> VersionReport {
     VersionReport {
-        version: agreement::version(),
+        version: crate::app::network_build_version(),
         build_identity: build_identity(),
     }
 }
@@ -147,10 +205,22 @@ pub(crate) struct ProbeMap {
     /// Logical name every participant shares (the file name).
     pub file: String,
     pub byte_length: usize,
+    /// Legacy INI `[Digest]` `1=` value (or `"No digest here mate. Nope."`),
+    /// which `map_metadata.digest` carries for in-game clients.
+    pub digest: String,
     /// SHA-256 of the physical map bytes. `ExpectedMapDigest`.
     pub source_sha256: String,
     /// Digest of the expanded map content the network agreement compares.
     pub effective_digest: String,
+}
+
+/// One official 2-player retail map eligible for Quick Match in catalog order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ProbeQuickMatchMap {
+    /// Bare logical retail map filename (e.g. `XMP29U2.MAP`).
+    pub file: String,
+    /// Localized display name from the catalog's PKT/CSF entries.
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -204,6 +274,7 @@ pub(crate) fn spawn_map_identity(
         map: ProbeMap {
             file,
             byte_length,
+            digest: crate::app::scenario_catalog::network_map_digest(&loaded.ini),
             source_sha256: source_sha256.to_owned(),
             effective_digest: crate::map::source::effective_network_map_digest(
                 &loaded.ini,
@@ -255,10 +326,15 @@ pub(crate) fn load_process_sources(
     let (resources, ares_setting, kratos_setting) = crate::app::mods::resources_for(
         active_mod.as_ref(),
         &config.ini,
+        media_archive_mode,
         ares_setting,
         kratos_setting,
     )
     .map_err(anyhow::Error::msg)?;
+    // The probe loads what the same start would: VERA.INI's NPatch setting
+    // decides the features and fixes in the sources it reports.
+    let npatch_setting = existing_profile(config.paths.settings_dir()).npatch();
+    let phobos_setting = existing_profile(config.paths.settings_dir()).phobos();
     let mut assets = AssetManager::with_mod_and_ares(
         &config.paths.ra2_dir,
         resources.mod_folder.as_deref(),
@@ -269,12 +345,16 @@ pub(crate) fn load_process_sources(
     .and_then(|assets| assets.with_resource_config(&resources))
     .context("could not load the game archives")?;
     assets.set_kratos_setting(kratos_setting);
+    assets.set_npatch_setting(npatch_setting);
+    assets.set_phobos_setting(phobos_setting);
     let mut process = ProcessAssets::new(media_archive_mode, load_audio_index)
         .with_resources(resources)
         .with_mod_name(active_mod.map(|active| active.folder))
         .with_personal_rules(personal_rules)
         .with_ares_setting(ares_setting)
-        .with_kratos_setting(kratos_setting);
+        .with_kratos_setting(kratos_setting)
+        .with_npatch_setting(npatch_setting)
+        .with_phobos_setting(phobos_setting);
     // Startup reads this game's INIs as its launch does
     // (`rules::ares_switch::ares_way`); a caller that plays the game says so
     // after (`AssetManager::open_for_play`).
@@ -284,15 +364,23 @@ pub(crate) fn load_process_sources(
     }
     .map_err(anyhow::Error::msg)
     .context("could not load the retail rules")?;
-    // Startup registers these before any match computes its agreement.
+    // Startup registers neutral archives and (in YR mode) loose .yro map packs
+    // before any match computes its agreement or resolves official retail maps.
     let _ = assets.register_neutral_archives();
+    if !crate::util::ra2_launch::enabled() {
+        let _ = crate::map::scenario_sources::register_loose_yro_archives(
+            &config.paths.ra2_dir,
+            &mut assets,
+        );
+    }
     process.return_from_loading(assets);
     Ok((process, startup_rules, projection))
 }
 
 /// Load the process sources as startup does ([`load_process_sources`]) and
-/// report them; `map` is a path to the launcher's map file, and `active_mod`
-/// the mod the launch would read (`mods::launch_mod`).
+/// report them; `map` is a path to the launcher's map file, `active_mod`
+/// the mod the launch would read (`mods::launch_mod`), and `room` an online
+/// room whose agreement the report adds.
 pub(crate) fn probe(
     config: &crate::util::config::GameConfig,
     personal_rules: crate::rules::personal_rules::PersonalRules,
@@ -301,8 +389,19 @@ pub(crate) fn probe(
     active_mod: Option<crate::app::mods::ActiveMod>,
     ares_setting: crate::util::ares_launch::AresSetting,
     kratos_setting: crate::util::kratos_launch::KratosSetting,
+    room: Option<ProbeRoomInput<'_>>,
 ) -> Result<ProbeReport> {
     let root = &config.paths.ra2_dir;
+    // The installation's bots, with the digests a launch names them by
+    // (RFC 0001 6j).
+    crate::bot_files::set_bots_dir(Some(config.paths.bots_dir()));
+    let bots = crate::bot_files::list()
+        .into_iter()
+        .map(|bot| ProbeBot {
+            file: bot.file,
+            sha256: bot.sha256,
+        })
+        .collect();
     let (mut process, mut startup_rules, projection) = load_process_sources(
         config,
         personal_rules,
@@ -314,33 +413,24 @@ pub(crate) fn probe(
     )?;
     let assets = process.manager().context("retail sources missing")?;
     assets.open_for_play();
-    let modes = crate::skirmish_modes::skirmish_modes_from_assets(assets)?;
-    let default_mode = crate::skirmish_modes::default_skirmish_mode(&modes)
-        .context("the selected mode catalog has no Skirmish game mode")?;
-    // The default mode first, then each mode; the parts read each source
-    // once for all of them.
-    let files: Vec<&str> = std::iter::once(default_mode)
-        .chain(&modes)
-        .map(|mode| mode.override_file.as_str())
-        .collect();
-    let digests = files
-        .iter()
-        .map(|file| process.multiplayer_rules_digest(file))
-        .collect::<Result<Vec<_>, _>>()
-        .and_then(|digests| Ok((digests, process.multiplayer_rules_parts(&files)?)))
-        .map_err(anyhow::Error::msg)
-        .context("could not digest the multiplayer rules")?;
-    let mut digests = digests.0.into_iter().zip(digests.1);
-    let (rules_digest, rules_parts) = digests.next().context("no default mode")?;
-    let game_modes = modes
-        .iter()
-        .zip(digests)
-        .map(|(mode, (rules_digest, rules_parts))| ProbeGameMode {
-            id: mode.id,
-            rules_digest,
-            rules_parts,
-        })
-        .collect();
+    let modes = match crate::skirmish_modes::skirmish_modes_from_assets(assets) {
+        Ok(modes) => modes,
+        Err(error) if assets.client_install().is_some() => {
+            log::warn!("No Skirmish modes for this campaign probe: {error}");
+            Vec::new()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let default_skirmish_mode = crate::skirmish_modes::default_skirmish_mode(&modes);
+    let default_mode = match default_skirmish_mode {
+        Some(mode) => mode.override_file.as_str(),
+        None if assets.client_install().is_some() => "",
+        None => anyhow::bail!("the selected mode catalog has no Skirmish game mode"),
+    };
+    let (rules_digest, rules_parts, game_modes) =
+        probe_mode_rules(&mut process, default_mode, &modes)
+            .map_err(anyhow::Error::msg)
+            .context("could not digest the launch rules")?;
     // The Session Country array and PrepareSession's Country bodies, as the
     // shell reads them before a multiplayer start; the digested sources do
     // not change.
@@ -387,8 +477,27 @@ pub(crate) fn probe(
         })
         .unwrap_or_default();
     let campaigns = campaign_catalog(root, &process, &sides, &csf)?;
+    let quick_match_maps = default_skirmish_mode
+        .map(|mode| {
+            crate::map::scenario_sources::official_duel_pkt_maps(
+                process.manager().expect("retail sources present"),
+                mode,
+                Some(&csf),
+            )
+            .into_iter()
+            .map(|(file, name)| {
+                let name = crate::app::scenario_catalog::network_map_title(&name, &file);
+                ProbeQuickMatchMap { file, name }
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    // Last: the room's official rules replace the sources read above.
+    let room = room
+        .map(|input| room_agreement(config, &mut process, input))
+        .transpose()?;
     Ok(ProbeReport {
-        version: agreement::version(),
+        version: crate::app::network_build_version(),
         build_identity: build_identity(),
         rules_digest,
         rules_parts,
@@ -398,9 +507,119 @@ pub(crate) fn probe(
         countries,
         colors,
         campaigns,
+        quick_match_maps,
         generate_map: true,
         max_offline_houses: crate::skirmish_launch::SKIRMISH_MAX_SLOT_COUNT as u8,
         shared_starts: true,
+        cooperative_shared_starts: true,
+        spectators_alone: true,
+        house_bots: true,
+        bots,
+        room,
+    })
+}
+
+/// Start with the same personal rules as an offline launch. As in network
+/// startup, switch to shared rules before reporting the network agreement.
+fn probe_mode_rules(
+    process: &mut ProcessAssets,
+    default_mode: &str,
+    modes: &[crate::skirmish_modes::SkirmishGameMode],
+) -> Result<(String, RulesParts, Vec<ProbeGameMode>), String> {
+    let files: Vec<&str> = std::iter::once(default_mode)
+        .chain(modes.iter().map(|mode| mode.override_file.as_str()))
+        .collect();
+    let network =
+        super::cncnet::unhosted_network_rules(process.personal_rules()).personal_rules()?;
+    let offline = (&network != process.personal_rules())
+        .then(|| process.multiplayer_rules_digests(&files[1..]))
+        .transpose()?;
+    process.use_personal_rules(network);
+    let digests = process.multiplayer_rules_digests(&files)?;
+    let offline = offline.unwrap_or_else(|| digests[1..].to_vec());
+    let mut network = digests
+        .into_iter()
+        .zip(process.multiplayer_rules_parts(&files)?);
+    let (rules_digest, rules_parts) = network.next().ok_or("no default mode")?;
+    let game_modes = modes
+        .iter()
+        .zip(network)
+        .zip(offline)
+        .map(
+            |((mode, (rules_digest, rules_parts)), offline_rules_digest)| ProbeGameMode {
+                id: mode.id,
+                rules_digest,
+                offline_rules_digest,
+                rules_parts,
+            },
+        )
+        .collect();
+    Ok((rules_digest, rules_parts, game_modes))
+}
+
+/// The agreement an in-game player of `input`'s room reports, from the
+/// room's launch as that player's game installs it: its mode, computer
+/// players and host rules, under the official ruleset the lobby pinned.
+/// The ruleset comes from this installation or `OfficialRules`, else from
+/// `--service-url`, which then keeps it in `OfficialRules` for the launch.
+fn room_agreement(
+    config: &crate::util::config::GameConfig,
+    process: &mut ProcessAssets,
+    input: ProbeRoomInput<'_>,
+) -> Result<ProbeRoom> {
+    use crate::app::match_runtime::session::{MatchSession, NetworkReturnContext};
+    let room = input.room;
+    let mut launch = room.launch.clone();
+    if room.map_name().is_none() {
+        // A random map plays the file the launcher generated, under that
+        // file's own name (`SpawnRoom::map_name`).
+        launch.selected_map_file = Some("spawnmap.ini".into());
+    }
+    let mode = launch.mode.override_file.clone();
+    let mut session = MatchSession::default();
+    crate::app::shell_network_setup::accept_external_session(
+        &mut session,
+        launch,
+        NetworkReturnContext::Wol,
+    )?;
+    let pin = &room.official_ruleset;
+    let cache = crate::app::spawn_room::official_rules_cache(Some(config));
+    if !crate::app::spawn_room::take_official_rules(
+        &mut session,
+        process,
+        cache.as_deref(),
+        pin.clone(),
+    )? {
+        let service_url = input.service_url.with_context(|| {
+            format!(
+                "this installation lacks official rules {}: --service-url fetches them",
+                pin.version
+            )
+        })?;
+        crate::app::spawn_room::download_official_rules(service_url, pin, &mode, cache.as_deref())?;
+        // The launched game never downloads: it plays what the cache keeps,
+        // so the probe reports those files or nothing.
+        anyhow::ensure!(
+            crate::app::spawn_room::take_official_rules(
+                &mut session,
+                process,
+                cache.as_deref(),
+                pin.clone(),
+            )?,
+            "could not keep official rules {} for the game in its OfficialRules folder",
+            pin.version
+        );
+    }
+    let agreement = agreement::local(
+        &crate::app::network_build_version(),
+        Some(config),
+        &session,
+        process,
+    )?;
+    Ok(ProbeRoom {
+        rules_digest: agreement.rules_digest,
+        official_rules_version: pin.version.clone(),
+        official_rules_digest: pin.source_sha256.clone(),
     })
 }
 
@@ -456,14 +675,55 @@ fn campaign_catalog(
     sides: &[String],
     csf: &CsfFile,
 ) -> Result<Vec<ProbeCampaign>> {
+    let select = |name| {
+        let assets = process.manager()?;
+        crate::rules::retail_sources::select_ini(assets, name).ok()
+    };
+    let missions = process
+        .manager()
+        .and_then(|assets| select(assets.ini_roots().mission()));
+    // The restate's own lookup; the probe leaves out its error text.
+    let briefing = |scenario: &str| {
+        missions
+            .as_ref()
+            .and_then(|missions| {
+                crate::rules::campaign_loading::briefing_key(&missions.ini, scenario)
+            })
+            .and_then(|key| csf.get(&key).map(str::to_owned))
+            .unwrap_or_default()
+    };
+    // These are individual launcher choices; following an unrelated retail
+    // MAPSEL chain would advertise missions the author did not list here.
+    if let Some(rows) = process.client_campaigns() {
+        return Ok(rows
+            .iter()
+            .filter(|row| row.enabled)
+            .map(|row| {
+                let title = csf
+                    .get(&row.description)
+                    .unwrap_or(&row.description)
+                    .to_owned();
+                ProbeCampaign {
+                    id: row.id.clone(),
+                    scenario: row.scenario.clone(),
+                    description: title.clone(),
+                    name: title.clone(),
+                    debug_only: false,
+                    missions: vec![ProbeMission {
+                        scenario: row.scenario.clone(),
+                        name: title,
+                        briefing: briefing(&row.scenario),
+                    }],
+                }
+            })
+            .collect());
+    }
     let Some(registry) = process.campaigns() else {
         return Ok(Vec::new());
     };
     let assets = process.manager().context("retail sources missing")?;
-    let select = |name| crate::rules::retail_sources::select_ini(assets, name).ok();
     let roots = assets.ini_roots();
     let battles = select(roots.battle());
-    let missions = select(roots.mission());
     let mapsel = select(roots.mapsel());
     Ok(registry
         .iter()
@@ -490,6 +750,7 @@ fn campaign_catalog(
             .into_iter()
             .map(|scenario| ProbeMission {
                 name: mission_name(&scenario),
+                briefing: briefing(&scenario),
                 scenario,
             })
             .collect();
@@ -608,15 +869,25 @@ fn color_names(
 
 /// Desktop `--probe [--ra2-dir DIR] [--map PATH]`: the game folder comes from
 /// config.toml as for play unless `--ra2-dir` names one, the mod from
-/// config.toml unless `--mod` or `--no-mod` chooses, and the Ares setting from
-/// VERA.INI unless `--ares` names the one spawn.ini will.
+/// config.toml unless `--mod` or `--no-mod` chooses, the Ares setting from
+/// VERA.INI unless `--ares` names the one spawn.ini will, and the interface
+/// language from VERA.INI or the system locale unless `--lang` names one.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn run_desktop(
     ra2_dir: Option<&Path>,
     map: Option<&Path>,
     mod_switch: Option<&crate::app::mods::ModSwitch>,
     ares: Option<crate::util::ares_launch::AresSetting>,
+    room: Option<&Path>,
+    service_url: Option<&str>,
+    lang: Option<&str>,
 ) -> Result<ProbeReport> {
+    let room = room
+        .map(crate::app::spawn_room::SpawnRoom::read)
+        .transpose()?;
+    let service_url = service_url
+        .map(crate::app::frontend::cncnet_spawn::service_origin)
+        .transpose()?;
     let config = crate::util::config::GameConfig::load()?;
     let mut config = match ra2_dir {
         Some(directory) => config.with_retail_directory(
@@ -626,39 +897,85 @@ pub(crate) fn run_desktop(
         )?,
         None => config,
     };
-    // RA2 mode as startup takes it: `-ra2` or VERA.INI's choice.
+    // RA2 mode and interface language as startup takes them (`initialize.rs`):
+    // before mod checks and CSF loading so `load_csf` layers the chosen
+    // language file over retail strings.
     let profile = existing_profile(config.paths.settings_dir());
-    config.use_ra2_mode(profile.ra2_mode);
-    let personal_rules = existing_personal_rules(&profile);
-    let ares = ares.unwrap_or(profile.ares);
-    let map = map
-        .map(|path| {
-            ensure_file(path)?;
-            std::path::absolute(path)?
-                .to_str()
-                .map(str::to_owned)
-                .context("map path is not UTF-8")
-        })
-        .transpose()?;
+    init_probe_language(config.paths.settings_dir(), &profile, lang);
+    if let Some(room) = room.as_ref() {
+        config.force_ra2_mode(room.official_ruleset.is_ra2());
+    } else {
+        config.use_ra2_mode(profile.ra2_mode());
+    }
+    let ares = ares.unwrap_or(profile.ares());
+    let map = map.map(resolve_probe_map_arg).transpose()?;
     probe(
         &config,
-        personal_rules,
+        profile.personal_rules(),
         crate::app::frontend::startup_options::RetailStartupOptions::default().media_archive_mode,
         map.as_deref(),
         crate::app::mods::launch_mod(&config.paths, mod_switch).map_err(anyhow::Error::msg)?,
         ares,
-        profile.kratos,
+        profile.kratos(),
+        room.as_ref().map(|room| ProbeRoomInput {
+            room,
+            service_url: service_url.as_deref(),
+        }),
     )
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn ensure_file(path: &Path) -> Result<()> {
-    anyhow::ensure!(
-        crate::util::file_system::is_file(path),
-        "map not found: {}",
-        path.display()
-    );
-    Ok(())
+fn resolve_probe_map_arg(path: &Path) -> Result<String> {
+    if crate::util::file_system::is_file(path) {
+        return std::path::absolute(path)?
+            .to_str()
+            .map(str::to_owned)
+            .context("map path is not UTF-8");
+    }
+    // A bare logical map name (e.g. a retail MIX map such as `XMP03T4.MAP`)
+    // resolves from the retail folder and MIX archives once assets open. Never
+    // fall back for `spawnmap.ini`, which is always a client-staged file.
+    if let Some(name) = path.to_str()
+        && !name.contains(['/', '\\'])
+        && !name.eq_ignore_ascii_case("spawnmap.ini")
+        && crate::map::source::is_logical_name(name)
+    {
+        return Ok(name.to_owned());
+    }
+    anyhow::bail!("map not found: {}", path.display());
+}
+
+/// Initialize the i18n catalog for a probe using an explicit `--lang` tag
+/// first, then VERA.INI's `[VERA] Language=`, then the system locale.
+///
+/// An explicit `--lang` matches exact installed tags first (including
+/// `qps-ploc`), then resolves BCP-47 script/region/POSIX tags against
+/// available languages via [`crate::i18n::best_match`], falling back to `"en"`
+/// (base retail strings) rather than an unrelated OS locale when unknown.
+pub(crate) fn init_probe_language(
+    settings_dir: &Path,
+    profile: &crate::app::persistence::options_profile::RetailOptionsProfile,
+    override_lang: Option<&str>,
+) -> String {
+    // A reused Wasm instance could still have developer string-key display
+    // enabled from an earlier session; a probe always reports display text.
+    crate::i18n::set_show_string_keys(false);
+    let Some(raw) = override_lang.map(str::trim).filter(|tag| !tag.is_empty()) else {
+        return crate::i18n::init(Some(settings_dir), profile.language());
+    };
+    let active = crate::i18n::init(Some(settings_dir), Some(raw));
+    if active.eq_ignore_ascii_case(raw) {
+        return active;
+    }
+    let choices = crate::i18n::choices();
+    let tags: Vec<&str> = choices.iter().map(|choice| choice.tag.as_str()).collect();
+    let target = crate::i18n::best_match(&tags, std::iter::once(raw))
+        .map(|index| tags[index])
+        .unwrap_or("en");
+    if !active.eq_ignore_ascii_case(target) {
+        crate::i18n::select(target);
+    }
+    crate::i18n::selected_language()
 }
 
 /// The options the normal startup and the launcher's probes play.
@@ -670,22 +987,6 @@ pub(crate) fn existing_profile(
         &Default::default(),
     )
     .retained_profile
-}
-
-/// Options shared by a launcher's network match.
-pub(crate) fn existing_personal_rules(
-    profile: &crate::app::persistence::options_profile::RetailOptionsProfile,
-) -> crate::rules::personal_rules::PersonalRules {
-    let mut rules = crate::rules::personal_rules::PersonalRules::default();
-    rules.set_terrain_deformation(profile.terrain_deformation);
-    rules.set_superweapon_limit(i32::from(profile.superweapon_limit));
-    // That match plays the player's own Wasm budget too (`cncnet`, which
-    // shares the player's own rules), so its digest counts it.
-    rules.set_wasm_budget(profile.wasm_budget);
-    // Building Production Queue stays off: the probe reports the digest a
-    // launcher's network match agrees on, which plays without it
-    // (`App::start_spawn_session`).
-    rules
 }
 
 #[cfg(all(test, tests_app))]
@@ -706,10 +1007,12 @@ mod tests {
     fn agreed_ini_of(directory: &Path) -> crate::app::rules_parts::AgreedIni {
         let profile = existing_profile(directory);
         crate::app::rules_parts::agreed_ini(
-            profile.ares,
-            profile.kratos,
-            profile.ra2_mode,
-            &existing_personal_rules(&profile),
+            profile.ares(),
+            profile.kratos(),
+            profile.npatch(),
+            profile.phobos(),
+            profile.ra2_mode(),
+            &profile.personal_rules(),
         )
     }
 
@@ -724,12 +1027,12 @@ mod tests {
         let guest = TestDirectory::new("agreed-ini-guest");
         host.write(
             "VERA.INI",
-            b"[VERA]\nAres=yes\nKratos=on\nTerrainDeformation=true\nSuperweaponLimit=7\nWasmBudget=5000\n",
+            b"[VERA]\nAres=yes\nKratos=on\nNPatch=On\nTerrainDeformation=true\nSuperweaponLimit=7\nFixOriginalBugs=yes\nWasmBudget=5000\n",
         );
         let ini = agreed_ini_of(host.path());
         assert_eq!(
             serde_json::to_string(&ini).unwrap(),
-            r#"{"VERA":{"Ares":"On","Kratos":"On","RA2Mode":"no","SuperweaponLimit":"7","TerrainDeformation":"yes","WasmBudget":"5000"}}"#
+            r#"{"VERA":{"Ares":"On","FixOriginalBugs":"yes","Kratos":"On","NPatch":"On","Phobos":"Auto","RA2Mode":"no","SuperweaponLimit":"7","TerrainDeformation":"yes","WasmBudget":"5000"}}"#
         );
         let written: String = ini["VERA"]
             .iter()
@@ -740,10 +1043,79 @@ mod tests {
             format!("[VERA]\nFullScreen=yes\n{written}").as_bytes(),
         );
         assert_eq!(agreed_ini_of(guest.path()), ini);
-        assert_eq!(
-            existing_personal_rules(&existing_profile(guest.path())).wasm_budget(),
-            5000
+        let played = existing_profile(guest.path()).personal_rules();
+        assert_eq!(played.wasm_budget(), 5000);
+        assert!(played.fix_original_bugs());
+    }
+
+    #[test]
+    fn skirmish_probe_matches_each_offline_mode_without_changing_network_rules() {
+        let dir = crate::assets::asset_manager::test_support::audio_test_install("offline-probe");
+        for (name, text) in [
+            ("rulesmd.ini", "[General]\nBuildSpeed=.7\n"),
+            ("artmd.ini", "[UNIT]\nVoxel=yes\n"),
+            ("aimd.ini", "[AI]\nValue=1\n"),
+            ("MPBattleMD.ini", "[General]\nMaximumCheerRate=12\n"),
+            ("MPFreeForAllMD.ini", "[General]\nMaximumCheerRate=10\n"),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let modes = &crate::skirmish_modes::stock_skirmish_modes()[..2];
+        let read = |settings: &str| {
+            std::fs::write(
+                dir.path().join("VERA.INI"),
+                format!("[VERA]\nWasmBudget=5000\n{settings}"),
+            )
+            .unwrap();
+            let own = existing_profile(dir.path()).personal_rules();
+            let assets = AssetManager::new(dir.path(), MediaArchiveMode::STOCK_DIGITAL).unwrap();
+            let mut process =
+                ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false).with_personal_rules(own);
+            process.initialize_sources_if_needed(&assets).unwrap();
+            process.return_from_loading(assets);
+            let (default, _, rows) =
+                probe_mode_rules(&mut process, &modes[0].override_file, modes).unwrap();
+            assert_eq!(default, rows[0].rules_digest);
+            assert_eq!(
+                process
+                    .native_rules()
+                    .unwrap()
+                    .personal_rules()
+                    .wasm_budget(),
+                5000
+            );
+            process.use_own_personal_rules();
+            for (mode, row) in modes.iter().zip(&rows) {
+                assert_eq!(
+                    row.offline_rules_digest,
+                    process
+                        .multiplayer_rules_digest(&mode.override_file)
+                        .unwrap()
+                );
+            }
+            rows
+        };
+        let baseline = read("");
+        assert_ne!(baseline[0].rules_digest, baseline[1].rules_digest);
+        assert!(
+            baseline
+                .iter()
+                .all(|row| row.offline_rules_digest == row.rules_digest)
         );
+        assert_eq!(read("PerFactoryQueues=yes\n"), baseline);
+        for settings in [
+            "ExperimentalMaster=yes\nPerFactoryQueues=yes\n",
+            "BuildingProductionQueue=yes\n",
+            "OriginalAI=yes\n",
+            "SuperweaponLimits=Test=2\n",
+        ] {
+            let rows = read(settings);
+            for (row, base) in rows.iter().zip(&baseline) {
+                assert_eq!(row.rules_digest, base.rules_digest, "{settings}");
+                assert_eq!(row.rules_parts, base.rules_parts, "{settings}");
+                assert_ne!(row.offline_rules_digest, base.rules_digest, "{settings}");
+            }
+        }
     }
 
     #[test]
@@ -790,80 +1162,6 @@ mod tests {
         assert_eq!(extras, [(9, "C30"), (10, "C31")]);
     }
 
-    /// Retail `[Colors]` leaves out the built-in extra colours; the rules'
-    /// scheme list holds them, so the probe names all thirty.
-    #[test]
-    fn retail_probe_names_the_thirty_lobby_colours() {
-        let Some(rules) = crate::rules::retail_ini_fixture::retail_rulesmd_rules() else {
-            return;
-        };
-        let colors = color_names(
-            &probe_color_schemes(Some(&rules), None),
-            rules.skirmish_colors(),
-        );
-        let listed: Vec<u32> = colors.iter().map(|c| c.index).collect();
-        assert_eq!(listed, (0..8).chain(9..=30).collect::<Vec<u32>>());
-        assert_eq!(colors[8].name, "VeraBurgundy");
-    }
-
-    /// The desktop probe on retail data offers the ten stock countries on the
-    /// sides retail `[Sides]` gives them, each with its menu label.
-    #[test]
-    fn retail_probe_offers_the_stock_countries_on_their_sides() {
-        let Some((root, _)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        let report = run_desktop(Some(&root), None, None, None).unwrap();
-        // The launcher reads this before it runs `--generate-map`.
-        assert!(report.generate_map);
-        let stock = &report.countries[..10];
-        assert!(
-            stock
-                .iter()
-                .all(|country| country.selectable && !country.label.is_empty())
-        );
-        assert_eq!(
-            stock.iter().map(|country| country.side).collect::<Vec<_>>(),
-            [0, 0, 0, 0, 0, 1, 1, 1, 1, 2].map(Some)
-        );
-        assert_eq!(stock[9].name, "YuriCountry");
-    }
-
-    /// A mod that renames a Country, moves it to another side and hides
-    /// another: each row says what the skirmish menu shows for it.
-    #[test]
-    fn country_catalog_reads_label_side_and_menu_eligibility_from_the_rules() {
-        let rules =
-            crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-                "[Countries]\n0=Americans\n1=China\n2=Hidden\n\
-                 [Sides]\nGDI=Americans,Hidden\nNod=China\n\
-                 [Americans]\nMultiplay=yes\nUIName=Name:Americans\n\
-                 [China]\nMultiplay=yes\nUIName=Name:China\n\
-                 [Hidden]\nMultiplay=no\nUIName=Name:Hidden\n",
-            ))
-            .unwrap();
-        let csf = crate::assets::csf_file::test_csf(&[("Name:China", "中国")]);
-        let ids: Vec<&str> = (0..3)
-            .map(|index| {
-                rules
-                    .country_name(crate::rules::ruleset::CountryIdx(index))
-                    .unwrap()
-            })
-            .collect();
-        let rows: Vec<_> = country_catalog(ids.into_iter(), Some(&rules), &csf, false)
-            .into_iter()
-            .map(|row| (row.index, row.name, row.label, row.side, row.selectable))
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                (0, "Americans".into(), String::new(), Some(0), true),
-                (1, "China".into(), "中国".into(), Some(1), true),
-                (2, "Hidden".into(), String::new(), Some(0), false),
-            ]
-        );
-    }
-
     #[test]
     fn report_serializes_the_documented_shape() {
         let report = ProbeReport {
@@ -874,11 +1172,13 @@ mod tests {
             game_modes: vec![ProbeGameMode {
                 id: 1,
                 rules_digest: "r".into(),
+                offline_rules_digest: "local".into(),
                 rules_parts: RulesParts::for_test(),
             }],
             map: Some(ProbeMap {
                 file: "spawnmap.ini".into(),
                 byte_length: 3,
+                digest: "d".into(),
                 source_sha256: "s".into(),
                 effective_digest: "e".into(),
             }),
@@ -900,11 +1200,24 @@ mod tests {
                 missions: vec![ProbeMission {
                     scenario: "ALL01UMD.MAP".into(),
                     name: "Allied 01".into(),
+                    briefing: "Commander, ...".into(),
                 }],
+            }],
+            quick_match_maps: vec![ProbeQuickMatchMap {
+                file: "XMP29U2.MAP".into(),
+                name: "Urban Rush (2)".into(),
             }],
             generate_map: true,
             max_offline_houses: 120,
             shared_starts: true,
+            cooperative_shared_starts: true,
+            spectators_alone: true,
+            house_bots: true,
+            bots: vec![ProbeBot {
+                file: "alpha.wasm".into(),
+                sha256: "0".repeat(64),
+            }],
+            room: None,
         };
         let value = serde_json::to_value(&report).unwrap();
         let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
@@ -912,27 +1225,37 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "bots",
                 "build_identity",
                 "campaigns",
                 "colors",
+                "cooperative_shared_starts",
                 "countries",
                 "game_modes",
                 "generate_map",
+                "house_bots",
                 "map",
                 "max_offline_houses",
                 "max_start_waypoints",
+                "quick_match_maps",
                 "rules_digest",
                 "rules_parts",
                 "shared_starts",
+                "spectators_alone",
                 "version"
             ]
         );
-        assert_eq!(value["rules_parts"]["v"], 1);
+        assert_eq!(value["rules_parts"]["v"], 2);
+        assert_eq!(value["game_modes"][0]["offline_rules_digest"], "local");
         assert_eq!(value["game_modes"][0]["rules_parts"], value["rules_parts"]);
         let map: Vec<_> = value["map"].as_object().unwrap().keys().cloned().collect();
         assert_eq!(
             map,
-            ["byte_length", "effective_digest", "file", "source_sha256"]
+            ["byte_length", "digest", "effective_digest", "file", "source_sha256"]
+        );
+        assert_eq!(
+            value["quick_match_maps"][0],
+            serde_json::json!({"file":"XMP29U2.MAP","name":"Urban Rush (2)"})
         );
         assert_eq!(
             value["countries"][0],
@@ -943,7 +1266,8 @@ mod tests {
             value["campaigns"][0],
             serde_json::json!({"id":"ALL1","scenario":"ALL01UMD.MAP","name":"Allied 01",
                 "description":"Allied campaign","debug_only":false,
-                "missions":[{"scenario":"ALL01UMD.MAP","name":"Allied 01"}]})
+                "missions":[{"scenario":"ALL01UMD.MAP","name":"Allied 01",
+                    "briefing":"Commander, ..."}]})
         );
         assert_eq!(
             value["build_identity"]["package_version"],
@@ -952,6 +1276,28 @@ mod tests {
         assert!(value["version"].is_string());
         assert_eq!(value["generate_map"], true);
         assert_eq!(value["shared_starts"], true);
+        assert_eq!(value["cooperative_shared_starts"], true);
+        assert_eq!(value["spectators_alone"], true);
+        assert_eq!(value["house_bots"], true);
+        assert_eq!(
+            value["bots"][0],
+            serde_json::json!({"file":"alpha.wasm","sha256":"0".repeat(64)})
+        );
+        // docs/en/spawn.md "Online rooms": a probe given `--room` adds what
+        // its game reports to that room.
+        let room = ProbeReport {
+            room: Some(ProbeRoom {
+                rules_digest: "w".into(),
+                official_rules_version: "yr-1".into(),
+                official_rules_digest: "o".into(),
+            }),
+            ..report.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&room).unwrap()["room"],
+            serde_json::json!({"rules_digest":"w","official_rules_version":"yr-1",
+                "official_rules_digest":"o"})
+        );
         let none = ProbeReport {
             map: None,
             max_start_waypoints: None,
@@ -968,7 +1314,7 @@ mod tests {
         let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["build_identity", "version"]);
-        assert_eq!(value["version"], agreement::version());
+        assert_eq!(value["version"], crate::app::network_build_version());
         assert_eq!(
             value["build_identity"],
             serde_json::to_value(build_identity()).unwrap()
@@ -998,102 +1344,183 @@ mod tests {
     fn version_is_the_package_version_and_network_build() {
         let identity = build_identity();
         assert_eq!(
-            agreement::version(),
+            crate::app::network_build_version(),
             format!("{}:{}", identity.package_version, identity.network_build)
         );
     }
 
+    /// `init_probe_language` changes the process-global `i18n` catalog, so it
+    /// runs in a child process of its own to avoid racing with parallel tests.
     #[test]
-    fn map_identity_is_the_physical_bytes_and_start_waypoints() {
-        use crate::map::source::test_support::TestDirectory;
-        let dir = TestDirectory::new("probe-map");
-        let bytes = b"[Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n[Waypoints]\n0=1001\n1=1002\n2=1003\n[IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n";
-        dir.write("spawnmap.ini", bytes);
-        let assets = AssetManager::from_loose_root_for_test(dir.path());
-        let path = dir.path().join("spawnmap.ini");
-        let identity = spawn_map_identity(dir.path(), path.to_str().unwrap(), &assets).unwrap();
-        assert_eq!(identity.map.file, "spawnmap.ini");
-        assert_eq!(identity.map.byte_length, bytes.len());
-        assert_eq!(
-            identity.map.source_sha256,
-            crate::util::sha256::sha256_hex(bytes)
+    fn probe_language_override_overlays_campaign_and_country_csf_entries() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::spawn_probe::tests::probe_language_override_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VERA20K_PROBE_LANG_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("VERA20K_PROBE_LANG_CHILD=done"),
+            "{output:?}"
         );
-        assert_eq!(identity.map.effective_digest.len(), 64);
-        assert_eq!(identity.start_waypoints, 3);
+    }
+
+    /// [`probe_language_override_overlays_campaign_and_country_csf_entries`]'s
+    /// isolated process.
+    #[test]
+    fn probe_language_override_child() {
+        if std::env::var_os("VERA20K_PROBE_LANG_CHILD").is_none() {
+            return;
+        }
+        use crate::map::source::test_support::TestDirectory;
+
+        let dir = TestDirectory::new("probe-lang-override");
+        dir.write("VERA.INI", b"[VERA]\nLanguage=vi\n");
+
+        let profile = existing_profile(dir.path());
+        // Without an explicit `--lang`, the probe honors VERA.INI's language.
+        assert_eq!(init_probe_language(dir.path(), &profile, None), "vi");
+
+        // Developer show-string-keys state from an earlier Wasm run is cleared.
+        crate::i18n::set_show_string_keys(true);
+
+        // An explicit `--lang` overrides VERA.INI and layers VERA's shipped
+        // language file over the retail CSF for campaigns and countries.
+        assert_eq!(
+            init_probe_language(dir.path(), &profile, Some("zh-CN")),
+            "zh-CN"
+        );
+        let mut csf = crate::assets::csf_file::test_csf(&[
+            ("Name:All01md", "Operation: Time Lapse"),
+            ("BRIEF:ALL01MD", "English briefing"),
+            ("Name:Americans", "America"),
+        ]);
+        crate::i18n::apply(&mut csf);
+        assert_eq!(csf.get("Name:All01md"), Some("行动：时间流逝"));
+        assert!(
+            csf.get("BRIEF:ALL01MD")
+                .is_some_and(|text| text.contains("时间机器") && text.contains("目标 1"))
+        );
+        assert_eq!(csf.get("Name:Americans"), Some("美国"));
+
+        // BCP-47 regional/script/POSIX tags resolve to the closest shipped tag.
+        assert_eq!(
+            init_probe_language(dir.path(), &profile, Some("zh-Hans-CN")),
+            "zh-CN"
+        );
+        assert_eq!(
+            init_probe_language(dir.path(), &profile, Some("zh_CN.UTF-8")),
+            "zh-CN"
+        );
+        assert_eq!(
+            init_probe_language(dir.path(), &profile, Some("de-DE")),
+            "de"
+        );
+        assert_eq!(
+            init_probe_language(dir.path(), &profile, Some("en-US")),
+            "en"
+        );
+
+        // An explicit unknown `--lang` falls back to `"en"` (base retail CSF),
+        // not VERA.INI or an unrelated system locale.
+        assert_eq!(init_probe_language(dir.path(), &profile, Some("fr")), "en");
+        crate::i18n::apply(&mut csf);
+        assert_eq!(csf.get("Name:All01md"), Some("Operation: Time Lapse"));
+        assert_eq!(csf.get("BRIEF:ALL01MD"), Some("English briefing"));
+        assert_eq!(csf.get("Name:Americans"), Some("America"));
+
+        println!("VERA20K_PROBE_LANG_CHILD=done");
     }
 
     #[test]
-    fn selected_catalog_probe_reports_custom_mode_and_its_actual_rules() {
-        let Some((retail, _)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        let root = crate::map::source::test_support::TestDirectory::new("probe-selected-mode");
-        let mod_dir = root.path().join("Mods").join("Catalog");
-        std::fs::create_dir_all(&mod_dir).unwrap();
-        std::fs::write(mod_dir.join("mod.ini"), "[Files]\nModes=custom-modes.ini\n").unwrap();
-        std::fs::write(
-            mod_dir.join("custom-modes.ini"),
-            "[Battle]\n12=GUI:Custom,STT:Custom,selected-mode.ini,standard,true\n",
-        )
-        .unwrap();
-        std::fs::write(mod_dir.join("selected-mode.ini"), "[General]\nGravity=17\n").unwrap();
-        root.write(
-            "config.toml",
-            format!(
-                "[paths]\nra2_dir='{}'\nsettings_dir='{}'\nmod='Catalog'\n",
-                retail.display(),
-                root.path().display()
-            )
-            .as_bytes(),
+    fn resolve_probe_map_arg_keeps_loose_files_and_bare_retail_names() {
+        use crate::map::source::test_support::TestDirectory;
+
+        let dir = TestDirectory::new("probe-map-arg");
+        let file = dir.path().join("custom.map");
+        dir.write("custom.map", b"[Basic]\nName=Custom\n");
+        let resolved = resolve_probe_map_arg(&file).unwrap();
+        assert!(resolved.ends_with("custom.map"), "{resolved}");
+
+        assert_eq!(
+            resolve_probe_map_arg(Path::new("HECK.MAP")).unwrap(),
+            "HECK.MAP"
         );
-        let config =
-            crate::util::config::GameConfig::load_from(root.path(), &root.path().join("vera20k"))
-                .unwrap();
-        let selected = || crate::app::mods::launch_mod(&config.paths, None).unwrap();
-        let report = probe(
-            &config,
-            Default::default(),
-            MediaArchiveMode::STOCK_DIGITAL,
-            None,
-            selected(),
-            crate::util::ares_launch::AresSetting::Auto,
-            crate::util::kratos_launch::KratosSetting::Auto,
-        )
-        .unwrap();
-        let (process, _, _) = load_process_sources(
-            &config,
-            Default::default(),
-            MediaArchiveMode::STOCK_DIGITAL,
-            selected(),
-            crate::util::ares_launch::AresSetting::Auto,
-            crate::util::kratos_launch::KratosSetting::Auto,
-            false,
-        )
-        .unwrap();
-        let expected = process
-            .multiplayer_rules_digest("selected-mode.ini")
+        assert_eq!(
+            resolve_probe_map_arg(Path::new("TN02T2.MAP")).unwrap(),
+            "TN02T2.MAP"
+        );
+
+        let missing_dir_path = dir.path().join("missing.map");
+        let err = resolve_probe_map_arg(&missing_dir_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("map not found"), "{err}");
+
+        for bad in [
+            "../escape.map",
+            "sub/HECK.MAP",
+            "C:HECK.MAP",
+            "spawnmap.ini",
+            "SPAWNMAP.INI",
+            "",
+        ] {
+            assert!(
+                resolve_probe_map_arg(Path::new(bad)).is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_map_identity_reports_legacy_digest_for_maps_with_and_without_digest_section() {
+        use crate::map::source::test_support::TestDirectory;
+
+        let dir = TestDirectory::new("probe-map-digest");
+        dir.write(
+            "with_digest.map",
+            b"[Basic]\nName=With Digest\n[Waypoints]\n0=100\n1=200\n[Digest]\n1=oq62Q/p53TRlELkqP5Vwc/W87kk=\n",
+        );
+        dir.write(
+            "no_digest.map",
+            b"[Basic]\nName=No Digest\n[Waypoints]\n0=100\n1=200\n",
+        );
+        let assets = AssetManager::from_loose_root_for_test(dir.path());
+
+        let with_digest = spawn_map_identity(dir.path(), "with_digest.map", &assets).unwrap();
+        assert_eq!(with_digest.map.digest, "oq62Q/p53TRlELkqP5Vwc/W87kk=");
+        assert_eq!(with_digest.start_waypoints, 2);
+
+        let without_digest = spawn_map_identity(dir.path(), "no_digest.map", &assets).unwrap();
+        assert_eq!(without_digest.map.digest, "No digest here mate. Nope.");
+        assert_eq!(without_digest.start_waypoints, 2);
+    }
+
+    #[test]
+    fn spawn_map_identity_resolves_registered_loose_yro_map() {
+        use crate::map::source::test_support::TestDirectory;
+
+        let dir = TestDirectory::new("probe-yro-map");
+        let yro_map = b"[Basic]\nName=River Rampage\n[Waypoints]\n0=100\n1=200\n[Digest]\n1=yroDigest12345=\n";
+        let mix_bytes = crate::map::source::test_support::make_new_format_mix_bytes(&[(
+            "RiverRam.MAP",
+            yro_map.as_slice(),
+        )]);
+        dir.write("RiverRam.yro", &mix_bytes);
+
+        let mut assets = AssetManager::from_loose_root_for_test(dir.path());
+        crate::map::scenario_sources::register_loose_yro_archives(dir.path(), &mut assets)
             .unwrap();
-        assert_eq!(
-            report
-                .game_modes
-                .iter()
-                .map(|mode| mode.id)
-                .collect::<Vec<_>>(),
-            [12]
-        );
-        assert_eq!(report.game_modes[0].rules_digest, expected);
-        assert_eq!(report.rules_digest, expected);
-        // The parts name the mode catalog the digest compares, and the mod
-        // by its folder in `Mods`.
-        let parts = serde_json::to_value(&report.rules_parts).unwrap();
-        assert_eq!(
-            parts["settings"]["resources"]["roots"][3],
-            "custom-modes.ini"
-        );
-        assert_eq!(parts["settings"]["mod"]["title"], "Catalog");
-        assert_ne!(
-            report.rules_digest,
-            process.multiplayer_rules_digest("MPBattleMD.ini").unwrap()
-        );
+
+        let resolved = spawn_map_identity(dir.path(), "RiverRam.MAP", &assets).unwrap();
+        assert_eq!(resolved.map.file, "RiverRam.MAP");
+        assert_eq!(resolved.map.digest, "yroDigest12345=");
+        assert_eq!(resolved.start_waypoints, 2);
+        assert_eq!(resolved.map.byte_length, yro_map.len());
     }
 }

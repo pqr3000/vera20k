@@ -49,7 +49,7 @@ every event a member raises, each cell it enters among them. Exact
 replacement therefore takes one team and one live Tag to a unit, and at
 20,000 units their upkeep is most of a frame: every team is visited every
 frame (where scans are batched, one in four unless it cannot wait:
-team_ai.rs:216), every death walks every team (sim/team_script_vm.rs:1378),
+team_ai.rs:216), every death walks every team (sim/team_script_vm/mod.rs:1378),
 and every emptied team that held an infantryman raises event 23 on every
 live Tag (team_ai.rs:486, infantry_action.rs:498, dispatch.rs:159).
 
@@ -82,7 +82,7 @@ in sim/movement/, the house_*.rs in sim/ and house_defeat.rs in sim/world/.
 - In a stock Battle every computer house allies with every other as soon as
   one deploys its yard (house_diplomacy.rs:467, sim/world/world_spawn.rs:2539)
   and they fight only the human. `[General] AINearestEnemy=yes`
-  (docs/ai-nearest-enemy.md) turns that off (house_diplomacy.rs:483).
+  (docs/en/ai-nearest-enemy.md) turns that off (house_diplomacy.rs:483).
 - With the lobby's Short Game a house without a building or an MCV is
   defeated and blown up (house_defeat.rs:492, house_tracking.rs:1134);
   the match is decided when the local player falls or one side is left

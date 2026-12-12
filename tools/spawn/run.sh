@@ -26,10 +26,11 @@
 #                    its reported cost), linear between points from the
 #                    match's start; tick delays of both add up
 #   AI=N             N computer houses after the humans (relay: PLAYERS=1 allowed)
+#   BOTS=A,B         bot module files that play the first computers ([HouseBots])
 #   STARTS=A,B,...   each source's start (-2 none); humans on one start share its House
 #   ALONE=on         relay, PLAYERS=1: a certificate the relay orders alone
 #   WATCHERS=N       relay: N watchers (OUT/w0..), started WATCH_AFTER seconds
-#                    (default 0) after p0's match appears (docs/spawn.md "Watching")
+#                    (default 0) after p0's match appears (docs/en/spawn.md "Watching")
 #   RELAY_PORT=P     relay: loopback UDP port (default 5000)
 #   SERVICE_PORT=P   relay: the mock match API's port (default 8787)
 #   GATEWAY_PORT=P   browser: the WebSocket gateway's port (default 8788)
@@ -68,6 +69,7 @@ trap cleanup EXIT INT TERM
 extra="--players $players"
 [ -n "${SPECTATORS:-}" ] && extra="$extra --spectators $SPECTATORS"
 [ -n "${AI:-}" ] && extra="$extra --ai $AI"
+[ -n "${BOTS:-}" ] && extra="$extra --bots $BOTS"
 [ "${ALONE:-}" = on ] && extra="$extra --alone on"
 [ -n "${SPEED:-}" ] && extra="$extra --speed $SPEED"
 [ -n "${STARTS:-}" ] && extra="$extra --starts $STARTS"

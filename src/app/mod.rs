@@ -1,21 +1,21 @@
 //! Application facade and shared imports for the focused orchestrator modules
 //! under `app/`. GPU initialization remains deferred to `resumed()`.
 
+use crate::util::time::Instant;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use crate::util::time::Instant;
 
 use anyhow::Result;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{KeyCode, PhysicalKey};
 #[cfg(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
     target_os = "android"
 ))]
-mod keyboard_shim;
+pub(crate) use vera20k_app_leaf::app::keyboard_shim;
 #[cfg(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
     target_os = "android"
@@ -35,132 +35,200 @@ use crate::audio::music::MusicPlayer;
 use crate::audio::sfx::SfxPlayer;
 use crate::map::basic::BasicSection;
 use crate::map::houses::HouseRoster;
-use crate::render::batch::BatchRenderer;
 use crate::render::bit_font::BitFont;
 use crate::render::gpu::GpuContext;
-use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::ui::game_screen::GameScreen;
 use crate::ui::sidebar::{SidebarChromeLayoutSpec, SidebarTab};
 use crate::ui::skirmish_shell::{SavedSeedBrowserState, SavedSeedMode};
 use crate::util::config::GameConfig;
 
-pub mod app_bundle;
-pub(crate) mod audio_runtime;
-pub(crate) mod campaign_defeat;
-pub(crate) mod campaign_victory;
-pub(crate) mod chrono_screen;
-mod cncnet;
+pub use vera20k_app_leaf::app::app_bundle;
+pub(crate) use vera20k_app_leaf::app::audio_runtime;
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
 mod browser_lifecycle;
+pub(crate) mod campaign_defeat;
+pub(crate) mod campaign_victory;
+pub(crate) use vera20k_app_frontend::app::campaign_victory_plan;
+pub(crate) use vera20k_app_leaf::app::cheat_panel;
+pub(crate) use vera20k_app_input::app::cheat_panel_runtime;
+pub(crate) use vera20k_app_presentation::app::chrono_screen;
+mod cncnet;
+#[cfg(any(
+    target_os = "android",
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+pub(crate) use vera20k_app_presentation::app::mobile_hud;
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) use cncnet::SpawnAction;
-pub(crate) mod commander_feedback;
-mod cooperative_round;
+pub(crate) use external_launch::SpawnAction;
+pub(crate) use vera20k_app_presentation::app::commander_feedback;
+pub(crate) use vera20k_app_leaf::app::config;
+pub(crate) use vera20k_app_online::app::cooperative_round;
 #[cfg(feature = "debug-tools")]
-pub(crate) mod debug_tools;
+pub(crate) use vera20k_app_input::app::debug_tools;
+mod device_loss;
 pub(crate) mod diagnostics;
 /// Which screen the game opens on: the Display list's own translation between
 /// VERA's profile value and the window system's monitors.
-pub(crate) mod display_target;
+pub(crate) use vera20k_app_leaf::app::display_target;
+pub(crate) use vera20k_app_leaf::app::external_launch;
 mod frame;
 pub mod frontend;
-mod game_data_check;
+use vera20k_app_leaf::app::game_data_check;
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 mod graphics_lost;
+#[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+mod graphics_recovery;
 mod handler;
+mod headless;
+pub(crate) use headless::RunHost;
+#[cfg(target_os = "android")]
+pub use headless::run_map_picture_helper;
 mod hidden_run;
 mod in_game;
 mod initialize;
+pub(crate) mod in_game_dispatch;
 pub(crate) mod input;
+pub(crate) mod input_driver;
 
 /// Android's hardware pointing-device bridge (the JNI entry point in the
 /// `vera20k-android` cdylib).
 #[cfg(target_os = "android")]
+pub use input::android_back;
+#[cfg(target_os = "android")]
 pub use input::android_mouse;
-pub(crate) mod lan_service;
+#[cfg(target_os = "android")]
+pub use input::android_stylus;
+pub(crate) use vera20k_app_services::app::lan_service;
+pub(crate) mod lan_service_driver;
 pub(crate) mod loading;
+pub(crate) use vera20k_app_leaf::app::lobby_http;
 #[cfg(target_os = "macos")]
-mod mac_title_bar;
-pub(crate) mod map_library;
-pub mod map_picture;
-pub(crate) mod match_audio;
-pub mod match_bootstrap;
-pub(crate) mod match_diagnostics;
+use vera20k_app_leaf::app::mac_title_bar;
+pub(crate) use vera20k_app_leaf::app::map_library;
+pub(crate) mod map_picture_session;
+pub mod map_picture {
+    pub(crate) use super::map_picture_session as session;
+    pub use vera20k_app_leaf::app::map_picture::*;
+}
+pub(crate) use vera20k_app_leaf::app::maps;
+pub(crate) use vera20k_app_match::app::match_audio;
+pub(crate) mod match_hold;
+pub use vera20k_app_match::app::match_bootstrap;
+pub(crate) use vera20k_app_match::app::match_diagnostics;
+pub(crate) use vera20k_app_match::app::match_protocol;
 pub(crate) mod match_runtime;
-pub(crate) mod mod_additions;
-pub(crate) mod mod_files;
-#[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "android"))]
-mod mod_import_picker;
-pub(crate) mod mods;
-pub(crate) mod movie_playback;
-pub(crate) mod new_mod;
+pub(crate) mod menus_driver;
+pub(crate) use vera20k_app_leaf::app::mod_additions;
+pub(crate) use vera20k_app_leaf::app::mod_files;
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android"
+))]
+use vera20k_app_leaf::app::mod_import_picker;
+pub(crate) use vera20k_app_leaf::app::mods;
+pub(crate) use vera20k_app_leaf::app::movie_playback;
+pub(crate) use vera20k_app_leaf::app::movie_subtitles;
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 mod network_goodbye;
-pub(crate) mod movie_subtitles;
+pub(crate) use vera20k_app_frontend::app::new_mod;
+pub(crate) mod online_driver;
+pub(crate) use vera20k_app_leaf::app::outcome_banner_art;
 pub(crate) mod persistence;
-/// The build description's native version metadata (`Phobos.version.h`).
-pub(crate) mod os_clipboard;
-pub(crate) mod phobos_version;
-pub(crate) mod presentation;
-pub(crate) mod process_assets;
+pub(crate) use vera20k_app_leaf::app::phobos_version;
+pub(crate) use vera20k_app_presentation::app::presentation;
+mod redraw_policy;
+pub(crate) use vera20k_app_leaf::app::rmg_prep;
+pub(crate) use vera20k_app_leaf::app::session_types;
+pub(crate) use vera20k_app_leaf::app::process_assets;
+#[cfg(all(test, tests_app_leaf_host))]
+mod process_assets_session_tests;
+pub(crate) use vera20k_app_leaf::app::process_exit;
+use vera20k_app_leaf::app::process_random;
 #[cfg(any(feature = "telemetry-dashboard", feature = "perf"))]
-pub(crate) mod process_stats;
-pub(crate) mod radar_movie;
+pub(crate) use vera20k_app_leaf::app::process_stats;
+pub(crate) use vera20k_app_presentation::app::radar_movie;
 pub(crate) mod random_map_file;
 #[cfg(all(test, tests_app))]
 mod random_map_lifecycle_tests;
-pub(crate) mod renderer_state;
-pub(crate) mod restart;
-pub(crate) mod rules_parts;
-pub(crate) mod scenario_catalog;
-mod shell_campaign;
-pub(crate) mod shell_lan;
-mod shell_load_saved_game;
-mod shell_main_menu;
-mod shell_menu;
-#[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "android"))]
-mod shell_mod_import;
-mod shell_mods;
-mod shell_movies_credits;
-pub(crate) mod shell_network_setup;
-mod shell_random_map;
-pub(crate) mod shell_route;
-mod shell_saved_games;
-mod shell_saved_seeds;
-mod shell_skirmish;
-mod shell_skirmish_setups;
-mod shell_skirmish_team_menus;
-mod shell_wol;
-pub(crate) mod sidebar_projection;
 #[cfg(all(test, tests_app))]
-mod sidebar_projection_tests;
-pub(crate) mod spawn_frame_cost;
+mod random_map_ramp_end_tests;
+use vera20k_app_leaf::app::recent_replays;
+pub(crate) use vera20k_app_leaf::app::renderer_state;
+#[cfg(feature = "video")]
+pub(crate) use vera20k_app_leaf::app::replay_audio;
+pub(crate) use vera20k_app_leaf::app::restart;
+pub(crate) use vera20k_app_leaf::app::rules_parts;
+use vera20k_app_leaf::app::saved_games_page;
+pub(crate) use vera20k_app_leaf::app::scenario_catalog;
+pub(crate) use vera20k_app_services::app::services_protocol;
+pub(crate) use vera20k_app_frontend::app::shell_campaign;
+pub(crate) mod shell_capture_driver;
+pub(crate) mod shell_cursor_context;
+pub(crate) mod shell_driver;
+pub(crate) use vera20k_app_online::app::shell_lan;
+pub(crate) use vera20k_app_frontend::app::shell_load_saved_game;
+pub(crate) use vera20k_app_frontend::app::shell_main_menu;
+pub(crate) use vera20k_app_frontend::app::shell_maps;
+pub(crate) use vera20k_app_frontend::app::shell_menu;
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android"
+))]
+pub(crate) use vera20k_app_frontend::app::shell_mod_import;
+pub(crate) use vera20k_app_frontend::app::shell_mods;
+pub(crate) use vera20k_app_frontend::app::shell_movies_credits;
+pub(crate) use vera20k_app_online::app::shell_network_setup;
+pub(crate) use vera20k_app_frontend::app::shell_random_map;
+pub(crate) use vera20k_app_leaf::app::shell_route;
+pub(crate) use vera20k_app_leaf::app::shell_rules;
+pub(crate) use vera20k_app_menus::app::shell_saved_games;
+pub(crate) use vera20k_app_frontend::app::shell_saved_seeds;
+pub(crate) use vera20k_app_frontend::app::shell_skirmish;
+pub(crate) use vera20k_app_frontend::app::shell_skirmish_setups;
+pub(crate) use vera20k_app_frontend::app::shell_skirmish_team_menus;
+pub(crate) use vera20k_app_online::app::shell_wol;
+pub(crate) mod shell_wol_driver;
+pub(crate) use vera20k_app_presentation::app::sidebar_projection;
+pub(crate) use vera20k_app_leaf::app::spawn_frame_cost;
 pub(crate) mod spawn_probe;
+pub(crate) use vera20k_app_services::app::spawn_room;
+use vera20k_app_leaf::app::startup;
 mod state;
+pub(crate) use vera20k_app_leaf::app::strings;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub mod system_dialog;
+pub use vera20k_app_leaf::app::system_dialog;
 #[cfg(feature = "telemetry-dashboard")]
-pub mod telemetry;
+pub use vera20k_app_leaf::app::telemetry;
+#[cfg(feature = "telemetry-dashboard")]
+pub(crate) use vera20k_app_leaf::app::telemetry_audio;
 #[cfg(feature = "telemetry-dashboard")]
 pub(crate) mod telemetry_capture;
 #[cfg(feature = "telemetry-dashboard")]
-pub(crate) mod telemetry_server;
-pub(crate) mod types;
-pub(crate) mod ui_modules;
+pub(crate) mod telemetry_map_view;
+#[cfg(feature = "telemetry-dashboard")]
+pub(crate) use vera20k_app_leaf::app::telemetry_server;
+pub(crate) use vera20k_app_leaf::app::terrain_picture;
+pub(crate) use vera20k_app_leaf::app::types;
+pub(crate) use vera20k_app_presentation::app::ui_modules;
+pub(crate) use vera20k_app_leaf::app::ui_sound;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) mod updater;
-pub(crate) mod web_link;
-mod window_icon;
-pub(crate) mod worker;
+pub(crate) use vera20k_app_frontend::app::updater;
+pub(crate) use vera20k_app_leaf::app::web_link;
+use vera20k_app_leaf::app::window_icon;
+pub(crate) use vera20k_app_leaf::app::window_ui_surface;
+pub(crate) use vera20k_app_leaf::app::worker;
 
 /// Main window title. The single-instance gate finds a running copy's window by
 /// this exact title, so `main` hands the same constant to
 /// `util::single_instance::acquire`.
-pub const WINDOW_TITLE: &str = match (crate::rules::PHOBOS_ENABLED, crate::rules::NPBUG_ENABLED) {
-    (true, false) => "VERA20K [Phobos]",
-    (false, false) => "VERA20K",
-    (true, true) => "VERA20K [Phobos+NPBug]",
-    (false, true) => "VERA20K [NPBug]",
+pub const WINDOW_TITLE: &str = if crate::rules::PHOBOS_ENABLED {
+    "VERA20K [Phobos]"
+} else {
+    "VERA20K"
 };
 
 /// Identity stamp shared by the status screen and the telemetry capture. Not a
@@ -168,8 +236,22 @@ pub const WINDOW_TITLE: &str = match (crate::rules::PHOBOS_ENABLED, crate::rules
 /// that one is Phobos's own text ([`phobos_version`]).
 pub(crate) const BUILD_STAMP: &str = concat!("VERA20K ", env!("CARGO_PKG_VERSION"));
 
+/// The build two games must share to play together: the package version and
+/// build.rs's hash of the sources and enabled Cargo features
+/// (docs/en/Networking.md, "Build check").
+pub(crate) fn network_build_version() -> String {
+    concat!(
+        env!("CARGO_PKG_VERSION"),
+        ":",
+        env!("VERA20K_NETWORK_BUILD")
+    )
+    .to_owned()
+}
+
 pub(crate) use shell_random_map::RandomMapGenerationRetention;
-pub(crate) use state::{AppState, PlatformState, reset_scenario_exit_runtime};
+pub(crate) use state::{
+    AppState, PlatformState, reset_scenario_exit_runtime, should_reset_scenario_screen_shake,
+};
 
 /// Top-level application. Implements winit's ApplicationHandler.
 pub struct App {
@@ -185,7 +267,7 @@ pub struct App {
     /// use the command-line screen fields as its current-value defaults.
     startup_options: crate::app::frontend::startup_options::RetailStartupOptions,
     spawn_request: Option<crate::app::frontend::cncnet_spawn::SpawnRequest>,
-    /// `-SPAWN`: where the launch result is written (docs/spawn.md).
+    /// `-SPAWN`: where the launch result is written (docs/en/spawn.md).
     spawn_result_path: Option<std::path::PathBuf>,
     /// `-SPAWN` refused for its `ExpectedRulesDigest`: this game's rules
     /// parts, which the launch result names.
@@ -201,9 +283,15 @@ pub struct App {
     /// (`input::touch`). A synthetic `CursorMoved` must not pass for the OS
     /// pointer, which is what clears the touch-parked cursor.
     dispatching_touch: bool,
+    /// Set in the browser while `window_event` processes a `CursorMoved`
+    /// already synthesized from locked `DeviceEvent::MouseMotion` or replayed
+    /// from `held_window_events`, so `browser_cursor_position` does not
+    /// overwrite its recorded position with a later `locked_position`.
+    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    replaying_cursor_moved: bool,
     #[cfg(target_os = "android")]
     android_pointer: input::android_mouse::PointerTracker,
-    /// docs/sim-thread.md: window events that came while a tick was on the
+    /// docs/en/sim-thread.md: window events that came while a tick was on the
     /// simulation thread, in order, for the pass that finds it back
     /// ([`Self::release_held_events`]).
     held_window_events: Vec<(winit::window::WindowId, winit::event::WindowEvent)>,
@@ -265,6 +353,8 @@ impl App {
             mod_switch: None,
             ask_for_game_folder: false,
             dispatching_touch: false,
+            #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+            replaying_cursor_moved: false,
             #[cfg(target_os = "android")]
             android_pointer: Default::default(),
             held_window_events: Vec::new(),
@@ -293,6 +383,8 @@ impl App {
             mod_switch: None,
             ask_for_game_folder: false,
             dispatching_touch: false,
+            #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+            replaying_cursor_moved: false,
             #[cfg(target_os = "android")]
             android_pointer: Default::default(),
             held_window_events: Vec::new(),
@@ -323,6 +415,8 @@ impl App {
             mod_switch: None,
             ask_for_game_folder: false,
             dispatching_touch: false,
+            #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+            replaying_cursor_moved: false,
             #[cfg(target_os = "android")]
             android_pointer: Default::default(),
             held_window_events: Vec::new(),
@@ -353,6 +447,8 @@ impl App {
             mod_switch: None,
             ask_for_game_folder: false,
             dispatching_touch: false,
+            #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+            replaying_cursor_moved: false,
             #[cfg(target_os = "android")]
             android_pointer: Default::default(),
             held_window_events: Vec::new(),
@@ -375,7 +471,7 @@ impl App {
     }
 
     /// The event loop's proxy, which a tick on the simulation thread wakes
-    /// when it ends (docs/sim-thread.md).
+    /// when it ends (docs/en/sim-thread.md).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_sim_wake(&mut self, proxy: winit::event_loop::EventLoopProxy<()>) {
         self.sim_wake = Some(proxy);
@@ -406,20 +502,48 @@ impl App {
         app
     }
 
-    pub fn finish_capture(&mut self) -> Result<()> {
-        if let Some(error) = self.startup_failure.as_ref().or_else(|| {
+    /// A hidden replay-to-video run still needs the recorded retail folder at
+    /// startup; the hidden session owns the loading, playback and encoder.
+    #[cfg(feature = "video")]
+    pub fn new_replay_video(request: crate::app::frontend::launch::ReplayVideoRequest) -> Self {
+        use crate::app::frontend::launch::ReplayLaunchRequest;
+
+        let mut app = Self::default();
+        app.replay_request = Some(ReplayLaunchRequest {
+            replay: std::sync::Arc::clone(request.replay()),
+            retail_dir: request.retail_dir().to_path_buf(),
+            capture_output: None,
+            replay_sha256: request.replay_sha256().to_owned(),
+            map_beside: request.map_beside().map(str::to_owned),
+            video: Some(request.clone()),
+        });
+        app.hidden_run = hidden_run::DesktopRun::new(hidden_run::HiddenRun::ReplayVideo(Box::new(
+            crate::app::diagnostics::replay_video::session::ReplayVideoSession::new(request),
+        )));
+        app
+    }
+
+    /// The run's end, once the event loop has ended: the error of a launch
+    /// or capture that failed, else the fresh start the run asked for
+    /// (`app::restart`), which `entry::finish` starts once this copy is gone.
+    pub fn finish_run(&mut self) -> Result<Option<crate::app::restart::Restart>> {
+        if let Some(error) = self.startup_failure.as_deref().or_else(|| {
             self.state
                 .as_ref()
-                .and_then(|state| state.frontend.external_launch_error.as_ref())
+                .and_then(|state| state.external_launch.error())
         }) {
             anyhow::bail!("{error}");
         }
         match (self.shell_capture.as_mut(), self.hidden_run.as_mut()) {
-            (Some(session), None) => session.take_outcome(),
-            (None, Some(session)) => session.take_outcome(),
-            (None, None) => Ok(()),
+            (Some(session), None) => session.take_outcome()?,
+            (None, Some(session)) => session.take_outcome()?,
+            (None, None) => {}
             (Some(_), Some(_)) => anyhow::bail!("multiple capture modes were active"),
         }
+        Ok(self
+            .state
+            .as_mut()
+            .and_then(|state| state.exit.take_restart()))
     }
 
     /// Save the running match's diagnostic replay once a panic has ended the
@@ -427,7 +551,7 @@ impl App {
     /// skips. The panic hook has already written the log and `except.txt`.
     pub fn save_replay_after_panic(&mut self) {
         if let Some(state) = self.state.as_mut() {
-            crate::app::match_runtime::sim_tick::preserve_replay_after_panic(
+            crate::app::match_runtime::sim_tick_driver::preserve_replay_after_panic(
                 &mut state.match_state,
             );
         }

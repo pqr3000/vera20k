@@ -59,7 +59,9 @@ mod tests {
             b"[Sidebar]\nCenterPauseMenuBackground=yes\nSuperWeaponSidebar=yes\n",
         );
         assert!(ui.center_background);
-        let ui = PauseMenuUi::from_uimd_bytes(b"[Sidebar]\nCenterPauseMenuBackground=false\n");
-        assert!(!ui.center_background);
+        assert!(
+            !PauseMenuUi::from_uimd_bytes(b"[Sidebar]\nCenterPauseMenuBackground=false\n")
+                .center_background
+        );
     }
 }

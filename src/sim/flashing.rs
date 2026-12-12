@@ -21,44 +21,7 @@ use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::vision::FogState;
 use crate::sim::world::ObjectSubstrate;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Flashing {
-    frames: i32,
-}
-
-impl Flashing {
-    /// The countdown's remaining frames.
-    pub fn frames(&self) -> i32 {
-        self.frames
-    }
-
-    /// Bit 1 of the countdown: the phase in which the object draws flashed.
-    pub fn flashed(&self) -> bool {
-        self.frames & 2 != 0
-    }
-
-    /// Seed the countdown, as each native writer stores its operand.
-    pub fn start(&mut self, frames: i32) {
-        self.frames = frames;
-    }
-
-    /// Whether [`Self::tick`] counts: any nonzero countdown.
-    pub(crate) fn counting(&self) -> bool {
-        self.frames != 0
-    }
-
-    /// Countdown `0x004CC770`: DEC runs for every nonzero signed dword,
-    /// negative values included; zero is idle. Executed signed controls are
-    /// in tools/spatial_oracle/team_creation (elite_flash rows). Returns
-    /// whether it counted.
-    pub(crate) fn tick(&mut self) -> bool {
-        if !self.counting() {
-            return false;
-        }
-        self.frames = self.frames.wrapping_sub(1);
-        true
-    }
-}
+pub use vera20k_sim_world::sim::flashing_state::Flashing;
 
 impl crate::sim::world::Simulation {
     /// vt+0x148 `Flash(frames)` on a represented object. Every Foot class
@@ -101,18 +64,13 @@ impl crate::sim::world::Simulation {
                         interner,
                     )
                 });
-                if !hidden {
-                    substrate
-                        .entities
-                        .get_mut(id)
-                        .unwrap()
-                        .flashing
-                        .start(frames);
+                if !hidden && let Some(flashing) = substrate.entities.flashing_mut(id) {
+                    flashing.start(frames);
                 }
                 return;
             }
         }
-        substrate.entities.get_mut(id).unwrap().flash_base(frames);
+        substrate.entities.flash_base(id, frames);
     }
 
     /// Phobos "Flashing Technos on selecting": the `ObjectClass_Select` hooks
@@ -134,48 +92,109 @@ impl crate::sim::world::Simulation {
         stable_ids: &[u64],
         rules: &crate::rules::ruleset::RuleSet,
     ) {
-        let frames = rules.selection_flash.duration_frames;
-        if frames <= 0 {
-            return;
-        }
-        let flashing: Vec<u64> = stable_ids
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.substrate
-                    .entities
-                    .get(*id)
-                    .is_some_and(|entity| self.house_is_human_player(entity.owner()))
-            })
-            .collect();
-        for id in flashing {
-            Self::flash_object(
-                &self.interner,
-                &self.session,
-                &self.fog,
-                &self.house_alliances,
-                &mut self.substrate,
-                id,
-                frames,
-            );
-        }
+        flash_selected_for_current_player(
+            &mut self.substrate,
+            &self.interner,
+            &self.session,
+            &self.fog,
+            &self.house_alliances,
+            &self.houses,
+            stable_ids,
+            rules,
+        )
     }
+}
 
+/// Phobos "Flashing Technos on selecting": the `ObjectClass_Select` hooks
+/// at `0x005F46AE`/`0x005F4718` call `Flash(SelectionFlashDuration)` for a
+/// newly selected object whose owner `IsControlledByCurrentPlayer`
+/// (`0x0050B6F0`, [`Self::house_is_human_player`]).
+/// `[AudioVisual] SelectionFlashDuration` above 0 is the only rules gate;
+/// the `[Phobos] ShowFlashOnSelecting` client switch is the caller's, so
+/// this runs only when the app has it enabled.
+///
+/// `app::input::dispatch` calls this for the local input Select's new
+/// members and, after each frame, for its logic Selects
+/// (`LifecycleOutput::ObjectSelected`). RESIDUAL: native flashes a logic
+/// Select inside the frame, before its Selected tag event; here the owner
+/// is read after the frame. Presentation only.
+#[cfg(feature = "phobos")]
+pub fn flash_selected_for_current_player(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    houses: &crate::sim::houses::Houses,
+    stable_ids: &[u64],
+    rules: &crate::rules::ruleset::RuleSet,
+) {
+    let frames = rules.selection_flash.duration_frames;
+    if frames <= 0 {
+        return;
+    }
+    let flashing: Vec<u64> = stable_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            substrate.entities.get(*id).is_some_and(|entity| {
+                crate::sim::world::house_is_human_player(session, houses, entity.owner())
+            })
+        })
+        .collect();
+    for id in flashing {
+        crate::sim::world::Simulation::flash_object(
+            interner,
+            session,
+            fog,
+            alliances,
+            &mut *substrate,
+            id,
+            frames,
+        );
+    }
+}
+
+impl crate::sim::world::Simulation {
     /// A client module's `FlashObject` (RFC 0001 appendix 5.4): vt+0x148
     /// `Flash(frames)` on one object, on this machine only. The countdown is
     /// presentation state outside the state hash (`world_hash::entity`),
     /// like the Phobos selection flash above.
     pub fn flash_object_locally(&mut self, id: u64, frames: i32) {
-        Self::flash_object(
+        flash_object_locally(
+            &mut self.substrate,
             &self.interner,
             &self.session,
             &self.fog,
             &self.house_alliances,
-            &mut self.substrate,
             id,
             frames,
-        );
+        )
     }
+}
+
+/// A client module's `FlashObject` (RFC 0001 appendix 5.4): vt+0x148
+/// `Flash(frames)` on one object, on this machine only. The countdown is
+/// presentation state outside the state hash (`world_hash::entity`),
+/// like the Phobos selection flash above.
+pub fn flash_object_locally(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    id: u64,
+    frames: i32,
+) {
+    crate::sim::world::Simulation::flash_object(
+        interner,
+        session,
+        fog,
+        alliances,
+        &mut *substrate,
+        id,
+        frames,
+    );
 }
 
 #[cfg(all(test, tests_sim_c_g))]

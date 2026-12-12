@@ -14,7 +14,11 @@ use crate::sim::intern::InternedId;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::power_system::PowerState;
 use crate::sim::spy_infiltration::InfiltrationEffect;
+use crate::sim::spy_infiltration::infiltrate_building;
 use crate::sim::superweapon::SuperWeaponInstance;
+use crate::sim::world::infiltrator_building_action;
+use crate::sim::world::intern_rule_type_ids;
+use crate::sim::world::path_grid_snapshot;
 use crate::sim::world::{FrameEffects, SimSoundEvent, Simulation};
 
 /// The oracle's `infiltrate` rows.
@@ -30,7 +34,7 @@ pub fn rows() -> Vec<Value> {
 /// that only watches.
 pub const HOUSES: [(&str, &str); 3] = [("owner", "H0"), ("infiltrator", "H1"), ("bystander", "H2")];
 
-/// A row after [`Simulation::infiltrate_building`].
+/// A row after [`crate::sim::spy_infiltration::infiltrate_building`].
 pub struct Replay {
     pub sim: Simulation,
     pub rules: RuleSet,
@@ -99,7 +103,7 @@ fn rules_for(row: &Value) -> RuleSet {
 pub fn replay(row: &Value) -> Replay {
     let rules = rules_for(row);
     let mut sim = Simulation::new();
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     sim.session
         .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
@@ -175,7 +179,29 @@ pub fn replay(row: &Value) -> Replay {
         house.take_tech_recheck();
         assert!(!house.tech_recheck_pending());
     }
-    sim.infiltrate_building(building, spy, &rules);
+    infiltrate_building(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.session,
+        &mut sim.fog,
+        &sim.house_alliances,
+        &mut sim.sound_events,
+        &mut sim.houses,
+        &sim.reveal_viewers,
+        &sim.map.path_grid,
+        &sim.map.resolved_terrain,
+        &mut sim.map.native_allocated_cell_cursor,
+        &mut sim.dirty_cells,
+        &mut sim.power_states,
+        &mut sim.super_weapons,
+        &sim.trigger_runtime,
+        building,
+        spy,
+        &rules,
+    );
     Replay {
         sim,
         rules,
@@ -186,6 +212,7 @@ pub fn replay(row: &Value) -> Replay {
 
 /// Each row's house, power and Super state after `0x004571E0`. The radar
 /// event and EVA lines are the app's (`sound_dispatch` replays them).
+#[cfg(tests_sim_p_s)]
 #[test]
 fn infiltrate_matches_the_original() {
     for row in rows() {
@@ -296,6 +323,7 @@ fn infiltrate_matches_the_original() {
 }
 
 /// Every spy gain changes the world hash.
+#[cfg(tests_sim_p_s)]
 #[test]
 fn spy_gains_are_hashed() {
     let mut sim = Simulation::new();
@@ -351,15 +379,16 @@ fn arena_rules() -> RuleSet {
 /// and the computer `Russians`.
 fn arena(rules: &RuleSet) -> (Simulation, crate::sim::pathfinding::PathGrid) {
     let mut sim = crate::sim::arena_fixture::rival_arena(rules, 0x4571E0);
-    sim.intern_rule_type_ids(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
     sim.resolve_type_handles(rules);
     sim.set_input_delay_ticks(0);
     sim.session
         .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+    // The infiltrating house starts with its infantry alone.
+    sim.session.game_options_mut_for_test().short_game = false;
     sim.session
         .set_current_house_for_test(sim.interner.get("Americans"));
-    let grid = sim
-        .path_grid_snapshot()
+    let grid = path_grid_snapshot(&sim.map.path_grid)
         .map(|grid| (*grid).clone())
         .unwrap();
     (sim, grid)
@@ -373,6 +402,7 @@ fn spawn(sim: &mut Simulation, rules: &RuleSet, kind: &str, owner: &str, rx: u16
 /// `InfantryClass::What_Action_OnObject`'s infiltration arm
 /// (`0x0051EE3B..0x0051EEEF`): the local player's `Infiltrate=`
 /// infantryman over another house's building that its flags admit.
+#[cfg(tests_sim_p_s)]
 #[test]
 fn the_infiltration_arm_takes_only_admitted_buildings() {
     let rules = arena_rules();
@@ -384,8 +414,18 @@ fn the_infiltration_arm_takes_only_admitted_buildings() {
     let depot = spawn(&mut sim, &rules, "DEPOT", "Russians", 14, 10);
     let own_plant = spawn(&mut sim, &rules, "PLANT", "Americans", 10, 16);
     let computer_spy = spawn(&mut sim, &rules, "SPY", "Russians", 20, 20);
-    let takes =
-        |sim: &Simulation, actor, target| sim.infiltrator_building_action(actor, target, &rules);
+    let takes = |sim: &Simulation, actor, target| {
+        infiltrator_building_action(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.session,
+            &sim.house_alliances,
+            &sim.houses,
+            actor,
+            target,
+            &rules,
+        )
+    };
 
     // An Agent= spy needs Spyable=; any other infiltrator Capturable=.
     assert!(takes(&sim, spy, plant));
@@ -451,6 +491,7 @@ fn capture(sim: &mut Simulation, actor: u64, building: u64) {
 /// The spy's Capture order walks it into the enemy power plant: its
 /// PerCellProcess arm (`0x00519FF8..0x0051A02E`) infiltrates the building,
 /// whose owner's power blacks out for `SpyPowerBlackout=`, and removes it.
+#[cfg(tests_sim_p_s)]
 #[test]
 fn a_spy_sent_into_an_enemy_power_plant_blacks_it_out() {
     let rules = arena_rules();
@@ -504,6 +545,7 @@ fn a_spy_sent_into_an_enemy_power_plant_blacks_it_out() {
 /// plant on Attack, as a team's action 46 hands it one. `Assign_Target`'s
 /// infiltration arm heads it for the plant, Mission_Attack's computer arm
 /// puts it on Capture, and it walks in and blacks the plant's owner out.
+#[cfg(tests_sim_p_s)]
 #[test]
 fn a_computer_spy_attacking_a_power_plant_goes_in() {
     let rules = arena_rules();
@@ -566,6 +608,7 @@ fn a_computer_spy_attacking_a_power_plant_goes_in() {
 /// arm over a `Capturable=` building, but its PerCellProcess arm only drops
 /// its destination and scatters it from the building
 /// (`0x0051A03E..0x0051A061`): no infiltration, no capture.
+#[cfg(tests_sim_p_s)]
 #[test]
 fn an_infiltrator_that_is_no_agent_is_scattered_from_the_building() {
     let rules = arena_rules();
@@ -607,6 +650,7 @@ fn an_infiltrator_that_is_no_agent_is_scattered_from_the_building() {
 /// veteran where InitFromType asks the flag: `Trainable=` infantry for a
 /// barracks; `Trainable=` units that are not `Naval=`, and buildings that
 /// undeploy, for a war factory.
+#[cfg(tests_sim_p_s)]
 #[test]
 fn factory_infiltration_makes_later_objects_veteran() {
     let rules = arena_rules();
@@ -637,6 +681,7 @@ fn factory_infiltration_makes_later_objects_veteran() {
 /// Retail rules through the production reader: the Spy is the one
 /// `Agent=` infiltrator, the `Spyable=` buildings, `[AI] BuildTech=`, and
 /// the two `[General]` values its effects read.
+#[cfg(tests_sim_p_s)]
 #[test]
 fn retail_rules_name_the_spy_and_what_it_enters() {
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
@@ -675,6 +720,7 @@ fn retail_rules_name_the_spy_and_what_it_enters() {
 /// Without the keys, the two `[General]` values are the RulesClass
 /// constructor's: `SpyPowerBlackout` 0 (`0x0066680A`) and
 /// `SpyMoneyStealPercent` 0.5f (`0x00666810`).
+#[cfg(tests_sim_p_s)]
 #[test]
 fn spy_rules_default_to_the_constructor_values() {
     let rules = RuleSet::from_ini(&IniFile::from_str("")).unwrap();

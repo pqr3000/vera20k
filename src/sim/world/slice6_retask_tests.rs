@@ -13,13 +13,15 @@
 //! The `tools/spatial_oracle/*_replay/` and `foot_bridge_layer*.replay.json`
 //! receipts cited below left the tree; `git show 1b1a8b43e:<path>` retrieves them.
 
-use super::*;
 use crate::map::entities::{EntityCategory, MapEntity};
 use crate::rules::ini_parser::IniFile;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::command::{Command, CommandEnvelope};
 use crate::sim::mission::{MissionId, MissionType};
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::movement::current_speed_for_test;
 use crate::sim::replay::{ReplayHeader, ReplayLog, ReplayRunner};
+use crate::sim::world::Simulation;
 
 fn slice6_rules() -> RuleSet {
     // Two attack-capable vehicles + an infantry; ranges short enough that no
@@ -53,6 +55,7 @@ fn cmd_envelope(
     payload: Command,
 ) -> CommandEnvelope {
     let owner_id = sim
+        .test_parts()
         .interner
         .get(owner)
         .unwrap_or_else(|| panic!("owner '{owner}' not interned"));
@@ -438,12 +441,19 @@ fn unit(owner: &str, type_id: &str, cx: u16, cy: u16, cat: EntityCategory) -> Ma
 // only, in an Ares game alone: the stock value above is unchanged, and the
 // tripwires below stayed green in both games.
 // Previous Ares: 0x7D9F_30F7_1CBF_1016.
+// 2026-12-06 Phobos radiation site state (hash composition only; #5764):
+// `hash_radiation` folds each site's cell attribution and the allocator's
+// `next_site_id` after `iter_cells`. No site exists here, so the attribution
+// fold adds no bytes, but the unconditional `next_site_id` adds a zero word.
+// Control: omitting only that fold returns the previous value, with every
+// actor observation, all three RNG streams and every other hash-owner digest
+// unchanged. Previous: 0x3A0E_D950_8413_8E77.
 fn slice6_baseline_hash(ares: bool) -> u64 {
     if ares {
         0x949A_7C55_B2F8_4F0B
     } else {
-        // The Ground display set's order changed (`DisplayLayers::submit`).
-        0x3A0E_D950_8413_8E77
+        // Ground order (`DisplayLayers::submit`) plus radiation site folds.
+        0xE885_E068_703E_7775
     }
 }
 
@@ -525,9 +535,9 @@ fn replay_hash_stable_through_slice6() {
 
     let mut log = ReplayLog::new(ReplayHeader {
         version: 1,
-        pixel_conversion_bounds: sim.session.pixel_conversion_bounds(),
+        pixel_conversion_bounds: sim.test_parts().session.pixel_conversion_bounds(),
         tick_hz: 15,
-        seed: sim.session.seed(),
+        seed: sim.test_parts().session.seed(),
         map_name: "slice6_retask".to_string(),
         rules_hash: rules.simulation_config_hash(),
     });
@@ -565,7 +575,8 @@ fn replay_hash_stable_through_slice6() {
         );
         log.record_tick(tick, due, result.state_hash);
         if tick >= 11 {
-            let infantry = sim.substrate.entities.get(3).unwrap();
+            let parts = sim.test_parts();
+            let infantry = parts.substrate.entities.get(3).unwrap();
             let coord = crate::sim::movement::ground_pose::position_world_coord(&infantry.position);
             let head = infantry.locomotor.as_ref().unwrap().step_head().unwrap();
             if let Some(first) = paid_head {
@@ -583,21 +594,31 @@ fn replay_hash_stable_through_slice6() {
                 assert!(distance(coord) < distance(previous));
             }
             paid_coord = Some(coord);
-            assert_eq!(sim.current_speed_for_test(3, &rules), 10);
+            assert_eq!(
+                current_speed_for_test(
+                    parts.substrate.entities,
+                    parts.interner,
+                    parts.houses,
+                    3,
+                    &rules
+                ),
+                10
+            );
         }
 
         if tick >= 10 {
+            let parts = sim.test_parts();
             // The GI's Attack (tick 9) takes Infantry Approach (`0x00522340`
             // into the Foot body): a cell within M60 range of the tank, not
             // the tank's own cell.
-            let gi = sim.substrate.entities.get(3).unwrap();
+            let gi = parts.substrate.entities.get(3).unwrap();
             let Some(crate::sim::components::NavTargetRef::Cell { rx, ry }) =
                 gi.navigation.nav_com()
             else {
                 panic!("the GI approaches a cell: {:?}", gi.navigation.nav_com());
             };
             let aim = crate::sim::movement::ground_pose::position_world_coord(
-                &sim.substrate.entities.get(2).unwrap().position,
+                &parts.substrate.entities.get(2).unwrap().position,
             );
             let dx = i64::from(rx) * 256 + 128 - i64::from(aim.x);
             let dy = i64::from(ry) * 256 + 128 - i64::from(aim.y);
@@ -612,7 +633,7 @@ fn replay_hash_stable_through_slice6() {
             // committed toward its Move destination, on Move, with no `+0xB8`
             // bypass. So Attack stays queued, behind the Move committed at
             // frame 1, and Stop keeps it there.
-            let tank = sim.substrate.entities.get(1).expect("retasked tank lives");
+            let tank = parts.substrate.entities.get(1).expect("retasked tank lives");
             assert_eq!(
                 tank.mission.current(),
                 MissionId::from_known(MissionType::Move)
@@ -624,7 +645,7 @@ fn replay_hash_stable_through_slice6() {
             assert_eq!(tank.mission.mission_start_frame(), 1);
             assert_eq!(tank.mission.movement_bypass_latch(), 0);
             assert!(
-                !sim.mission_ready_to_commence(1, &rules),
+                !sim.mission_ready_to_commence_for_test(1, &rules),
                 "the queued Attack waits for the drive to stop"
             );
             let drive = tank
@@ -692,21 +713,24 @@ fn replay_hash_stable_through_slice6() {
     for (frame, (actual, recorded)) in replayed.iter().zip(&log.ticks).enumerate() {
         assert_eq!(*actual, recorded.state_hash, "retask replay frame {frame}");
     }
+    let replay_parts = replay.test_parts();
+    let sim_parts = sim.test_parts();
     assert_eq!(
-        replay.scenario_rng.logical_state(),
-        sim.scenario_rng.logical_state()
+        replay_parts.scenario_rng.logical_state(),
+        sim_parts.scenario_rng.logical_state()
     );
     assert_eq!(
-        replay.main_rng.logical_state(),
-        sim.main_rng.logical_state()
+        replay_parts.main_rng.logical_state(),
+        sim_parts.main_rng.logical_state()
     );
     assert_eq!(
-        replay.mapgen_rng.logical_state(),
-        sim.mapgen_rng.logical_state()
+        replay_parts.mapgen_rng.logical_state(),
+        sim_parts.mapgen_rng.logical_state()
     );
     for (id, health) in [(1, 300), (2, 300), (3, 125)] {
         assert_eq!(
-            sim.substrate
+            sim_parts
+                .substrate
                 .entities
                 .get(id)
                 .expect("actor lives")
@@ -718,7 +742,7 @@ fn replay_hash_stable_through_slice6() {
     }
     super::global_parity_harness_tests::print_replay_summary("slice6", &sim);
     assert_eq!(
-        [1, 2, 3].map(|id| sim.substrate.entities.get(id).unwrap().mission.ai_counter()),
+        [1, 2, 3].map(|id| sim_parts.substrate.entities.mission_ai_counter(id).unwrap()),
         [15, 16, 7],
         "the tank's Move counts every visit since frame 1; Unit/Infantry Commence precedes the Techno counter increment"
     );
@@ -726,9 +750,9 @@ fn replay_hash_stable_through_slice6() {
     // Techno6FA64E increments it; the mission_counter corpus pins that owner.
     assert_eq!(
         (
-            sim.scenario_rng.state(),
-            sim.main_rng.state(),
-            sim.mapgen_rng.state()
+            sim_parts.scenario_rng.state(),
+            sim_parts.main_rng.state(),
+            sim_parts.mapgen_rng.state()
         ),
         (
             0x650C_CCE5_32C8_9F6E,
@@ -738,7 +762,8 @@ fn replay_hash_stable_through_slice6() {
         "absolute stream pins supplement per-frame replay equality"
     );
     assert_eq!(
-        sim.substrate
+        sim_parts
+            .substrate
             .entities
             .get(3)
             .unwrap()

@@ -2,8 +2,6 @@
 //! and the pointer's place relative to the window when no event carries it.
 //! Called from the main thread's event handling only. Presentation-only.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use objc2::rc::Retained;
 use objc2::{AllocAnyThread, MainThreadMarker};
 use objc2_app_kit::{NSBitmapImageRep, NSCursor, NSImage, NSView};
@@ -13,14 +11,11 @@ use winit::window::Window;
 
 use crate::render::cursor_atlas::OsCursorImage;
 
-/// Whether this module holds one `NSCursor` hide. AppKit counts hides, so
-/// each hide here is paired with exactly one unhide. Process-wide because
-/// AppKit's hide count is.
-static ARROW_HIDDEN: AtomicBool = AtomicBool::new(false);
-
-/// Hide or show the system arrow for the whole app.
-pub(crate) fn set_arrow_hidden(hidden: bool) {
-    if MainThreadMarker::new().is_none() || ARROW_HIDDEN.swap(hidden, Ordering::Relaxed) == hidden {
+/// Hide or show the system arrow for the whole app. `held` is whether the
+/// caller holds one `NSCursor` hide (`OsPointer::set_arrow_hidden`): AppKit
+/// counts hides, so each hide here is paired with exactly one unhide.
+pub fn set_arrow_hidden(held: &mut bool, hidden: bool) {
+    if MainThreadMarker::new().is_none() || std::mem::replace(held, hidden) == hidden {
         return;
     }
     if hidden {
@@ -31,7 +26,7 @@ pub(crate) fn set_arrow_hidden(hidden: bool) {
 }
 
 /// Put the system arrow up now, not when the pointer next moves.
-pub(crate) fn set_system_arrow() {
+pub fn set_system_arrow() {
     if MainThreadMarker::new().is_some() {
         NSCursor::arrowCursor().set();
     }
@@ -40,7 +35,7 @@ pub(crate) fn set_system_arrow() {
 /// A game cursor image, pixel for pixel on a screen of its backing scale.
 /// winit's custom cursors take one image point per pixel, which a 2x screen
 /// would double, and cannot be made current without the pointer moving.
-pub(crate) struct MacCursor(Retained<NSCursor>);
+pub struct MacCursor(Retained<NSCursor>);
 
 impl MacCursor {
     /// `backing` is the screen's physical pixels per point; an `NSImage`'s
@@ -51,7 +46,7 @@ impl MacCursor {
     /// the physical-pixel bitmap is shown one point per pixel, `backing` times
     /// too large. So the image holds that bitmap shrunk to one pixel a point
     /// beside the full one, both covering the same points.
-    pub(crate) fn new(image: &OsCursorImage, backing: f64) -> Option<Self> {
+    pub fn new(image: &OsCursorImage, backing: f64) -> Option<Self> {
         MainThreadMarker::new()?;
         let full = image::RgbaImage::from_raw(
             u32::from(image.width),
@@ -84,7 +79,7 @@ impl MacCursor {
     }
 
     /// Make this the app's cursor.
-    pub(crate) fn set(&self) {
+    pub fn set(&self) {
         self.0.set();
     }
 }
@@ -102,7 +97,7 @@ fn bitmap(pixels: &image::RgbaImage, size: NSSize) -> Option<Retained<NSBitmapIm
 /// rectangle is blank while the window hides the arrow, and AppKit applies it
 /// whenever the pointer enters the window, so it would blank the game's image
 /// until the next draw put it back: for as long as a slow frame takes.
-pub(crate) fn set_cursor_rects_enabled(window: &Window, enabled: bool) {
+pub fn set_cursor_rects_enabled(window: &crate::app::state::PlatformWindow, enabled: bool) {
     let Some(ns_window) = content_view(window).and_then(|view| view.window()) else {
         return;
     };
@@ -113,8 +108,15 @@ pub(crate) fn set_cursor_rects_enabled(window: &Window, enabled: bool) {
     }
 }
 
-/// winit's content view of `window`, on the main thread only.
-pub(crate) fn content_view(window: &Window) -> Option<&NSView> {
+/// winit's content view of `window`, on the main thread only. A hidden run
+/// has no window and so no view.
+pub fn content_view(window: &crate::app::state::PlatformWindow) -> Option<&NSView> {
+    winit_content_view(window.as_winit()?)
+}
+
+/// [`content_view`] of the winit window itself, for the launch code that
+/// styles it before the game wraps it.
+pub fn winit_content_view(window: &Window) -> Option<&NSView> {
     MainThreadMarker::new()?;
     let handle = window.window_handle().ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
@@ -127,26 +129,26 @@ pub(crate) fn content_view(window: &Window) -> Option<&NSView> {
 
 /// The pointer in the window's client area, in its top-left logical points.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ViewPointer {
-    pub(crate) x: f64,
-    pub(crate) y: f64,
-    pub(crate) width: f64,
-    pub(crate) height: f64,
+pub struct ViewPointer {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 impl ViewPointer {
-    pub(crate) fn inside(self) -> bool {
+    pub fn inside(self) -> bool {
         (0.0..self.width).contains(&self.x) && (0.0..self.height).contains(&self.y)
     }
 
     /// Whether the pointer stands in the `strip` points directly above the
     /// client area.
-    pub(crate) fn in_strip_above(self, strip: f64) -> bool {
+    pub fn in_strip_above(self, strip: f64) -> bool {
         (0.0..self.width).contains(&self.x) && (-strip..0.0).contains(&self.y)
     }
 
     /// The closest point of the client area, one point in from its far edges.
-    pub(crate) fn nearest_inside(self) -> (f64, f64) {
+    pub fn nearest_inside(self) -> (f64, f64) {
         (
             self.x.clamp(0.0, (self.width - 1.0).max(0.0)),
             self.y.clamp(0.0, (self.height - 1.0).max(0.0)),
@@ -156,7 +158,7 @@ impl ViewPointer {
 
 /// Where the pointer is now relative to the window's client area, wherever
 /// it is on the desktop.
-pub(crate) fn pointer_in_view(window: &Window) -> Option<ViewPointer> {
+pub fn pointer_in_view(window: &crate::app::state::PlatformWindow) -> Option<ViewPointer> {
     let view = content_view(window)?;
     let ns_window = view.window()?;
     // winit's view is flipped, so view points run from its top-left corner.
@@ -174,8 +176,8 @@ pub(crate) fn pointer_in_view(window: &Window) -> Option<ViewPointer> {
 /// is full screen, in logical points. On a screen with a camera housing macOS
 /// keeps a full-screen window below the housing and leaves the strip beside it
 /// black. On any other screen the window reaches the top and this is zero.
-pub(crate) fn strip_above_full_screen(window: &Window) -> f64 {
-    let (Some(_), Some(screen), Ok(corner)) = (
+pub fn strip_above_full_screen(window: &crate::app::state::PlatformWindow) -> f64 {
+    let (Some(_), Some(screen), Some(corner)) = (
         window.fullscreen(),
         window.current_monitor(),
         window.inner_position(),
@@ -185,7 +187,7 @@ pub(crate) fn strip_above_full_screen(window: &Window) -> f64 {
     f64::from(corner.y - screen.position().y) / window.scale_factor()
 }
 
-#[cfg(all(test, tests_app_input_d_z))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 

@@ -3,22 +3,19 @@
 //! choice becomes Random, and the host's Random draw passes banned countries
 //! over. The ban on building types is the simulation's (`can_build`).
 
-use crate::app::frontend::state::FrontendState;
 use crate::app::match_runtime::session::MatchSession;
-use crate::app::match_runtime::state::MatchState;
 use crate::rules::ruleset::CountryIdx;
 use crate::sim::game_options::RoomBans;
 use crate::skirmish_launch::{LaunchCountry, SkirmishLocalSlot};
 
 /// Every `[Countries]` entry `bans` takes from the players. None in
 /// Cooperative, whose campaign decides the countries.
-pub(crate) fn banned_countries(
-    frontend: &FrontendState,
-    match_state: &MatchState,
+pub fn banned_countries(
+    session: &MatchSession,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     bans: RoomBans,
 ) -> Vec<LaunchCountry> {
-    let Some(rules) = crate::app::state::active_rules(frontend, match_state)
-        .filter(|_| !bans.is_empty() && !super::cooperative::current(&match_state.session))
+    let Some(rules) = rules.filter(|_| !bans.is_empty() && !super::cooperative::current(session))
     else {
         return Vec::new();
     };
@@ -39,13 +36,12 @@ fn room_bans(session: &MatchSession) -> RoomBans {
 
 /// A joining or choosing player asking for a banned country gets Random.
 pub(super) fn admit_slot(
-    frontend: &FrontendState,
-    match_state: &MatchState,
+    session: &MatchSession,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     slot: &mut SkirmishLocalSlot,
 ) {
     if !slot.country_random
-        && banned_countries(frontend, match_state, room_bans(&match_state.session))
-            .contains(&slot.country)
+        && banned_countries(session, rules, room_bans(session)).contains(&slot.country)
     {
         slot.country_random = true;
     }
@@ -53,11 +49,9 @@ pub(super) fn admit_slot(
 
 /// After the host bans a country, every row playing it goes to Random.
 pub(super) fn clear_banned_rows(
-    frontend: &FrontendState,
-    match_state: &mut MatchState,
+    session: &mut MatchSession,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
 ) -> anyhow::Result<()> {
-    let banned = banned_countries(frontend, match_state, room_bans(&match_state.session));
-    match_state
-        .session
-        .random_for_network_countries(|country| banned.contains(&country))
+    let banned = banned_countries(session, rules, room_bans(session));
+    session.random_for_network_countries(|country| banned.contains(&country))
 }

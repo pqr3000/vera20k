@@ -1,14 +1,13 @@
-//! Snapshot tests: shared fixtures and helpers, with the tests grouped by
-//! subject in the child modules below.
+//! Outer-envelope snapshot tests: shared fixtures and helpers, with the tests
+//! grouped by subject in the child modules below. White-box `Simulation`
+//! restore tests live beside `snapshot_restore.rs` in `vera20k-sim`.
 
 use super::*;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::locomotor_type::MovementZone;
 use crate::sim::movement::locomotor::MovementLayer;
-use crate::sim::pathfinding::PathGrid;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
-use crate::sim::world::{RevealOutcome, Simulation};
-use std::collections::BTreeSet;
+use crate::sim::world::Simulation;
 
 /// Helper: advance a sim by one tick with empty inputs.
 fn tick(sim: &mut Simulation) {
@@ -23,7 +22,10 @@ fn flat_terrain(width: u16, height: u16) -> ResolvedTerrainGrid {
     )
 }
 
-mod gsi_17_04_tests;
+#[cfg(test)]
+pub(crate) fn manager_state_fixture() -> (Simulation, u64) {
+    crate::sim::snapshot_restore::manager_state_fixture_for_test()
+}
 
 fn assert_zone_grids_equivalent(a: &ZoneGrid, b: &ZoneGrid) {
     assert_eq!(a.width(), b.width());
@@ -39,8 +41,6 @@ fn assert_zone_grids_equivalent(a: &ZoneGrid, b: &ZoneGrid) {
             assert_eq!(graph_a.record_slot_count(), graph_b.record_slot_count());
             for slot in 0..graph_a.record_slot_count() {
                 let zone = crate::sim::pathfinding::zone_map::ZoneId::try_from(slot).unwrap();
-                // Record equality includes the retained native+20 threat
-                // seed; equal connectivity alone does not prove its input.
                 assert_eq!(graph_a.record(zone), graph_b.record(zone));
                 assert_eq!(graph_a.edges(zone), graph_b.edges(zone));
             }
@@ -63,9 +63,6 @@ fn assert_zone_grids_equivalent(a: &ZoneGrid, b: &ZoneGrid) {
     }
 }
 
+mod gsi_17_04_tests;
 mod header_and_session_tests;
-mod house_state_tests;
-mod lifecycle_and_occupancy_tests;
-mod map_restore_tests;
-mod object_state_tests;
-mod references_tests;
+mod manager_store_tests;

@@ -19,105 +19,35 @@
 //!
 //! Presentation-only: never serialized or read by the deterministic simulation.
 
-use std::cell::Cell;
-use std::collections::HashMap;
-
-use winit::event_loop::ActiveEventLoop;
-
 use crate::app::PlatformState;
-use crate::app::frontend::state::FrontendState;
 use crate::app::input::state::MatchInputState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
 use crate::app::renderer_state::RendererState;
-use crate::app::types::CursorId;
-use crate::render::cursor_atlas::OsCursorImage;
+pub use crate::app::state::platform::hardware_cursor::{
+    CursorFrame, HardwareCursor, Shape, Shown,
+};
 use crate::ui::game_screen::GameScreen;
 
-/// Android and the browser have no cursor plane this reaches.
-const WINDOW_SYSTEM_DRAWS_CURSORS: bool =
-    cfg!(not(any(target_os = "android", target_arch = "wasm32")));
-
-#[cfg(target_os = "macos")]
-type Image = super::mac_pointer::MacCursor;
-#[cfg(not(target_os = "macos"))]
-type Image = winit::window::CustomCursor;
-
-/// One cursor frame at one size, as the window system holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Shape {
-    id: CursorId,
-    frame: usize,
-    /// The mouse.sha load it came from (`SoftwareCursor::art_id`).
-    art: u64,
-    /// Bits of the window pixels per mouse.sha pixel.
-    scale: u32,
-    /// Bits of the screen's physical pixels per logical one.
-    backing: u64,
-}
-
-impl Shape {
-    fn same_art_and_size(self, other: Self) -> bool {
-        (self.art, self.scale, self.backing) == (other.art, other.scale, other.backing)
-    }
-}
-
-/// What the window system shows at the pointer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Shown {
-    #[default]
-    Hidden,
-    /// The system arrow, where VERA draws no cursor of its own.
-    Arrow,
-    Game(Shape),
-}
-
-/// The owner of what the window system shows at the pointer.
-#[derive(Default)]
-pub(crate) struct HardwareCursor {
-    /// This run reads its frames back, and they must hold the cursor.
-    frames_read_back: bool,
-    /// The shape this draw offered, until [`show`] takes it. A `Cell`: the
-    /// match draw (`ui_overlays::build_software_cursor_instances`) offers it
-    /// ([`takes_cursor`]) through `&PlatformState`.
-    offered: Cell<Option<(CursorId, usize)>>,
-    shown: Shown,
-    /// Images made so far: one mouse.sha load at one size. A new image of
-    /// another load or size drops the rest.
-    images: HashMap<Shape, Image>,
-    /// A shape could not be made, so the sprite draws the cursor from now on.
-    failed: bool,
-}
-
-impl HardwareCursor {
-    /// Set before each pass: a capture, a hidden run or a replay capture
-    /// keeps the cursor in the frames it reads back.
-    pub(crate) fn set_frames_read_back(&mut self, read_back: bool) {
-        self.frames_read_back = read_back;
-    }
-
-    /// Whether the window system draws what stands at the pointer, so moving
-    /// it changes no pixel of the frame.
-    pub(crate) fn on_cursor_plane(&self) -> bool {
-        self.shown != Shown::Hidden
-    }
-}
-
-/// Whether the window system shows this draw's cursor, `frame` of `id`, so
-/// the draw paints no sprite for it. A true answer is remembered for [`show`].
-pub(crate) fn takes_cursor(
+pub fn takes_shell_cursor(
     platform: &PlatformState,
     renderer: &RendererState,
     screen: &GameScreen,
     input: &MatchInputState,
-    id: CursorId,
-    frame: usize,
+) -> bool {
+    takes_cursor(platform, renderer, screen, input, CursorFrame::Shell)
+}
+
+/// Whether the window system shows the cursor frame this draw offers, so
+/// the draw paints no sprite for it. The offer is kept for [`show`].
+pub fn takes_cursor(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    input: &MatchInputState,
+    frame: CursorFrame,
 ) -> bool {
     let cursor = &platform.hardware_cursor;
-    let takes = WINDOW_SYSTEM_DRAWS_CURSORS
-        && !cursor.frames_read_back
-        && !cursor.failed
-        && !input.cursor_from_touch
+    let takes = cursor.can_use_plane()
+        && !input.cursor_from_touch()
         && input.pointer_in_window().is_none_or(|pointer| {
             pointer_is_on_cursor(
                 pointer,
@@ -125,10 +55,7 @@ pub(crate) fn takes_cursor(
                 zoom_scale(renderer, screen),
             )
         });
-    if takes {
-        cursor.offered.set(Some((id, frame)));
-    }
-    takes
+    cursor.offer(frame, takes)
 }
 
 /// Whether the OS pointer, in window pixels, stands on the game's cursor.
@@ -141,181 +68,44 @@ fn pointer_is_on_cursor(pointer: (f32, f32), cursor: (f32, f32), scale: f32) -> 
     (pointer.0 - cursor.0).abs() <= slack && (pointer.1 - cursor.1).abs() <= slack
 }
 
-fn zoom_scale(renderer: &RendererState, screen: &GameScreen) -> f32 {
+pub fn zoom_scale(renderer: &RendererState, screen: &GameScreen) -> f32 {
     renderer
         .tactical_zoom(screen)
         .map_or(1.0, |zoom| zoom.scale())
 }
 
-/// After a draw, put what it settled on at the pointer: the shape it offered,
-/// else the `arrow`, else nothing.
-pub(crate) fn show(
-    platform: &mut PlatformState,
-    renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    persistence: &PersistenceState,
-    event_loop: &ActiveEventLoop,
-    arrow: bool,
-) {
-    let offered = platform.hardware_cursor.offered.take();
-    let next = match offered.filter(|_| !arrow).and_then(|(id, frame)| {
-        prepare_image(
-            platform,
-            renderer,
-            frontend,
-            match_state,
-            persistence,
-            event_loop,
-            id,
-            frame,
-        )
-    }) {
-        Some(shape) => Shown::Game(shape),
-        None if arrow => Shown::Arrow,
-        None => Shown::Hidden,
-    };
-    apply(platform, next);
-}
-
 /// The window went to the background and may draw no frame that would give
 /// the arrow back.
-pub(crate) fn give_back_arrow(platform: &mut PlatformState) {
-    apply(platform, Shown::Arrow);
+pub fn give_back_arrow(platform: &mut PlatformState) {
+    HardwareCursor::apply(platform, Shown::Arrow);
 }
 
 /// A frame presented outside the ordinary draw, which paints no cursor (the
 /// saved-game load's progress dialog): take the game's image off the screen.
-pub(crate) fn hide_game_cursor(platform: &mut PlatformState) {
-    if matches!(platform.hardware_cursor.shown, Shown::Game(_)) {
-        apply(platform, Shown::Hidden);
+pub fn hide_game_cursor(platform: &mut PlatformState) {
+    if platform.hardware_cursor.showing_game() {
+        HardwareCursor::apply(platform, Shown::Hidden);
     }
-}
-
-/// The image for `frame` of `id` at the window's current size, made on its
-/// first use. `None` leaves this draw without a cursor and the next ones with
-/// the sprite.
-fn prepare_image(
-    platform: &mut PlatformState,
-    renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    persistence: &PersistenceState,
-    event_loop: &ActiveEventLoop,
-    id: CursorId,
-    frame: usize,
-) -> Option<Shape> {
-    let scale = crate::app::frontend::shell_layout::menu_cursor_scale(
-        platform,
-        renderer,
-        frontend,
-        match_state,
-        persistence,
-    ) * zoom_scale(renderer, &frontend.screen);
-    let backing = platform.window.scale_factor();
-    let art = match_state.match_presentation.software_cursor.as_ref()?;
-    let shape = Shape {
-        id,
-        frame,
-        art: art.art_id(),
-        scale: scale.to_bits(),
-        backing: backing.to_bits(),
-    };
-    let cursor = &mut platform.hardware_cursor;
-    if cursor.images.contains_key(&shape) {
-        return Some(shape);
-    }
-    let Some(image) = art
-        .os_image(id, frame, scale)
-        .and_then(|image| make_image(event_loop, &image, backing))
-    else {
-        log::warn!("No window-system cursor image for {id:?}; drawing the cursor in the frame");
-        cursor.failed = true;
-        return None;
-    };
-    cursor
-        .images
-        .retain(|made, _| made.same_art_and_size(shape));
-    cursor.images.insert(shape, image);
-    Some(shape)
-}
-
-#[cfg(target_os = "macos")]
-fn make_image(_event_loop: &ActiveEventLoop, image: &OsCursorImage, backing: f64) -> Option<Image> {
-    Image::new(image, backing)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn make_image(event_loop: &ActiveEventLoop, image: &OsCursorImage, _backing: f64) -> Option<Image> {
-    let source = Image::from_rgba(
-        image.rgba.clone(),
-        image.width,
-        image.height,
-        image.hotspot.0,
-        image.hotspot.1,
-    )
-    .ok()?;
-    Some(event_loop.create_custom_cursor(source))
-}
-
-fn apply(platform: &mut PlatformState, next: Shown) {
-    let cursor = &mut platform.hardware_cursor;
-    let previous = std::mem::replace(&mut cursor.shown, next);
-    #[cfg(target_os = "macos")]
-    {
-        let game = matches!(next, Shown::Game(_));
-        if game != matches!(previous, Shown::Game(_)) {
-            super::mac_pointer::set_cursor_rects_enabled(&platform.window, !game);
-        }
-        match next {
-            // Set on every draw: winit gives a window's cursor rectangle only
-            // its own images, and AppKit applies a rectangle only after the
-            // pointer moves, so this is what runs an animation under a still
-            // pointer and takes back the pointer from whatever else put its
-            // cursor up.
-            Shown::Game(shape) => cursor.images[&shape].set(),
-            Shown::Arrow if previous != next => super::mac_pointer::set_system_arrow(),
-            _ => {}
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    match next {
-        Shown::Game(shape) if previous != next => {
-            platform.window.set_cursor(cursor.images[&shape].clone());
-        }
-        Shown::Arrow | Shown::Hidden if matches!(previous, Shown::Game(_)) => {
-            platform
-                .window
-                .set_cursor(winit::window::CursorIcon::Default);
-        }
-        _ => {}
-    }
-    // On macOS the window's cursor rectangle stays blank under the game's
-    // image and AppKit does not apply it (above); releasing the app-wide hide
-    // below is what lets the image show.
-    let window_visible = if cfg!(target_os = "macos") {
-        next == Shown::Arrow
-    } else {
-        next != Shown::Hidden
-    };
-    // Asking winit is not free on Windows: `set_cursor_visible` runs
-    // `refresh_os_cursor`, which clears any OS cursor clip winit does not own
-    // itself, so repeating the same answer every frame would tear
-    // `cursor_confined` down once per frame and let the pointer slip out of
-    // the window between two re-asserts. Hand over only a transition, then
-    // put the clip straight back.
-    if platform.os_cursor_visible != Some(window_visible) {
-        crate::app::input::cursor::set_os_cursor_visible(platform, window_visible);
-        crate::app::input::cursor::reassert_cursor_confinement(platform);
-    }
-    #[cfg(target_os = "macos")]
-    super::mac_pointer::set_arrow_hidden(next == Shown::Hidden);
 }
 
 #[cfg(all(test, tests_app_input_d_z))]
 mod tests {
     use super::*;
     use crate::ui::main_menu_dialogs::options::{FrameShape, ZoomGeometry};
+
+    #[test]
+    fn shell_draw_supplies_the_cursor_when_a_confined_match_has_no_action_sheet() {
+        let mut cursor = HardwareCursor::default();
+        for on_plane in [true, false] {
+            cursor.offer(CursorFrame::Shell, on_plane);
+            assert!(!cursor.wants_system_arrow(true, false, || true));
+            assert!(cursor.wants_system_arrow(false, false, || false));
+            assert!(cursor.wants_system_arrow(true, true, || false));
+
+            cursor.set_frames_read_back(false);
+            assert!(cursor.wants_system_arrow(true, false, || true));
+        }
+    }
 
     /// A 200% 4:3 frame in a 1600x900 window has side bars. The frame's last
     /// column, which the zoom clamps a pixel short of the pointer, keeps the

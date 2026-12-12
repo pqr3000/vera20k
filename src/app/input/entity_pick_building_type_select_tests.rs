@@ -50,6 +50,26 @@ fn structure(id: u64, owner: InternedId, type_ref: InternedId) -> GameEntity {
     entity
 }
 
+fn vehicle(id: u64, owner: InternedId, type_ref: InternedId) -> GameEntity {
+    let mut entity = GameEntity::new_at_frame_zero_for_test(
+        id,
+        10 + id as u16,
+        10,
+        0,
+        0,
+        owner,
+        Health::new(100),
+        type_ref,
+        EntityCategory::Unit,
+        0,
+        5,
+        false,
+    );
+    entity.lifecycle.set_object_alive_for_test(true);
+    entity.lifecycle.set_in_limbo_for_test(false);
+    entity
+}
+
 /// `(sim, order)`, with entity 1 selected and entity 2 of the same type.
 fn two_buildings(type_id: &str) -> (Simulation, Vec<u64>) {
     let mut sim = Simulation::new();
@@ -78,6 +98,7 @@ fn tap(
         Some("me"),
         Some(rules),
         Some(interner),
+        false,
         true,
         false,
     );
@@ -107,12 +128,91 @@ fn an_undeploysinto_building_stays_admissible() {
     );
 }
 
-#[cfg(feature = "phobos")]
+/// RA2's ID match (game.exe `0x006F7610`) compares IDs only, with no
+/// CanBeSelectedNow or `UndeploysInto=` arm (YR `0x00732C57..0x00732C83`), so
+/// a plain power plant is type-selected without Ares or Phobos. YR keeps the
+/// `UndeploysInto=` gate.
+#[test]
+fn ra2_admits_a_plain_building_without_the_phobos_switch() {
+    let (sim, order) = two_buildings("GAPOWR");
+    let mut rules = rules("");
+    assert!(!rules.ra2(), "a new rule set starts in YR mode");
+    assert!(!rules.phobos());
+    assert!(!rules.structure_type_selectable("GAPOWR"));
+    assert!(
+        tap(sim.entities(), &order, &rules, sim.interner()).is_empty(),
+        "YR keeps the native UndeploysInto gate"
+    );
+
+    rules.set_ra2_for_test(true);
+    assert!(rules.structure_type_selectable("GAPOWR"));
+    assert_eq!(
+        tap(sim.entities(), &order, &rules, sim.interner()),
+        vec![1, 2],
+        "RA2 type-selects every building of the listed type"
+    );
+}
+
+/// RA2's first press keeps to the screen and the next widens to the map,
+/// buildings included: game.exe's screen pass (`0x006F749E..0x006F751D`)
+/// and map pass (`0x006F7569..0x006F758F`) both walk buildings, and its ID
+/// match (`0x006F7610`) asks nothing more.
+#[test]
+fn ra2_type_select_takes_the_screens_buildings_then_the_maps() {
+    let mut sim = Simulation::new();
+    let owner = sim.intern("me");
+    let ty = sim.intern("GAPOWR");
+    for id in [1u64, 2, 3] {
+        sim.entities_mut_for_test().insert(structure(id, owner, ty));
+    }
+    let mut rules = rules("");
+    rules.set_ra2_for_test(true);
+    let press = |selection: &[u64]| {
+        compute_type_select_tap_with_playfield(
+            sim.entities(),
+            &[1, 2],
+            &[1, 2, 3],
+            selection,
+            None,
+            Some("me"),
+            Some(&rules),
+            Some(sim.interner()),
+            false,
+            false,
+            false,
+        )
+    };
+    let first = press(&[1]);
+    assert_eq!(first.outcome, TypeSelectOutcome::Screen);
+    assert_eq!(
+        first.mutation.select,
+        vec![1, 2],
+        "the screen's power plants"
+    );
+    let second = press(&[1, 2]);
+    assert_eq!(second.outcome, TypeSelectOutcome::Map);
+    assert_eq!(second.mutation.select, vec![1, 2, 3], "then the map's");
+}
+
+/// The RA2 path does not depend on either extension being loaded.
+#[test]
+fn ra2_type_select_does_not_need_ares_or_phobos() {
+    let mut rules = rules("Phobos=no\n");
+    assert!(!rules.phobos());
+    assert!(!rules.ares());
+    rules.set_ra2_for_test(true);
+    assert!(rules.structure_type_selectable("GAPOWR"));
+}
+
 #[test]
 fn the_switch_admits_every_building() {
     let _ares = crate::rules::ares_switch::read_ares_way(true);
     let (sim, order) = two_buildings("GAPOWR");
     let rules = rules("BuildingTypeSelectable=yes\n");
+    assert!(
+        rules.phobos(),
+        "reading the key as a Phobos key turns Phobos on"
+    );
     assert!(rules.structure_type_selectable("GAPOWR"));
     assert_eq!(
         tap(sim.entities(), &order, &rules, sim.interner()),
@@ -120,13 +220,93 @@ fn the_switch_admits_every_building() {
     );
 }
 
-#[cfg(feature = "phobos")]
 #[test]
-fn the_switch_is_read_from_the_general_section() {
+fn the_switch_stays_off_without_ares() {
+    let (sim, order) = two_buildings("GAPOWR");
+    let rules = rules("BuildingTypeSelectable=yes\n");
+    assert!(rules.phobos(), "the Phobos key alone is enough to load it");
+    assert!(!rules.ares(), "no Ares key or ares.mix is present");
+    assert!(!rules.structure_type_selectable("GAPOWR"));
+    assert!(
+        tap(sim.entities(), &order, &rules, sim.interner()).is_empty(),
+        "Phobos' hook returns before Ares loads"
+    );
+}
+
+#[test]
+fn the_phobos_master_switch_can_keep_the_building_switch_off() {
     let _ares = crate::rules::ares_switch::read_ares_way(true);
-    // Absent key keeps the retail gate.
-    assert!(!rules("").structure_type_selectable("GAPOWR"));
-    // `no` is the same as absent.
-    assert!(!rules("BuildingTypeSelectable=no\n").structure_type_selectable("GAPOWR"));
-    assert!(rules("BuildingTypeSelectable=yes\n").structure_type_selectable("GAPOWR"));
+    let rules = rules("Phobos=no\nBuildingTypeSelectable=yes\n");
+    assert!(!rules.phobos(), "[General] Phobos=no wins over the key");
+    assert!(!rules.structure_type_selectable("GAPOWR"));
+}
+
+/// NPatch (NPExt bug-fix changelog item 45, issue #2980): the native seed set
+/// grows the `DeploysInto`/`UndeploysInto` counterpart type
+/// (`TypeSelect__BuildSeedTypeIDs @ 0x00732D10`, Type+0x404/+0x408), so T
+/// gathers the MCV and the Construction Yard together. Under npatch the seed
+/// set stays the selected types alone, and neither side reaches for the other.
+#[test]
+fn npatch_type_select_keeps_the_mcv_and_the_yard_apart() {
+    let mut rules = RuleSet::from_ini(&IniFile::from_str(
+        "[BuildingTypes]\n0=GACNST\n[VehicleTypes]\n0=AMCV\n\
+         [GACNST]\nStrength=1000\nUndeploysInto=AMCV\n\
+         [AMCV]\nStrength=200\nDeploysInto=GACNST\n\
+         [General]\nVehicleParachute=VEHCHUTE\n",
+    ))
+    .expect("rules read");
+    assert!(rules.npatch(), "the fixture key turns NPatch on");
+    rules.set_npatch_for_test(true);
+    assert!(rules.structure_type_selectable("GACNST"));
+    let mut sim = Simulation::new();
+    let owner = sim.intern("me");
+    let mcv_type = sim.intern("AMCV");
+    let yard_type = sim.intern("GACNST");
+    sim.entities_mut_for_test()
+        .insert(vehicle(1, owner, mcv_type));
+    sim.entities_mut_for_test()
+        .insert(structure(2, owner, yard_type));
+    let order = vec![1u64, 2];
+
+    // T with the MCV selected gathers MCVs, not the yard it deploys into.
+    let result = compute_type_select_tap_with_playfield(
+        sim.entities(),
+        &order,
+        &order,
+        &[1],
+        None,
+        Some("me"),
+        Some(&rules),
+        Some(sim.interner()),
+        false,
+        true,
+        false,
+    );
+    assert_eq!(result.outcome, TypeSelectOutcome::Map);
+    assert_eq!(
+        result.mutation.select,
+        vec![1],
+        "the yard the MCV deploys into stays out of the T group"
+    );
+
+    // T with the yard selected gathers yards, not the MCV it undeploys into.
+    let result = compute_type_select_tap_with_playfield(
+        sim.entities(),
+        &order,
+        &order,
+        &[2],
+        None,
+        Some("me"),
+        Some(&rules),
+        Some(sim.interner()),
+        false,
+        true,
+        false,
+    );
+    assert_eq!(result.outcome, TypeSelectOutcome::Map);
+    assert_eq!(
+        result.mutation.select,
+        vec![2],
+        "the MCV the yard undeploys into stays out of the T group"
+    );
 }

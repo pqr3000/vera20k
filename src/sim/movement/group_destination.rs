@@ -3,8 +3,10 @@
 //! Active `gamemd.exe` does not spread a selected group in radial rings.  For
 //! each consecutive equal-action/equal-target run, `0x0064CDA0` resolves the
 //! FootClass members, chooses the member nearest the group's 3D centroid as an
-//! anchor, sorts by 3D distance from that anchor, and probes six cells along
-//! each member's anchor-relative direction.
+//! anchor, sorts by 3D distance from that anchor, gives the first the clicked
+//! cell, and probes six cells along each other member's anchor-relative
+//! direction. Members in an assigned member's source cell, the first's
+//! included, take its destination unprobed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -68,11 +70,23 @@ pub struct GroupDestinationAssignment {
 pub fn distribute_group_destinations<F>(
     clicked_target: (i16, i16),
     members: &[GroupDestinationMember],
-    mut candidate_facts: F,
+    candidate_facts: F,
 ) -> Vec<GroupDestinationAssignment>
 where
     F: FnMut(&GroupDestinationMember, (i16, i16)) -> CandidateFacts,
 {
+    distribute_with_overflow(clicked_target, members, |_| false, candidate_facts)
+}
+
+/// Run the usual spread first. A ground vehicle sharing its last choice
+/// with an earlier driver may then take a free place in the translated
+/// formation. Existing assignments always have first claim.
+pub fn distribute_with_overflow(
+    clicked_target: (i16, i16),
+    members: &[GroupDestinationMember],
+    can_spread: impl Fn(&GroupDestinationMember) -> bool,
+    mut candidate_facts: impl FnMut(&GroupDestinationMember, (i16, i16)) -> CandidateFacts,
+) -> Vec<GroupDestinationAssignment> {
     if members.is_empty() {
         return Vec::new();
     }
@@ -111,10 +125,20 @@ where
     let mut destinations = vec![clicked_target; members.len()];
     let mut assigned = vec![false; members.len()];
     let mut reserved_cells = BTreeSet::new();
+    let mut overflow = Vec::new();
 
+    // The first member keeps the clicked cell unprobed and reserves it
+    // (`0x0064D229` falls through for n == 0), then jumps (`0x0064D251`) into
+    // the same-cell scan every member's assignment ends with.
     let first_index = sorted_indices[0];
     assigned[first_index] = true;
     reserved_cells.insert(clicked_target);
+    assign_cell_mates(
+        &source_members[&members[first_index].source_cell],
+        clicked_target,
+        &mut destinations,
+        &mut assigned,
+    );
 
     for sorted_position in 1..sorted_indices.len() {
         let member_index = sorted_indices[sorted_position];
@@ -179,15 +203,70 @@ where
 
         destinations[member_index] = chosen;
         assigned[member_index] = true;
-        reserved_cells.insert(chosen);
+        if !reserved_cells.insert(chosen)
+            && source_members[&member.source_cell].len() == 1
+            && can_spread(member)
+        {
+            overflow.push(member_index);
+        }
+        assign_cell_mates(
+            &source_members[&member.source_cell],
+            chosen,
+            &mut destinations,
+            &mut assigned,
+        );
+    }
 
-        // Members whose source-cell virtual returns the same cell receive the
-        // same destination. This is the native reason grouped infantry can
-        // share a cell; there is no category-based "three infantry" rule here.
-        for &later_index in &source_members[&member.source_cell] {
-            if !assigned[later_index] {
-                destinations[later_index] = chosen;
-                assigned[later_index] = true;
+    // Keep an outlying vehicle from moving the destination far away
+    // from the click. For a compact group this covers its full footprint.
+    // Probe each driver's translated cell first. Only the remaining
+    // conflicts need to try neighbouring cells.
+    if !overflow.is_empty() {
+        let reach = source_members.len().isqrt().max(MAX_CANDIDATE_PROBES) as i32;
+        let mut try_place = |index: usize, dx: i32, dy: i32| {
+            let member = &members[index];
+            let axis = |clicked: i16, from: i16, anchor: i16, step: i32| {
+                let offset = (i32::from(from) - i32::from(anchor)).clamp(-reach, reach);
+                i16::try_from(i32::from(clicked) + offset + step).ok()
+            };
+            let Some(x) = axis(
+                clicked_target.0,
+                member.source_cell.0,
+                anchor_source_cell.0,
+                dx,
+            ) else {
+                return false;
+            };
+            let Some(y) = axis(
+                clicked_target.1,
+                member.source_cell.1,
+                anchor_source_cell.1,
+                dy,
+            ) else {
+                return false;
+            };
+            let pos = (x, y);
+            if reserved_cells.contains(&pos) {
+                return false;
+            }
+            let facts = candidate_facts(member, pos);
+            if !facts.in_playfield
+                || !facts.same_zone
+                || !facts.height_band_ok
+                || facts.can_enter_code != 0
+            {
+                return false;
+            }
+            destinations[index] = pos;
+            reserved_cells.insert(pos);
+            true
+        };
+        overflow.retain(|&i| !try_place(i, 0, 0));
+        for index in overflow {
+            for &(dx, dy) in &crate::util::direction::DIRECTION_DELTAS {
+                if try_place(index, dx, dy) {
+                    break;
+                }
             }
         }
     }
@@ -200,6 +279,26 @@ where
             destination: destinations[index],
         })
         .collect()
+}
+
+/// The same-cell scan that ends every member's assignment, the first's
+/// included (`0x0064D76B..0x0064D889`, comparing the source-cell virtual
+/// `vt+0x1B8` at `0x0064D7B9..0x0064D7CA`): each member not yet assigned
+/// whose source cell is this member's takes the same destination unprobed.
+/// This is the native reason grouped infantry can share a cell; there is no
+/// category-based "three infantry" rule here.
+fn assign_cell_mates(
+    cell_mates: &[usize],
+    destination: (i16, i16),
+    destinations: &mut [(i16, i16)],
+    assigned: &mut [bool],
+) {
+    for &index in cell_mates {
+        if !assigned[index] {
+            destinations[index] = destination;
+            assigned[index] = true;
+        }
+    }
 }
 
 fn centroid_3d(members: &[GroupDestinationMember]) -> [i32; 3] {
@@ -263,7 +362,7 @@ fn stored_f32_to_i16(value: NativeF32Bits) -> i16 {
     X87Chop53::ftol_i64(value).expect("candidate probe fits a signed integer") as i16
 }
 
-#[cfg(all(test, tests_sim_movement))]
+#[cfg(all(test, tests_sim_world))]
 mod tests {
     use super::*;
 
@@ -289,18 +388,81 @@ mod tests {
     };
 
     #[test]
+    fn vehicles_keep_the_first_assignments_and_fill_the_rest_of_a_large_formation() {
+        let group: Vec<_> = (0..1024)
+            .map(|i| member(i, i as u64, (20 + (i / 32) as i16, 20 + (i % 32) as i16)))
+            .collect();
+        let original = distribute_group_destinations((100, 100), &group, |_, _| CLEAR);
+        let occupied = |rows: &[GroupDestinationAssignment]| {
+            rows.iter().map(|m| m.destination).collect::<BTreeSet<_>>()
+        };
+        let reserved = occupied(&original);
+        assert!(reserved.len() < original.len());
+        let next = distribute_with_overflow((100, 100), &group, |_| true, |_, _| CLEAR);
+        assert!(reserved.is_subset(&occupied(&next)));
+        assert_eq!(occupied(&next).len(), group.len());
+        let disabled = distribute_with_overflow((100, 100), &group, |_| false, |_, _| CLEAR);
+        assert_eq!(disabled, original);
+    }
+
+    #[test]
+    fn overflow_cannot_use_an_illegal_cell_or_separate_members_of_one_cell() {
+        let mut group: Vec<_> = (0..16)
+            .map(|i| member(i, i as u64, (10 + i as i16, 10)))
+            .collect();
+        group.push(member(16, 16, (25, 10)));
+        let original = distribute_group_destinations((70, 70), &group, |_, _| CLEAR);
+        for refusal in [
+            CandidateFacts::outside_playfield(),
+            CandidateFacts {
+                same_zone: false,
+                ..CLEAR
+            },
+            CandidateFacts {
+                height_band_ok: false,
+                ..CLEAR
+            },
+            CandidateFacts {
+                can_enter_code: 6,
+                ..CLEAR
+            },
+        ] {
+            let next = distribute_with_overflow(
+                (70, 70),
+                &group,
+                |_| true,
+                |_, (x, y)| {
+                    if y == 70 && x.abs_diff(70) <= 6 {
+                        CLEAR
+                    } else {
+                        refusal
+                    }
+                },
+            );
+            assert_eq!(original, next);
+        }
+        let next = distribute_with_overflow((70, 70), &group, |_| true, |_, _| CLEAR);
+        assert_eq!(next[15].destination, next[16].destination);
+    }
+
+    #[test]
     fn large_group_keeps_centroid_and_distance_priority_past_the_native_stage() {
         let mut members = (0..20_000)
             .map(|index| GroupDestinationMember {
                 command_index: index,
                 entity_id: index as u64,
-                coord: [115_329, 115_329, 0],
+                coord: [115_200, 115_200, 0],
                 source_cell: (450, 450),
                 navigation_cell: (450, 450),
             })
             .collect::<Vec<_>>();
-        members.last_mut().unwrap().coord = [115_328, 115_328, 0];
-        assert_eq!(centroid_3d(&members), [115_328, 115_328, 0]);
+        // The anchor stands alone in its cell, so the next member in distance
+        // order probes rather than sharing the anchor's clicked cell.
+        let anchor = members.last_mut().unwrap();
+        anchor.coord = [115_199, 115_199, 0];
+        anchor.source_cell = (449, 449);
+        anchor.navigation_cell = (449, 449);
+        assert_eq!(centroid_3d(&members), [115_199, 115_199, 0]);
         let mut first_probe = None;
         let assigned = distribute_group_destinations((460, 460), &members, |member, _| {
             first_probe.get_or_insert(member.command_index);
@@ -310,7 +472,12 @@ mod tests {
         // smaller distance, as a distance*1000+index key would allow.
         assert_eq!(first_probe, Some(0));
         assert_eq!(assigned.len(), members.len());
-        assert!(assigned.iter().all(|entry| entry.destination == (460, 460)));
+        assert_eq!(assigned[19_999].destination, (460, 460));
+        assert!(
+            assigned[..19_999]
+                .iter()
+                .all(|entry| entry.destination == (461, 461))
+        );
     }
 
     #[test]
@@ -404,5 +571,31 @@ mod tests {
         assert_eq!(assignments[1].destination, (21, 20));
         assert_eq!(assignments[2].destination, (21, 20));
         assert!(!evaluated_ids.contains(&12));
+    }
+
+    /// The first sorted member takes the clicked cell and jumps (`0x0064D251`)
+    /// into the same-cell scan every member runs (`0x0064D76B..0x0064D889`):
+    /// a cell-mate already heading east shares that cell without probing, so
+    /// the next member's ray is not pushed a cell further out.
+    #[test]
+    fn the_first_members_cell_mates_take_the_clicked_cell_unprobed() {
+        let mut heading_east = member(1, 11, (10, 10));
+        heading_east.coord[0] -= 64;
+        heading_east.navigation_cell = (11, 10);
+        let members = [
+            member(0, 10, (10, 10)),
+            heading_east,
+            member(2, 12, (12, 10)),
+        ];
+        let mut evaluated_ids = Vec::new();
+
+        let assignments = distribute_group_destinations((20, 20), &members, |member, _| {
+            evaluated_ids.push(member.entity_id);
+            CLEAR
+        });
+
+        assert_eq!(assignments[1].destination, (20, 20));
+        assert_eq!(assignments[2].destination, (21, 20));
+        assert_eq!(evaluated_ids, [12]);
     }
 }

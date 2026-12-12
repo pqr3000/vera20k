@@ -43,8 +43,8 @@ pub(super) fn diplomacy_row(sim: &crate::sim::world::Simulation, owner: &str) ->
 }
 
 pub(super) fn disguise_inputs(
-    frontend: &FrontendState,
-    match_state: &MatchState,
+    match_state: &TacticalMatchView<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     entity: &crate::sim::game_entity::GameEntity,
 ) -> Result<Value> {
     use crate::app::presentation::instances;
@@ -59,8 +59,8 @@ pub(super) fn disguise_inputs(
     let draw = if entity.category() == crate::map::entities::EntityCategory::Unit {
         // The record the draw reads (`presentation::frame`).
         let frame = match_state
-            .sim_runtime
-            .frame()
+            .match_presentation
+            .frame(match_state.sim_runtime)
             .context("presentation frame absent")?;
         let entity = frame
             .object(entity.stable_id())
@@ -69,27 +69,27 @@ pub(super) fn disguise_inputs(
         let chosen = instances::drawn_model_id(
             entity,
             sim.interner(),
-            crate::app::state::active_rules(frontend, match_state),
+            rules,
             sim.session().binary_frame(),
             observer,
         );
-        let voxel = instances::drawn_type_uses_voxel(
-            entity,
-            &chosen,
-            sim.interner(),
-            crate::app::state::active_rules(frontend, match_state),
-        );
+        let voxel = instances::drawn_type_uses_voxel(entity, &chosen, sim.interner(), rules);
         observer.drawn_voxel = Some(voxel);
         let frame = (!voxel)
             .then(|| {
-                instances::resolve_object_shp_frame(frontend, match_state, &chosen, entity, None)
+                instances::resolve_object_shp_frame(
+                    match_state.presentation_view(),
+                    rules,
+                    &chosen,
+                    entity,
+                    None,
+                )
             })
             .flatten();
         let terrain_pair = frame.is_some_and(|frame| {
             match_state
                 .match_presentation
-                .overlay_atlas
-                .as_ref()
+                .atlases().overlay_atlas()
                 .is_some_and(|atlas| {
                     let (body, shadow) = atlas.terrain_pieces(&chosen, i32::from(frame));
                     body.is_some() || shadow.is_some()
@@ -144,12 +144,17 @@ pub(super) fn prism_observation(entity: &crate::sim::game_entity::GameEntity, fr
                   "remaining": entity.seldom.rearm_timer.remaining(frame)}})
 }
 
-pub(super) fn fire_observation(entity: &crate::sim::game_entity::GameEntity, frame: i32) -> Value {
+pub(super) fn fire_observation(
+    entities: &crate::sim::entity_store::EntityStore,
+    entity: &crate::sim::game_entity::GameEntity,
+    frame: i32,
+) -> Value {
     // Existing immutable counters and timer queries only. In particular this
     // neither completes a firing sequence nor draws GetROF's Scenario RNG.
-    json!({"last_fire_frame": entity.last_fire_frame.frame(),
-        "body_counter": entity.body_frame_counter,
-        "stage_value": entity.native_stage().value(),
+    let hot = entities.hot_of(entity.stable_id()).unwrap_or_default();
+    json!({"last_fire_frame": hot.last_fire_frame().frame(),
+        "body_counter": hot.body_frame_counter(),
+        "stage_value": hot.stage().value(),
         "rearm": timer_observation(entity.seldom.rearm_timer.timer(), frame)})
 }
 
@@ -202,7 +207,7 @@ pub(super) fn spawn_observation(
     entity: &crate::sim::game_entity::GameEntity,
     rules: &crate::rules::ruleset::RuleSet,
 ) -> Result<Value> {
-    let Some(manager) = entity.spawn_manager.as_ref() else {
+    let Some(manager) = entity.spawn_manager() else {
         return Ok(Value::Null);
     };
     let object = rules
@@ -248,7 +253,7 @@ pub(super) struct MapLaserObservation {
 }
 
 impl MapLaserObservation {
-    pub(super) fn capture(match_state: &MatchState) -> Result<Self> {
+    pub(super) fn capture(match_state: &TacticalMatchView<'_>) -> Result<Self> {
         let runtime = match_state
             .sim_runtime
             .runtime()
@@ -256,9 +261,9 @@ impl MapLaserObservation {
         let sim = &runtime.simulation;
         let presentation = &match_state.match_presentation;
         let snapshot = Self {
-            detail: presentation.detail.borrow().observation(),
+            detail: presentation.detail().observation(),
             live: presentation
-                .lasers
+                .effects().lasers()
                 .observations()
                 .take(MAX_OBSERVATION_SAMPLES + 1)
                 .collect(),
@@ -362,7 +367,7 @@ pub(super) struct MapElectricBoltObservation {
 }
 
 impl MapElectricBoltObservation {
-    pub(super) fn capture(match_state: &MatchState) -> Result<Self> {
+    pub(super) fn capture(match_state: &TacticalMatchView<'_>) -> Result<Self> {
         let runtime = match_state
             .sim_runtime
             .runtime()
@@ -371,12 +376,12 @@ impl MapElectricBoltObservation {
         let rules = &runtime.resources.rules;
         let presentation = &match_state.match_presentation;
         let live: Vec<_> = presentation
-            .electric_bolts
+            .effects().electric_bolts()
             .observations()
             .take(MAX_OBSERVATION_SAMPLES + 1)
             .collect();
         let lights: Vec<_> = presentation
-            .combat_lights
+            .effects().combat_lights()
             .observations()
             .take(MAX_OBSERVATION_SAMPLES + 1)
             .collect();
@@ -427,8 +432,8 @@ impl MapElectricBoltObservation {
             words: &rng.main.words,
         };
         Ok(Self {
-            detail: presentation.detail.borrow().observation(),
-            game_detail_level: presentation.in_game_options.detail_level,
+            detail: presentation.detail().observation(),
+            game_detail_level: presentation.in_game_options().detail_level,
             live,
             lights,
             particle_systems,
@@ -646,7 +651,7 @@ pub(super) struct MapFrameObservation {
 /// In particular, a missing/out-of-view A sample remains null rather than
 /// claiming the shader's disabled/out-of-bounds neutral fallback was sampled.
 pub(super) fn terrain_render_observation(
-    match_state: &MatchState,
+    match_state: &TacticalMatchView<'_>,
     gpu: &crate::render::gpu::GpuContext,
     rx: u16,
     ry: u16,
@@ -669,8 +674,8 @@ pub(super) fn terrain_render_observation(
             variant: tactical_variant.unwrap_or(cell.variant),
         })
     });
-    let uv = atlas_key.and_then(|key| presentation.tile_atlas.as_ref()?.get_uv(key));
-    let lighting = presentation.lighting.grid();
+    let uv = atlas_key.and_then(|key| presentation.atlases().tile_atlas()?.get_uv(key));
+    let lighting = presentation.effects().lighting().grid();
     let palette_light = cell.and_then(|_| {
         lighting.cell_light_at((rx, ry))?;
         Some(crate::render::palette_light::PaletteLight::cell(lighting, (rx, ry), false).0)
@@ -682,14 +687,14 @@ pub(super) fn terrain_render_observation(
             y + crate::map::terrain::TILE_HEIGHT / 2.0,
         ]
     });
-    let camera = [match_state.input.camera_x, match_state.input.camera_y];
-    let a_source = (!match_state.sandbox_full_visibility)
-        .then_some(presentation.shroud_buffer.as_ref())
+    let camera = [match_state.input.camera_x(), match_state.input.camera_y()];
+    let a_source = (!match_state.presentation_flags.sandbox_full_visibility)
+        .then_some(presentation.atlases().shroud_buffer())
         .flatten();
     let a_center = center.and_then(|point| {
         a_source?.read_world(
-            &gpu.device,
-            &gpu.queue,
+            gpu.device(),
+            gpu.queue(),
             point[0],
             point[1],
             camera[0],
@@ -701,7 +706,7 @@ pub(super) fn terrain_render_observation(
         "variant": cell.map(|cell| cell.variant),
         "tactical_variant": tactical_variant,
         "atlas_key": atlas_key.map(|key| [u32::from(key.tile_id), u32::from(key.sub_tile), u32::from(key.variant)]),
-        "atlas_ready": presentation.tile_atlas.is_some(),
+        "atlas_ready": presentation.atlases().tile_atlas().is_some(),
         "exact_atlas_uv": uv.map(|uv| json!({"origin": uv.uv_origin, "size": uv.uv_size,
             "pixel_size": uv.pixel_size, "draw_offset": uv.draw_offset})),
         "palette_light": palette_light,

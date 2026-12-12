@@ -8,6 +8,7 @@ use crate::sim::house_state::HouseState;
 use crate::sim::intern::InternedId;
 use crate::sim::production::{FactoryHolder, ProductionCategory};
 use crate::sim::runtime::{SimResources, SimRuntime};
+use crate::sim::world::intern_rule_type_ids;
 use crate::sim::world::{FrameEffects, Simulation, TickLane};
 
 fn frame(runtime: &mut SimRuntime, owner: InternedId, commands: &[Command]) {
@@ -27,7 +28,7 @@ fn frame(runtime: &mut SimRuntime, owner: InternedId, commands: &[Command]) {
 
 fn fixture(rules: &RuleSet, producer: &str, backup: bool) -> (SimRuntime, InternedId, u64, u64) {
     let mut sim = Simulation::with_seed(0x4FA4_3800);
-    sim.intern_rule_type_ids(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
     sim.resolve_type_handles(rules);
     sim.session
         .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(false));
@@ -178,12 +179,9 @@ fn retail_mobile_promotion_uses_offline_held_start_and_online_backup() {
             assert_eq!(before.queue.len(), 1, "{label}");
             assert!(before.progress > 0 && before.progress < 54, "{label}");
             assert!(
-                crate::sim::production::production_tech::strip_keeps(
-                    &runtime.simulation,
-                    &rules,
-                    owner,
-                    rules.object(next).unwrap()
-                ),
+                runtime
+                    .simulation
+                    .strip_keeps(&rules, owner, rules.object(next).unwrap()),
                 "{label}: supplied retail base admits the successor before Temporal starts"
             );
             let old_entity = before.object.unwrap().entity_id.unwrap();
@@ -316,25 +314,25 @@ fn retail_mobile_promotion_uses_offline_held_start_and_online_backup() {
                 );
                 continue;
             }
-            let held = &runtime.simulation.production.factories().factories[&holder];
-            assert_eq!(held.progress, 0, "{label}");
-            assert_eq!(held.step_timer.duration(), 0, "{label}");
-            assert!(held.auto_resume_blocked, "Resume1's native latch: {label}");
+            let held = runtime.simulation.production.factories().factory(holder).unwrap();
+            assert_eq!(held.progress(), 0, "{label}");
+            assert_eq!(held.step_timer().duration(), 0, "{label}");
+            assert!(held.auto_resume_blocked_for_test(), "Resume1's native latch: {label}");
             if category == ProductionCategory::Vehicle {
                 assert_eq!(
-                    held.progress as u64,
+                    held.progress() as u64,
                     expected_promoted["stage"].as_u64().unwrap()
                 );
                 assert_eq!(
-                    held.balance as i64,
+                    held.balance() as i64,
                     expected_promoted["balance"].as_i64().unwrap()
                 );
                 assert_eq!(
-                    held.step_timer.duration() as i64,
+                    held.step_timer().duration() as i64,
                     expected_promoted["timer_duration"].as_i64().unwrap()
                 );
                 assert_eq!(
-                    held.auto_resume_blocked,
+                    held.auto_resume_blocked_for_test(),
                     expected_promoted["latch"].as_bool().unwrap()
                 );
                 assert_eq!(
@@ -342,14 +340,14 @@ fn retail_mobile_promotion_uses_offline_held_start_and_online_backup() {
                     expected_promoted["credits"].as_i64().unwrap()
                 );
             }
-            let balance = held.balance;
+            let balance = held.balance();
             let wallet = runtime.simulation.houses[&owner].economy().clone();
             for _ in 0..8 {
                 frame(&mut runtime, owner, &[]);
             }
-            let held = &runtime.simulation.production.factories().factories[&holder];
+            let held = runtime.simulation.production.factories().factory(holder).unwrap();
             assert_eq!(
-                (held.progress, held.balance),
+                (held.progress(), held.balance()),
                 (0, balance),
                 "{label}: frozen progress/debt"
             );

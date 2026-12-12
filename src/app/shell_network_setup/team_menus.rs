@@ -6,10 +6,14 @@
 //! and roster drags do.
 
 use super::*;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::session::{NetworkRowKind, PeerChoicesChange};
-use crate::app::match_runtime::state::MatchState;
+use crate::app::frontend::frontend_owners::SkirmishAuxOwner;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::maps::Maps;
+use crate::app::match_runtime::session::{NetworkRowKind, PeerChoicesChange, SessionMode};
 use crate::app::process_assets::ProcessAssets;
+use crate::app::shell_network_setup::view::SetupViewContext;
+use crate::app::shell_wol::WolVisit;
 use crate::skirmish_launch::{LaunchTeam, ROOM_TEAMS};
 use crate::ui::multiplayer_setup::{SEAT_MENU, SetupChoice, SetupCombo, TEAM_MENU};
 use crate::ui::team_tools::{
@@ -22,17 +26,18 @@ use anyhow::Context;
 /// The host's lists in VERA's room: Quick Team Setup in a room with teams
 /// (`grouped`), Bulk Seat Actions wherever the team bar shows.
 pub(super) fn combos(
-    frontend: &FrontendState,
-    match_state: &MatchState,
+    ctx: &SetupViewContext<'_>,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
     grouped: bool,
     ai_allowed: bool,
     starting: bool,
 ) -> Vec<SetupCombo> {
-    let session = &match_state.session;
+    let session = ctx.session;
     let Some(launch) = session.network_setup() else {
         return Vec::new();
     };
-    if !super::dialog(frontend, match_state).modern || !session.host() {
+    if !ctx.dialog(shell_layout).modern || !session.host() {
         return Vec::new();
     }
     let menu = |id, key, items: Vec<SetupChoice>| SetupCombo {
@@ -52,15 +57,10 @@ pub(super) fn combos(
         combos.push(menu(
             TEAM_MENU,
             TEAM_MENU_KEY,
-            team_items(frontend, match_state, launch),
+            team_items(ctx, shell_layout, maps, launch),
         ));
     }
-    if grouped
-        || super::view::room_size_shown(
-            frontend.network_setup_protocol.as_ref(),
-            &match_state.session,
-        )
-    {
+    if grouped || super::view::room_size_shown(ctx.protocol, session) {
         let items = team_tools::seat_actions(seat_counts(session, ai_allowed))
             .into_iter()
             .map(|(action, offered)| {
@@ -89,8 +89,9 @@ fn choice(value: i32, text: String, greyed: bool) -> SetupChoice {
 /// set (Team Starts on a map the host has), online Balance Teams, then the
 /// quick teams under their heading.
 fn team_items(
-    frontend: &FrontendState,
-    match_state: &MatchState,
+    ctx: &SetupViewContext<'_>,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
     launch: &SkirmishLaunchSession,
 ) -> Vec<SetupChoice> {
     let set = launch
@@ -99,12 +100,12 @@ fn team_items(
         .is_none()
         .then_some(ToolRefusal::TwoTeamsNeeded);
     let starts = set.or_else(|| {
-        view::local_map_index(frontend, &match_state.session)
+        view::local_map_index(ctx.protocol, maps, ctx.session)
             .is_none()
             .then_some(ToolRefusal::Unavailable)
     });
     let mut tools = vec![(TeamTool::Starts, starts), (TeamTool::Colors, set)];
-    if super::dialog(frontend, match_state).wol() {
+    if ctx.dialog(shell_layout).wol() {
         tools.push((TeamTool::Balance, None));
     }
     let item = |(tool, refusal): (TeamTool, Option<ToolRefusal>)| {
@@ -242,8 +243,15 @@ fn plan_preset(
 /// The host's pick from one of the lists, an item [`combos`] offered.
 pub(super) fn select(
     game_config: Option<&GameConfig>,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
+    wol: Option<&WolVisit>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    skirmish_aux: &SkirmishAuxOwner,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     process_assets: &mut ProcessAssets,
     control: u16,
     value: i32,
@@ -253,30 +261,44 @@ pub(super) fn select(
             TeamTool::Starts => {
                 if super::teams::team_starts(
                     game_config,
-                    frontend,
-                    &mut match_state.session,
+                    protocol.as_ref(),
+                    skirmish_aux,
+                    maps,
+                    session,
                     process_assets,
                     false,
                 )? {
-                    options_edited(frontend, match_state)?;
+                    options_edited(wol, protocol, shell_layout, session, session_mode)?;
                 }
                 Ok(())
             }
             TeamTool::Colors => {
-                if super::teams::team_colors(frontend, match_state)? {
-                    options_edited(frontend, match_state)?;
+                if super::teams::team_colors(session, rules)? {
+                    options_edited(wol, protocol, shell_layout, session, session_mode)?;
                 }
                 Ok(())
             }
             TeamTool::Balance => {
-                super::teams::balance(&mut frontend.network_setup_protocol);
+                super::teams::balance(protocol);
                 Ok(())
             }
-            TeamTool::Preset(preset) => apply_preset(frontend, match_state, preset),
+            TeamTool::Preset(preset) => apply_preset(
+                wol,
+                protocol,
+                multiplayer_shell_runtime,
+                shell_layout,
+                session,
+                session_mode,
+                rules,
+                preset,
+            ),
         },
         SEAT_MENU => apply_seat_action(
-            frontend,
-            match_state,
+            wol,
+            protocol,
+            shell_layout,
+            session,
+            session_mode,
             SeatAction::from_code(value).context("unknown Bulk Seat Actions item")?,
         ),
         _ => anyhow::bail!("not a team bar list"),
@@ -284,45 +306,56 @@ pub(super) fn select(
 }
 
 fn options_edited(
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
+    wol: Option<&WolVisit>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
 ) -> anyhow::Result<()> {
-    actions::host_option_edited(frontend, match_state)?;
-    actions::queue(
-        &mut frontend.network_setup_protocol,
-        NetworkSetupRequest::PublishOptions,
-    );
+    actions::host_option_edited(wol, protocol, shell_layout, session, session_mode)?;
+    actions::queue(protocol, NetworkSetupRequest::PublishOptions);
     Ok(())
 }
 
 /// A quick team: the Teams count it needs, then each seated row moved to
 /// its team as the host's roster drag would move it.
 fn apply_preset(
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
+    wol: Option<&WolVisit>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     preset: TeamPreset,
 ) -> anyhow::Result<()> {
-    let launch = match_state.session.network_setup().context("no setup")?;
+    let launch = session.network_setup().context("no setup")?;
     let (count, moves) = plan_preset(launch, preset)
         .map_err(|why| anyhow::anyhow!("quick team refused: {why:?}"))?;
-    if match_state.session.network_teams() != count {
-        super::teams::set_teams(
-            &mut frontend.network_setup_protocol,
-            &mut match_state.session,
-            count,
-        )?;
+    if session.network_teams() != count {
+        super::teams::set_teams(protocol, session, count)?;
     }
     let mut change = PeerChoicesChange::default();
     let mut refused = Ok(());
     for (row, team) in moves {
-        let on = super::teams::seats(match_state.session.network_setup().context("no setup")?)
+        let on = super::teams::seats(session.network_setup().context("no setup")?)
             .into_iter()
             .find(|&(seat, ..)| seat == row)
             .map(|(_, on, _)| on);
         if on.is_none_or(|on| on == team) {
             continue;
         }
-        match actions::put_on_team(frontend, match_state, row, team, false) {
+        match actions::put_on_team(
+            wol,
+            multiplayer_shell_runtime,
+            shell_layout,
+            session,
+            session_mode,
+            rules,
+            row,
+            team,
+            false,
+        ) {
             Ok(moved) => {
                 change.roster |= moved.roster;
                 change.options |= moved.options;
@@ -334,8 +367,8 @@ fn apply_preset(
         }
     }
     // Rows moved before a refused one are published too.
-    actions::host_option_edited(frontend, match_state)?;
-    super::service::publish_choices(frontend, match_state, change);
+    actions::host_option_edited(wol, protocol, shell_layout, session, session_mode)?;
+    super::service::publish_choices(wol, protocol, shell_layout, session, session_mode, change);
     refused
 }
 
@@ -343,11 +376,13 @@ fn apply_preset(
 /// host's Player list would change it; Fill with AI's random difficulty is
 /// drawn for each seat. Close all keeps two seats.
 fn apply_seat_action(
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
+    wol: Option<&WolVisit>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
     action: SeatAction,
 ) -> anyhow::Result<()> {
-    let session = &match_state.session;
     let rows = seat_rows(session);
     let mut kept = usize::from(session.network_player_row_limit()) - rows.closed.len();
     let changes: Vec<(u8, NetworkRowKind)> = match action {
@@ -383,26 +418,17 @@ fn apply_seat_action(
     };
     for (row, kind) in changes {
         // Open seats, closed seats and AI rows hold no guest to kick.
-        match_state.session.choose_network_row_kind(row, kind)?;
+        session.choose_network_row_kind(row, kind)?;
     }
-    if super::dialog(frontend, match_state).wol() {
-        actions::queue(
-            &mut frontend.network_setup_protocol,
-            NetworkSetupRequest::Advertise,
-        );
+    if super::dialog(wol, shell_layout, session, session_mode).wol() {
+        actions::queue(protocol, NetworkSetupRequest::Advertise);
     }
-    actions::queue(
-        &mut frontend.network_setup_protocol,
-        NetworkSetupRequest::PublishOptions,
-    );
-    actions::queue(
-        &mut frontend.network_setup_protocol,
-        NetworkSetupRequest::PublishRoster,
-    );
+    actions::queue(protocol, NetworkSetupRequest::PublishOptions);
+    actions::queue(protocol, NetworkSetupRequest::PublishRoster);
     Ok(())
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_online))]
 mod tests {
     use super::*;
 

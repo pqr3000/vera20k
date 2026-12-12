@@ -61,37 +61,16 @@ pub fn movement_goal_cell(entity: &GameEntity) -> Option<(u16, u16)> {
     }
 }
 
-/// The caller's native frame and configured Foot blocked timer duration.
-/// Passing this context keeps accepted destination timers anchored even when
-/// Scatter and the ordinary object turn both process one actor in a frame.
-#[derive(Debug, Clone, Copy)]
-pub struct DestinationTiming {
-    pub binary_frame: u32,
-    pub blockage_path_delay_ticks: i32,
-}
+pub use vera20k_sim_world::sim::movement::state::DestinationTiming;
 
-impl DestinationTiming {
-    pub const fn new(binary_frame: u32, blockage_path_delay_ticks: i32) -> Self {
-        Self {
-            binary_frame,
-            blockage_path_delay_ticks,
-        }
-    }
-
-    pub fn from_rules(binary_frame: u32, rules: &crate::rules::ruleset::RuleSet) -> Self {
-        Self::new(binary_frame, rules.general.blockage_path_delay_ticks)
-    }
-
-    /// Set_Destination_Internal 0x004D94B0 tail 0x4D96C2..0x4D9707: +6B7 = 0,
-    /// +668 = (frame, Rules+1768), +640 = (frame, 0) for every accepted
-    /// setter. The setter never writes +64C; the no-head Process FindPath
-    /// success continuation 0x75B2E2 owns that reset.
-    pub(crate) fn accept(self, entity: &mut crate::sim::game_entity::GameEntity) {
-        entity
-            .navigation
-            .path_runtime_mut()
-            .accept_destination(self.binary_frame, self.blockage_path_delay_ticks);
-    }
+pub(crate) fn accept_destination_timing(
+    timing: DestinationTiming,
+    entity: &mut crate::sim::game_entity::GameEntity,
+) {
+    entity
+        .navigation
+        .path_runtime_mut()
+        .accept_destination(timing.binary_frame, timing.blockage_path_delay_ticks);
 }
 
 /// Accepted destination -> Walk75ACB0, without searching or advancing
@@ -110,6 +89,7 @@ pub(crate) fn prepare_walk_destination(
     resolved_terrain: Option<&ResolvedTerrainGrid>,
     timing: crate::sim::movement::DestinationTiming,
 ) -> bool {
+    let unit_death_counter = entities.unit_death_counter(entity_id).unwrap_or_default();
     let Some(entity) = entities.get_mut(entity_id) else {
         return false;
     };
@@ -123,12 +103,13 @@ pub(crate) fn prepare_walk_destination(
     let (reference, coord) = destination;
     super::navcom::set_destination_internal_coord(
         entity,
+        unit_death_counter,
         reference,
         coord,
         resolved_terrain,
         timing.binary_frame,
     );
-    timing.accept(entity);
+    accept_destination_timing(timing, entity);
     true
 }
 

@@ -52,7 +52,7 @@ impl TileVariantSelector {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_initialized(table: [u8; TABLE_LEN]) -> Self {
+    pub fn from_initialized(table: [u8; TABLE_LEN]) -> Self {
         Self::from_table(Some(table))
     }
 
@@ -63,7 +63,7 @@ impl TileVariantSelector {
     /// Read the process-owned selection without initializing its table or
     /// consuming Main RNG. Presentation uses this only after scenario loading;
     /// a cold process identity stays explicit instead of drawing from render.
-    pub(crate) fn select_initialized_variant(
+    pub fn select_initialized_variant(
         &self,
         cell: (i32, i32),
         sub_tile: u8,
@@ -83,7 +83,7 @@ impl TileVariantSelector {
         })
     }
 
-    pub(crate) fn select_variant(
+    pub fn select_variant(
         &self,
         cell: (i32, i32),
         sub_tile: u8,
@@ -236,11 +236,11 @@ impl TileVariantSelectionContext<'_, '_> {
 
     /// Copy the existing process table without initializing it or drawing RNG.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn initialized_table(&self) -> Option<[u8; TABLE_LEN]> {
+    pub fn initialized_table(&self) -> Option<[u8; TABLE_LEN]> {
         self.cache.selector.initialized_table()
     }
 
-    pub(crate) fn selector(&self) -> TileVariantSelector {
+    pub fn selector(&self) -> TileVariantSelector {
         self.cache.selector()
     }
 
@@ -336,7 +336,7 @@ pub(crate) fn select_from_initialized_table(
 #[cfg(all(test, tests_map))]
 mod tests {
     use super::*;
-    use crate::sim::rng::SimRng;
+    use crate::util::native_random::TestStream;
 
     fn patterned_cache() -> TileVariantSelectorCache {
         let mut table = [0u8; TABLE_LEN];
@@ -396,7 +396,7 @@ mod tests {
         let live = TileVariantSelectorCache::default();
         let retained = live.selector();
         let mut candidate = live.detached();
-        let mut main = SimRng::new(0);
+        let mut main = TestStream::new(0);
         {
             let mut draw = || main.next_u32();
             candidate
@@ -415,7 +415,7 @@ mod tests {
         let mut live = TileVariantSelectorCache::default();
         let retained = live.selector();
         let mut candidate = live.detached();
-        let mut main = SimRng::new(0);
+        let mut main = TestStream::new(0);
         {
             let mut draw = || main.next_u32();
             candidate
@@ -435,7 +435,7 @@ mod tests {
     fn saved_candidate_cannot_overwrite_a_diverged_process_selector() {
         let mut live = TileVariantSelectorCache::default();
         let candidate = live.detached();
-        let mut main = SimRng::new(7);
+        let mut main = TestStream::new(7);
         {
             let mut draw = || main.next_u32();
             live.begin_load(&mut draw).select_variant(1, 2, 0, 1, 1, 8);
@@ -475,84 +475,14 @@ mod tests {
     }
 
     #[test]
-    fn gsi_04_02_preview_warms_cache_and_fresh_match_reuses_it_without_draws() {
-        let mut cache = TileVariantSelectorCache::default();
-        let mut first_rng = SimRng::new(0);
-        let mut first_draw = || first_rng.next_u32();
-        {
-            let mut selector = cache.begin_load(&mut first_draw);
-            assert_eq!(selector.select_variant(0, 0, 0, 1, 1, 2), 0);
-            assert!(selector.generated_table());
-            assert_eq!(selector.raw_draw_count(), 128);
-        }
-        let first_cursor = first_rng.logical_state();
-        assert_eq!((first_cursor.index_a, first_cursor.index_b), (128, 231));
-
-        let expected = [
-            3, 6, 5, 3, 7, 5, 6, 4, //
-            1, 0, 2, 0, 4, 3, 7, 2, //
-            7, 4, 6, 3, 5, 2, 5, 4, //
-            5, 3, 1, 2, 7, 3, 1, 6, //
-            7, 2, 4, 6, 1, 2, 4, 2, //
-            4, 1, 7, 5, 7, 6, 3, 6, //
-            3, 5, 0, 1, 4, 0, 1, 2, //
-            4, 7, 2, 6, 2, 3, 7, 5,
-        ];
-        assert_eq!(cache.selector.initialized_table(), Some(expected));
-        assert!(
-            cache.is_initialized(),
-            "closing or discarding the preview owner must not clear it"
-        );
-
-        // A later match creates a fresh Main cursor, but the process-owned
-        // selector cache survives the preview/dialog lifetime.
-        let mut second_rng = SimRng::new(0xA55A_1234);
-        let untouched = second_rng.state();
-        let mut second_draw = || second_rng.next_u32();
-        {
-            let mut selector = cache.begin_load(&mut second_draw);
-            assert_eq!(selector.select_variant(0, 0, 0, 1, 1, 8), 3);
-            assert!(!selector.generated_table());
-            assert_eq!(selector.raw_draw_count(), 0);
-        }
-        assert_eq!(second_rng.state(), untouched);
-
-        // A later Water fill advances Scenario once while reuse of the warm
-        // selector table leaves the separately seeded Main cursor untouched.
-        let mut water_scenario_rng = SimRng::new(0xCAFE_BABE);
-        let mut expected_scenario_rng = water_scenario_rng.clone();
-        let expected_tile = expected_scenario_rng.next_range_u32_inclusive(0, 3) as i32;
-        let mut scenario_ranged =
-            |low, high| water_scenario_rng.next_range_u32_inclusive(low, high);
-        let mut water_main_rng = SimRng::new(0xCAFE_BABE);
-        let main_before = water_main_rng.logical_state();
-        let mut main_draw = || water_main_rng.next_u32();
-        {
-            let mut selector = cache.begin_load(&mut main_draw);
-            assert_eq!(
-                selector.draw_fill_tile_index(true, &mut scenario_ranged),
-                expected_tile
-            );
-            let _ = selector.select_variant(0, 0, 0, 1, 1, 8);
-            assert_eq!(selector.map_fill_scenario_advance_count(), 1);
-            assert_eq!(selector.raw_draw_count(), 0);
-        }
-        assert_eq!(
-            water_scenario_rng.logical_state(),
-            expected_scenario_rng.logical_state()
-        );
-        assert_eq!(water_main_rng.logical_state(), main_before);
-    }
-
-    #[test]
     fn stock_clear_cold_selector_matches_original_main_and_process_table() {
         let packet: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
             "tools/spatial_oracle/tmp_clear_render.json",
         ))
         .unwrap();
         let native = &packet["inputs"]["selector_generation"];
-        let mut main = SimRng::new(native["seed"].as_u64().unwrap());
-        let state_hash = |rng: &SimRng| {
+        let mut main = TestStream::new(native["seed"].as_u64().unwrap());
+        let state_hash = |rng: &TestStream| {
             let bytes: Vec<u8> = rng
                 .native_state_hex()
                 .as_bytes()

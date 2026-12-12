@@ -1,19 +1,13 @@
 //! Developer diagnostics: the black-cell report, the `dev-overlays` overlay
-//! toggles, debug pause and frame step, and the Ctrl+Shift dev hotkey chord.
+//! toggles, and debug pause and frame-step helpers.
 
 #[cfg(feature = "dev-overlays")]
-use crate::app::AppState;
-#[cfg(feature = "dev-overlays")]
-use crate::app::diagnostics::state::DiagnosticsState;
+use crate::app::diagnostics::state::{DebugFrameStep, DebugOverlay, DebugOverlays};
 #[cfg(feature = "dev-overlays")]
 use crate::app::match_runtime::frame_pacer::LocalFramePacer;
-use crate::app::match_runtime::state::MatchState;
-#[cfg(feature = "dev-overlays")]
-use crate::app::types::OrderMode;
-// Only the dev chord matches on bare `KeyCode`; the retail path below keeps
-// fully-qualified `winit::keyboard::KeyCode`.
-#[cfg(feature = "dev-overlays")]
-use winit::keyboard::KeyCode;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::map::terrain::TerrainGrid;
+use crate::render::tile_atlas::TileAtlas;
 
 /// Explain every terrain cell that draws as black, and say which cause is responsible.
 ///
@@ -21,26 +15,27 @@ use winit::keyboard::KeyCode;
 /// fixes: the vision system never revealed it, or it was revealed but its tile key is
 /// missing from the atlas. Both look identical on screen, so this counts them separately
 /// instead of leaving the diagnosis to guesswork.
-pub(crate) fn report_black_cell_causes(match_state: &MatchState) {
-    let Some(grid) = match_state.match_presentation.terrain_grid.as_ref() else {
+pub fn report_black_cell_causes(
+    terrain_grid: Option<&TerrainGrid>,
+    tile_atlas: Option<&TileAtlas>,
+    sim_runtime: &SimHost,
+    sandbox_full_visibility: bool,
+) {
+    let Some(grid) = terrain_grid else {
         log::info!("Black-cell report: no terrain grid loaded");
         return;
     };
 
     let owner =
-        crate::app::input::commands::preferred_local_owner_name(match_state).and_then(|name| {
-            match_state
-                .sim_runtime
+        crate::app::input::commands::preferred_local_owner_name(sim_runtime).and_then(|name| {
+            sim_runtime
                 .runtime()
                 .map(|rt| &rt.simulation)?
                 .interner()
                 .get(&name)
         });
-    let fog = match (
-        match_state.sim_runtime.runtime().map(|rt| &rt.simulation),
-        owner,
-    ) {
-        _ if match_state.sandbox_full_visibility => None,
+    let fog = match (sim_runtime.runtime().map(|rt| &rt.simulation), owner) {
+        _ if sandbox_full_visibility => None,
         (Some(sim), Some(id)) => Some((id, sim.fog())),
         _ => None,
     };
@@ -55,7 +50,7 @@ pub(crate) fn report_black_cell_causes(match_state: &MatchState) {
     let mut unrevealed_samples: Vec<(u16, u16)> = Vec::new();
 
     for cell in &grid.cells {
-        if let Some(atlas) = match_state.match_presentation.tile_atlas.as_ref() {
+        if let Some(atlas) = tile_atlas {
             let key = crate::map::theater::TileKey {
                 tile_id: cell.tile_id,
                 sub_tile: cell.sub_tile,
@@ -75,7 +70,7 @@ pub(crate) fn report_black_cell_causes(match_state: &MatchState) {
             // An unrevealed cell is never drawn, so its tile is irrelevant.
             continue;
         }
-        if let Some(atlas) = match_state.match_presentation.tile_atlas.as_ref() {
+        if let Some(atlas) = tile_atlas {
             let key = crate::map::theater::TileKey {
                 tile_id: cell.tile_id,
                 sub_tile: cell.sub_tile,
@@ -109,96 +104,45 @@ pub(crate) fn report_black_cell_causes(match_state: &MatchState) {
     }
 }
 
-/// Toggle the PathGrid / terrain-cost debug overlay.
-///
-/// Beyond flipping `diag.debug_show_pathgrid`, this resets the per-overlay
-/// SpeedType override to None when the overlay turns off, so reopening
-/// the overlay defaults back to "auto from selected unit".
+/// Toggle one dev-chord overlay and log its new state.
 #[cfg(feature = "dev-overlays")]
-pub(crate) fn toggle_pathgrid_overlay(diag: &mut DiagnosticsState) {
-    diag.debug_show_pathgrid = !diag.debug_show_pathgrid;
-    if !diag.debug_show_pathgrid {
-        diag.debug_terrain_cost_speed_type = None;
-    }
-    log::info!(
-        "Debug terrain cost overlay: {}",
-        if diag.debug_show_pathgrid {
-            "ON"
-        } else {
-            "OFF"
-        }
-    );
-}
-
-/// Toggle the foot-path step overlay (Ctrl+Shift+O).
-///
-/// Independent of `toggle_pathgrid_overlay`: the terrain-cost wash and the
-/// numbered route answer different questions, and the route is useful with the
-/// cost grid off.
-#[cfg(feature = "dev-overlays")]
-pub(crate) fn toggle_foot_path_overlay(diag: &mut DiagnosticsState) {
-    diag.debug_show_foot_path = !diag.debug_show_foot_path;
-    log::info!(
-        "Debug foot-path step overlay: {}",
-        if diag.debug_show_foot_path {
-            "ON (blue=route, magenta=next step, yellow=arrival)"
-        } else {
-            "OFF"
-        }
-    );
+pub fn toggle_debug_overlay(overlays: &mut DebugOverlays, overlay: DebugOverlay) {
+    let shown = overlays.toggle(overlay);
+    let (name, on) = match overlay {
+        DebugOverlay::TerrainCosts => ("Debug terrain cost overlay", "ON"),
+        DebugOverlay::FootPath => (
+            "Debug foot-path step overlay",
+            "ON (blue=route, magenta=next step, yellow=arrival)",
+        ),
+        DebugOverlay::CellGrid => (
+            "Debug cell grid overlay",
+            "ON (blue=terrain, yellow=overlay)",
+        ),
+        DebugOverlay::Heightmap => (
+            "Debug height map overlay",
+            "ON (brighter = higher elevation, blue = bridge deck)",
+        ),
+    };
+    log::info!("{name}: {}", if shown { on } else { "OFF" });
 }
 
 #[cfg(feature = "dev-overlays")]
-pub(crate) fn toggle_cell_grid_overlay(diag: &mut DiagnosticsState) {
-    diag.debug_show_cell_grid = !diag.debug_show_cell_grid;
-    log::info!(
-        "Debug cell grid overlay: {}",
-        if diag.debug_show_cell_grid {
-            "ON (blue=terrain, yellow=overlay)"
-        } else {
-            "OFF"
-        }
-    );
-}
-
-#[cfg(feature = "dev-overlays")]
-pub(crate) fn toggle_heightmap_overlay(diag: &mut DiagnosticsState) {
-    diag.debug_show_heightmap = !diag.debug_show_heightmap;
-    log::info!(
-        "Debug height map overlay: {}",
-        if diag.debug_show_heightmap {
-            "ON (brighter = higher elevation, blue = bridge deck)"
-        } else {
-            "OFF"
-        }
-    );
-}
-
-#[cfg(feature = "dev-overlays")]
-pub(crate) fn cycle_terrain_cost_speed_type(
-    diag: &mut DiagnosticsState,
-    match_state: &MatchState,
+pub fn cycle_terrain_cost_speed_type(
+    overlays: &mut DebugOverlays,
+    sim_runtime: &SimHost,
     forward: bool,
 ) {
-    if diag.debug_show_pathgrid {
-        let current = crate::app::diagnostics::debug_overlays::resolve_debug_speed_type(
-            diag,
-            &match_state.sim_runtime,
-        );
-        let next = if forward {
-            current.cycle_next()
-        } else {
-            current.cycle_prev()
-        };
-        diag.debug_terrain_cost_speed_type = Some(next);
+    if let Some(next) = overlays.cycle_terrain_cost_speed_type(forward, || {
+        crate::app::match_runtime::tactical_queries::selected_speed_type(sim_runtime)
+    }) {
         log::info!("Terrain cost overlay: {}", next.name());
     }
 }
 
 #[cfg(feature = "dev-overlays")]
-pub(crate) fn request_debug_frame_step(diag: &mut DiagnosticsState, match_state: &MatchState) {
-    if match_state.paused() {
-        diag.debug_frame_step_requested = true;
+pub fn request_debug_frame_step_if_paused(frame_step: &mut DebugFrameStep, paused: bool) {
+    if paused {
+        frame_step.request();
     }
 }
 
@@ -207,124 +151,16 @@ pub(crate) fn request_debug_frame_step(diag: &mut DiagnosticsState, match_state:
 /// On resume, local frame admission is re-anchored so elapsed modal time
 /// cannot cause a catch-up frame.
 #[cfg(feature = "dev-overlays")]
-pub(crate) fn toggle_debug_pause(frame_pacer: &mut LocalFramePacer, match_state: &mut MatchState) {
-    match_state.debug_pause = !match_state.paused();
-    if !match_state.paused() {
+pub fn toggle_debug_pause_flags(
+    frame_pacer: &mut LocalFramePacer,
+    debug_pause: &mut bool,
+    other_paused: bool,
+) {
+    let was_paused = *debug_pause || other_paused;
+    *debug_pause = !was_paused;
+    let now_paused = *debug_pause || other_paused;
+    if !now_paused {
         frame_pacer.reset_for_immediate_frame();
     }
-    log::info!(
-        "Debug pause: {}",
-        if match_state.paused() { "ON" } else { "OFF" }
-    );
-}
-
-/// Dev/debug hotkeys require Ctrl+Shift, a chord stock binds to no command.
-///
-/// Gated on `dev-overlays`: every arm here is a diagnostic, a sandbox cheat or
-/// a developer shortcut, and none of them is reachable from the retail UI path.
-#[cfg(feature = "dev-overlays")]
-pub(super) fn handle_dev_hotkey_pressed(state: &mut AppState, code: winit::keyboard::KeyCode) {
-    match code {
-        KeyCode::KeyM => {
-            crate::app::persistence::commands::quicksave(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &mut state.match_state,
-                &state.persistence,
-                &state.audio,
-                &state.diag,
-                &state.process_assets,
-            );
-        }
-        KeyCode::KeyN => {
-            crate::app::persistence::commands::quickload(&state.platform, &mut state.persistence);
-        }
-        KeyCode::F5 => {
-            // Diagnostic shortcut shares the retail browser and modal owner.
-            crate::app::App::open_saved_game_browser(
-                &mut state.platform,
-                &state.renderer,
-                &mut state.frontend,
-                &mut state.match_state,
-                &state.process_assets,
-                &mut state.audio,
-                &mut state.persistence,
-                crate::ui::skirmish_shell::SavedSeedMode::Load,
-            );
-        }
-        // Interim order-mode arms until the stock click modifiers
-        // (Ctrl+Shift+click attack move, beacon key) are implemented.
-        KeyCode::KeyA => {
-            state.match_state.input.queued_order_mode = OrderMode::AttackMove;
-            log::info!("Order mode armed: AttackMove");
-        }
-        KeyCode::KeyB => {
-            state.match_state.input.queued_order_mode = OrderMode::Move;
-        }
-        KeyCode::KeyL => {
-            toggle_cell_grid_overlay(&mut state.diag);
-        }
-        KeyCode::KeyK => {
-            toggle_heightmap_overlay(&mut state.diag);
-        }
-        KeyCode::F9 | KeyCode::KeyP => {
-            toggle_pathgrid_overlay(&mut state.diag);
-        }
-        KeyCode::KeyO => {
-            toggle_foot_path_overlay(&mut state.diag);
-        }
-        KeyCode::BracketRight => {
-            cycle_terrain_cost_speed_type(&mut state.diag, &state.match_state, true);
-        }
-        KeyCode::BracketLeft => {
-            cycle_terrain_cost_speed_type(&mut state.diag, &state.match_state, false);
-        }
-        KeyCode::F10 | KeyCode::KeyV => {
-            #[cfg(feature = "debug-tools")]
-            crate::app::debug_tools::toggle_reveal(state);
-            #[cfg(not(feature = "debug-tools"))]
-            {
-                state.match_state.sandbox_full_visibility =
-                    !state.match_state.sandbox_full_visibility;
-                log::info!(
-                    "Fog of war: {}",
-                    if state.match_state.sandbox_full_visibility {
-                        "OFF (full visibility)"
-                    } else {
-                        "ON"
-                    }
-                );
-            }
-        }
-        #[cfg(feature = "debug-tools")]
-        KeyCode::KeyX => {
-            crate::app::debug_tools::toggle_inspector(&mut state.match_state.sim_runtime)
-        }
-        KeyCode::F8 => {
-            report_black_cell_causes(&state.match_state);
-        }
-        KeyCode::KeyJ => {
-            toggle_debug_pause(&mut state.platform.frame_pacer, &mut state.match_state);
-        }
-        KeyCode::Period if state.match_state.paused() => {
-            request_debug_frame_step(&mut state.diag, &state.match_state);
-        }
-        KeyCode::Equal | KeyCode::NumpadAdd | KeyCode::Minus | KeyCode::NumpadSubtract
-            if crate::app::match_runtime::sim_tick::debug_speed_allowed(&state.match_state) =>
-        {
-            let faster = matches!(code, KeyCode::Equal | KeyCode::NumpadAdd);
-            let speed = state.platform.frame_pacer.change_debug_speed(faster);
-            crate::app::input::messages::post_selection_navigation_text(
-                &state.platform,
-                &state.renderer,
-                &state.diag,
-                &state.frontend,
-                &mut state.match_state,
-                &state.persistence,
-                &format!("Debug speed {speed}x"),
-            );
-        }
-        _ => {}
-    }
+    log::info!("Debug pause: {}", if now_paused { "ON" } else { "OFF" });
 }

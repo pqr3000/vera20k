@@ -8,19 +8,20 @@
 use crate::app::shell_route::ShellRoute;
 use winit::keyboard::KeyCode;
 
+use super::buddies::WolBuddies;
 use super::leaf::{self, Pointer};
+use super::lobby::WolLobbyGlobals;
 use super::service::WolServiceRequest;
-use crate::app::App;
 use crate::app::PlatformState;
-use crate::app::audio_runtime::AppAudioRuntime;
-use crate::app::diagnostics::state::DiagnosticsState;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
-use crate::app::process_assets::ProcessAssets;
+use crate::app::frontend::online_owners::WolAccountOwner;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::match_runtime::session::{MatchSession, SessionMode};
+use crate::app::match_runtime::sim_host::SimHost;
 use crate::app::renderer_state::RendererState;
+use crate::app::shell_lan::ChatTargets;
 use crate::app::shell_wol::WolVisit;
-use crate::audio::sfx::SfxPlayer;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::{UiSound, UiSounds};
 use crate::ui::lan_shell::{LanChatLine, append_wrapped};
 use crate::ui::shell::controller::DialogController;
 use crate::ui::shell::descriptor::DialogResourceId;
@@ -28,41 +29,50 @@ use crate::ui::shell::geom::RectPx;
 use crate::ui::shell::modal::{
     WolPageLayout, WolPageReceivedLayout, wol_page_layout, wol_page_received_layout,
 };
-use crate::ui::shell::page::{PageCue, PageEvent};
+use crate::ui::shell::page::PageEvent;
 use crate::ui::wol_chat::{self, WolChatLine};
 use crate::ui::wol_page::*;
 use vera20k_gui::{NodeId, Prop, Value};
-use winit::window::Window;
+
+/// Result of routing a page or find line to the current WOL dialog or chat.
+pub(super) enum PageLineOutcome {
+    /// No open transcript took the line.
+    Ignored,
+    /// A shell page dialog or transcript took the line.
+    Handled,
+    /// In-match: the Entry driver should post this text into the HUD message list.
+    PostInMatch(String),
+}
 
 /// `[0x7EEF2C]`: `0x11E`'s own echo.
 const REPLY_COLOR: u32 = 0xF0F0;
 
-pub(crate) fn page_layout(renderer: &RendererState) -> WolPageLayout {
-    let config = &renderer.gpu.config;
+pub fn page_layout(renderer: &RendererState) -> WolPageLayout {
+    let config = renderer.gpu.config();
     wol_page_layout(config.width as i32, config.height as i32)
 }
 
-pub(crate) fn received_layout(renderer: &RendererState) -> WolPageReceivedLayout {
-    let config = &renderer.gpu.config;
+pub fn received_layout(renderer: &RendererState) -> WolPageReceivedLayout {
+    let config = renderer.gpu.config();
     wol_page_received_layout(config.width as i32, config.height as i32)
 }
 
-pub(crate) fn page_dialog(wol: Option<&WolVisit>) -> Option<&WolPageDialog> {
+pub fn page_dialog(wol: Option<&WolVisit>) -> Option<&WolPageDialog> {
     wol?.page_dialog.as_deref()
 }
 
-pub(crate) fn page_received(wol: Option<&WolVisit>) -> Option<&WolPageReceived> {
+pub fn page_received(wol: Option<&WolVisit>) -> Option<&WolPageReceived> {
     wol?.page_received.as_deref()
 }
 
 /// `0xCF` or `0x11E` takes the input.
-pub(crate) fn open(wol: Option<&WolVisit>) -> bool {
+pub fn open(wol: Option<&WolVisit>) -> bool {
     top(wol).is_some()
 }
 
 /// Android: the dialog whose edits take keys, for `app::input::ime::gui_armed`.
 #[cfg(target_os = "android")]
-pub(crate) fn armed_dialog(wol: Option<&WolVisit>) -> Option<u16> {
+pub fn armed_dialog(wol: Option<&WolVisit>) -> Option<u16> {
     top(wol).map(|dialog| dialog.0)
 }
 
@@ -113,48 +123,47 @@ fn lines(visit: &mut super::WolVisit, dialog: DialogResourceId) -> Option<&mut V
 /// Builds and places `dialog`'s widgets at the popups' retail pixels and
 /// gives its list the rows; the root.
 fn sync(
-    frontend: &mut FrontendState,
+    wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
     renderer: &RendererState,
     dialog: DialogResourceId,
 ) -> Option<NodeId> {
     let (spec, rect_of, list) = widgets(renderer, dialog);
     let root = leaf::place(
-        &mut frontend.shell_controller,
+        dialogs,
         dialog,
         crate::ui::shell::geom::RETAIL_SCALE,
         spec,
         rect_of,
     )?;
-    let rows = frontend
-        .wol
-        .as_mut()
+    let rows = wol
         .and_then(|visit| lines(visit, dialog))
         .map_or(0, |l| l.len());
     let rows = Value::Int(rows as i32);
-    frontend
-        .shell_controller
-        .set_prop(dialog, list, Prop::RowCount, rows);
+    dialogs.set_prop(dialog, list, Prop::RowCount, rows);
     Some(root)
 }
 
 /// A fresh `dialog` over the shell stack, as an overlay: the screens under
 /// it may reset or box their own dialogs (a lobby wait box) and it stays on
 /// top with its widgets until it closes.
-fn push_fresh(frontend: &mut FrontendState, renderer: &RendererState, dialog: DialogResourceId) {
-    let controller = &mut frontend.shell_controller;
+fn push_fresh(
+    wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
+    renderer: &RendererState,
+    dialog: DialogResourceId,
+) {
+    let controller = &mut *dialogs;
     controller.close(dialog);
     controller.push_overlay(dialog);
-    sync(frontend, renderer, dialog);
+    sync(wol, dialogs, renderer, dialog);
 }
 
 /// Closes the overlays of dialogs the visit no longer has (a logout drops
 /// `0x11E`, leaving WOL drops both).
-pub(crate) fn close_stale(frontend: &mut FrontendState) {
-    let (page, received) = (
-        page_dialog(frontend.wol.as_ref()).is_none(),
-        page_received(frontend.wol.as_ref()).is_none(),
-    );
-    let controller = &mut frontend.shell_controller;
+pub fn close_stale(wol: Option<&WolVisit>, dialogs: &mut DialogController) {
+    let (page, received) = (page_dialog(wol).is_none(), page_received(wol).is_none());
+    let controller = dialogs;
     for (gone, dialog) in [(page, PAGE_DIALOG), (received, RECEIVED_DIALOG)] {
         if gone {
             controller.close(dialog);
@@ -164,63 +173,76 @@ pub(crate) fn close_stale(frontend: &mut FrontendState) {
 
 /// Open the lobby or room pager (0x0078BA3E, 0x00790C8D and 0x0079235F).
 /// The player card opens it already addressed to the selected player.
-pub(crate) fn open_page_dialog(
-    frontend: &mut FrontendState,
-    platform: &mut PlatformState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+pub fn open_page_dialog(
+    mut wol: Option<&mut WolVisit>,
+    account: &WolAccountOwner,
+    lobby_globals: &mut WolLobbyGlobals,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    strings: &Strings,
     renderer: &RendererState,
     recipient: Option<&str>,
 ) {
-    if frontend.wol.is_none() {
+    if wol.is_none() {
         return;
     }
-    push_fresh(frontend, renderer, PAGE_DIALOG);
+    push_fresh(wol.as_deref_mut(), dialogs, renderer, PAGE_DIALOG);
     let mut page = WolPageDialog::default();
     let actions = recipient.map_or_else(Vec::new, |name| {
-        page.address(
-            &mut frontend.shell_controller,
-            name,
-            &mut frontend.wol_lobby_globals.page_last_control,
-        )
+        page.address(dialogs, name, lobby_globals.page_last_control_mut())
     });
-    if let Some(visit) = frontend.wol.as_mut() {
+    if let Some(visit) = wol.as_deref_mut() {
         visit.page_dialog = Some(Box::new(page));
     }
     apply(
-        frontend,
-        platform,
-        match_state,
-        process_assets,
+        wol,
+        account,
+        dialogs,
+        window,
+        session,
+        sim_runtime,
+        strings,
         renderer,
         actions,
     );
 }
 
 /// Close the shell pager before returning to the lobby or entering a match.
-pub(crate) fn close_page_dialog(frontend: &mut FrontendState) {
-    if let Some(visit) = frontend.wol.as_mut() {
-        visit.page_dialog = None;
-    }
-    close_stale(frontend);
+pub fn close_page_dialog(wol: Option<&mut WolVisit>, dialogs: &mut DialogController) {
+    let wol_ref = match wol {
+        Some(visit) => {
+            visit.page_dialog = None;
+            Some(&*visit)
+        }
+        None => None,
+    };
+    close_stale(wol_ref, dialogs);
 }
 
-pub(super) fn close_received(frontend: &mut FrontendState) {
-    if let Some(visit) = frontend.wol.as_mut() {
-        visit.page_received = None;
-    }
-    close_stale(frontend);
+pub(super) fn close_received(wol: Option<&mut WolVisit>, dialogs: &mut DialogController) {
+    let wol_ref = match wol {
+        Some(visit) => {
+            visit.page_received = None;
+            Some(&*visit)
+        }
+        None => None,
+    };
+    close_stale(wol_ref, dialogs);
 }
 
 /// The observer gate `0x0078D52A..0x0078D566`: once the local player is
 /// out (Session+0x300, `[0xA8B538]`), a name `_stricmp`-equal to any
 /// connection node's refuses the page. Outside a match there are no nodes.
-fn observer_cannot_page(match_state: &MatchState, name: &str) -> bool {
-    let out = match_state
-        .sim_runtime
+fn observer_cannot_page(
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    name: &str,
+) -> bool {
+    let out = sim_runtime
         .runtime()
         .is_some_and(|runtime| runtime.simulation.local_player_defeated());
-    let session = &match_state.session;
     let nodes: Vec<String> = crate::app::match_runtime::network_match::nodes(session)
         .into_iter()
         .map(|node| crate::app::match_runtime::network_match::participant_name(session, node))
@@ -232,7 +254,8 @@ fn observer_cannot_page(match_state: &MatchState, name: &str) -> bool {
 /// follows the rows when it showed the last one. Returns whether the
 /// dialog took the line.
 fn append_line(
-    frontend: &mut FrontendState,
+    wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
     renderer: &RendererState,
     dialog: DialogResourceId,
     line: LanChatLine,
@@ -240,13 +263,13 @@ fn append_line(
     let (_, rect_of, id) = widgets(renderer, dialog);
     let rect = rect_of(id).unwrap_or_default();
     let font = &renderer.bit_font;
-    let Some(lines) = frontend.wol.as_mut().and_then(|visit| lines(visit, dialog)) else {
+    let Some(lines) = wol.and_then(|visit| lines(visit, dialog)) else {
         return false;
     };
     let dropped = append_wrapped(lines, line, rect.w, |units| {
         font.text_width(&String::from_utf16_lossy(units)) as i32
     });
-    let c = &mut frontend.shell_controller;
+    let c = dialogs;
     if let Some(list) = c.control(dialog, id) {
         // A list placed after its rows came starts at its first row.
         if c.prop(dialog, id, Prop::Top).is_none() {
@@ -259,71 +282,71 @@ fn append_line(
 
 /// `0x005E2790` with `0xCF` current: the line goes to its list `0x5B5`.
 /// Returns whether `0xCF` took it.
-pub(crate) fn append_page_line(
-    frontend: &mut FrontendState,
+pub fn append_page_line(
+    wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
     renderer: &RendererState,
     line: LanChatLine,
 ) -> bool {
-    append_line(frontend, renderer, PAGE_DIALOG, line)
+    append_line(wol, dialogs, renderer, PAGE_DIALOG, line)
 }
 
 /// `0x005E2700` into `0x11E`'s `0x53F`.
 pub(super) fn append_received_line(
-    frontend: &mut FrontendState,
+    wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
     renderer: &RendererState,
     line: LanChatLine,
 ) {
-    append_line(frontend, renderer, RECEIVED_DIALOG, line);
+    append_line(wol, dialogs, renderer, RECEIVED_DIALOG, line);
 }
 
 /// The current window's `0x53F`, else its `0x5B5` (the find sink's tail
 /// `0x007AA5D5`, the page-result sink's failure branch `0x007A9800`):
 /// `0xCF`'s list, `0x11E`'s, or the lobby's or C2/C9's transcript; with
-/// neither, in a match (Session+0x30D8, `0x0069BBE0`), a Grey MessageList
-/// row. Returns false when nothing took the line.
+/// neither, in a match (Session+0x30D8, `0x0069BBE0`), returns
+/// [`PageLineOutcome::PostInMatch`] for the Entry driver to post into the HUD.
 pub(super) fn current_window_line(
-    frontend: &mut FrontendState,
-    platform: &PlatformState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
     renderer: &RendererState,
-    diag: &DiagnosticsState,
-    sfx_player: &mut Option<SfxPlayer>,
-    persistence: &PersistenceState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    session_mode: SessionMode,
     line: LanChatLine,
-) -> bool {
-    if page_dialog(frontend.wol.as_ref()).is_some() {
-        return append_page_line(frontend, renderer, line);
+) -> PageLineOutcome {
+    if page_dialog(targets.wol.as_ref()).is_some() {
+        return if append_page_line(targets.wol.as_mut(), dialogs, renderer, line) {
+            PageLineOutcome::Handled
+        } else {
+            PageLineOutcome::Ignored
+        };
     }
-    if page_received(frontend.wol.as_ref()).is_some() {
-        append_received_line(frontend, renderer, line);
-        return true;
+    if page_received(targets.wol.as_ref()).is_some() {
+        append_received_line(targets.wol.as_mut(), dialogs, renderer, line);
+        return PageLineOutcome::Handled;
     }
-    let Some(in_game) = frontend.wol.as_ref().map(|visit| visit.in_game) else {
-        return false;
+    let Some(in_game) = targets.wol.as_ref().map(|visit| visit.in_game) else {
+        return PageLineOutcome::Ignored;
     };
     if in_game {
-        let text = String::from_utf16_lossy(&line.text);
-        crate::app::input::messages::post_wol_row(
-            platform,
-            renderer,
-            diag,
-            frontend,
-            match_state,
-            process_assets,
-            sfx_player,
-            persistence,
-            &text,
-        );
-        return true;
+        return PageLineOutcome::PostInMatch(String::from_utf16_lossy(&line.text));
     }
-    if frontend.shell_route == ShellRoute::NetworkSetup
-        || App::wol_page_is_lobby(frontend.wol.as_ref())
+    if targets.route == ShellRoute::NetworkSetup
+        || super::wol_page_is_lobby(targets.wol.as_ref())
     {
-        crate::app::shell_lan::append_chat(renderer, frontend, match_state, process_assets, line);
-        return true;
+        crate::app::shell_lan::append_chat(
+            renderer,
+            targets,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            line,
+        );
+        return PageLineOutcome::Handled;
     }
-    false
+    PageLineOutcome::Ignored
 }
 
 /// The page sinks' last resort (`0x007A945A..0x007A94E8`): no dialog in
@@ -334,46 +357,60 @@ pub(super) fn current_window_line(
 /// dialog, its windows hit-testable and repainting on hover; here `0x11E`
 /// takes every input until Back and the page repaints after it.
 pub(super) fn page_received_line(
-    frontend: &mut FrontendState,
-    window: &Window,
+    mut wol: Option<&mut WolVisit>,
+    buddies: &WolBuddies,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
     renderer: &RendererState,
     line: LanChatLine,
 ) {
-    if page_received(frontend.wol.as_ref()).is_none() {
-        open_received(frontend, renderer, false);
+    if page_received(wol.as_deref()).is_none() {
+        open_received(wol.as_deref_mut(), buddies, dialogs, renderer, false);
     }
-    append_received_line(frontend, renderer, line);
-    name_pager(frontend, window);
+    append_received_line(wol.as_deref_mut(), dialogs, renderer, line);
+    name_pager(wol, dialogs, window);
 }
 
 /// `0x116`'s Page (`0x0079EA23..0x0079EA75`): `0x11E` created over the
 /// Buddy List and run modally (`0x007759E0` with the pump `0x0077F900`).
 /// Its list is empty, so its reply-to is the selected buddy.
-pub(crate) fn open_received_modal(
-    frontend: &mut FrontendState,
-    window: &Window,
+pub fn open_received_modal(
+    mut wol: Option<&mut WolVisit>,
+    buddies: &WolBuddies,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
     renderer: &RendererState,
 ) {
-    open_received(frontend, renderer, true);
-    name_pager(frontend, window);
+    open_received(wol.as_deref_mut(), buddies, dialogs, renderer, true);
+    name_pager(wol, dialogs, window);
 }
 
 /// `0x718` names the pager.
-fn name_pager(frontend: &mut FrontendState, window: &Window) {
-    with_received(frontend, |received, c| {
+fn name_pager(
+    wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+) {
+    with_received(wol, dialogs, |received, c| {
         received.reply_to = received.pager_from_list(c)
     });
     window.request_redraw();
 }
 
 /// `0x11E` over the stack, replying by default to `[0xB76E24]`.
-fn open_received(frontend: &mut FrontendState, renderer: &RendererState, modal: bool) {
-    let fallback = frontend.wol_buddies.selected.clone();
-    let Some(visit) = frontend.wol.as_mut() else {
+fn open_received(
+    mut wol: Option<&mut WolVisit>,
+    buddies: &WolBuddies,
+    dialogs: &mut DialogController,
+    renderer: &RendererState,
+    modal: bool,
+) {
+    let fallback = buddies.selected().to_owned();
+    let Some(visit) = wol.as_deref_mut() else {
         return;
     };
     visit.page_received = Some(Box::new(WolPageReceived::new(&fallback, modal)));
-    push_fresh(frontend, renderer, RECEIVED_DIALOG);
+    push_fresh(wol, dialogs, renderer, RECEIVED_DIALOG);
 }
 
 /// The find sink with `0xCF` current (`0x007AA25D`): the status `0x5C8`
@@ -381,8 +418,8 @@ fn open_received(frontend: &mut FrontendState, renderer: &RendererState, modal: 
 /// the result.
 pub(super) fn located(
     mut wol: Option<&mut WolVisit>,
-    window: &Window,
-    process_assets: &ProcessAssets,
+    window: &crate::app::state::PlatformWindow,
+    strings: &Strings,
     result: &Result<crate::ui::wol_lobby::WolChannel, u32>,
 ) -> bool {
     if page_dialog(wol.as_deref()).is_none() {
@@ -393,7 +430,7 @@ pub(super) fn located(
             let text = match channel.lobby_number().filter(|_| channel.kind == 0) {
                 Some(number) => crate::ui::wol_lobby::WolLobbyRow::joined_name(
                     number,
-                    &super::lobby::base_names(wol.as_deref(), process_assets),
+                    &super::lobby::base_names(wol.as_deref(), strings),
                 ),
                 None => channel.name.clone(),
             };
@@ -403,14 +440,14 @@ pub(super) fn located(
         Err(0x0004_0132) => "TXT_FINDPAGE_FIND_DISABLED",
         Err(_) => "TXT_FINDPAGE_NOT_ONLINE",
     };
-    set_status(
-        wol.as_deref_mut(),
-        window,
-        process_assets.csf_label(key, key),
-    )
+    set_status(wol.as_deref_mut(), window, strings.label(key, key))
 }
 
-fn set_status(wol: Option<&mut WolVisit>, window: &Window, text: String) -> bool {
+fn set_status(
+    wol: Option<&mut WolVisit>,
+    window: &crate::app::state::PlatformWindow,
+    text: String,
+) -> bool {
     if let Some(page) = wol.and_then(|visit| visit.page_dialog.as_mut()) {
         page.status = text;
     }
@@ -443,54 +480,62 @@ fn locate(mut wol: Option<&mut WolVisit>, name: String) {
 /// API+0xF8 with the record and text, and `u"[%hs] %s"` (`0x0084B94C`)
 /// with the login nickname `[0xB73E40]`, the echo, into `dialog`'s list.
 fn send_page(
-    frontend: &mut FrontendState,
+    mut wol: Option<&mut WolVisit>,
+    account: &WolAccountOwner,
+    dialogs: &mut DialogController,
     renderer: &RendererState,
     dialog: DialogResourceId,
     name: &str,
     text: Vec<u16>,
     color: u32,
 ) {
-    let mut echo: Vec<u16> = format!("[{}] ", frontend.wol_account.nickname)
+    let mut echo: Vec<u16> = format!("[{}] ", account.nickname())
         .encode_utf16()
         .collect();
     echo.extend_from_slice(&text);
     request(
-        frontend.wol.as_mut(),
+        wol.as_deref_mut(),
         WolChatLine::Page {
             name: name.encode_utf16().collect(),
             text,
         },
     );
-    append_line(
-        frontend,
-        renderer,
-        dialog,
-        LanChatLine { text: echo, color },
-    );
+    append_line(wol, dialogs, renderer, dialog, LanChatLine { text: echo, color });
 }
 
 fn apply(
-    frontend: &mut FrontendState,
-    platform: &mut PlatformState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+    mut wol: Option<&mut WolVisit>,
+    account: &WolAccountOwner,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    strings: &Strings,
     renderer: &RendererState,
     actions: Vec<WolPageAction>,
 ) {
     for action in actions {
         match action {
-            WolPageAction::Locate(name) => locate(frontend.wol.as_mut(), name),
+            WolPageAction::Locate(name) => locate(wol.as_deref_mut(), name),
             WolPageAction::Send { name, text } => {
                 // 0x0078D48F: no WOLAPI object, nothing past the clear.
-                if !frontend.wol.as_ref().is_some_and(|visit| visit.api) {
+                if !wol.as_deref().is_some_and(|visit| visit.api) {
                     continue;
                 }
-                if observer_cannot_page(match_state, &name) {
-                    notice(frontend, renderer, process_assets, "TXT_OBSERVER_CANT_PAGE");
+                if observer_cannot_page(session, sim_runtime, &name) {
+                    notice(
+                        wol.as_deref_mut(),
+                        dialogs,
+                        renderer,
+                        strings,
+                        "TXT_OBSERVER_CANT_PAGE",
+                    );
                     continue;
                 }
                 send_page(
-                    frontend,
+                    wol.as_deref_mut(),
+                    account,
+                    dialogs,
                     renderer,
                     PAGE_DIALOG,
                     &name,
@@ -498,23 +543,27 @@ fn apply(
                     wol_chat::SAY_COLOR,
                 );
             }
-            WolPageAction::Notice(key) => notice(frontend, renderer, process_assets, key),
-            WolPageAction::Close => close_page_dialog(frontend),
+            WolPageAction::Notice(key) => {
+                notice(wol.as_deref_mut(), dialogs, renderer, strings, key)
+            }
+            WolPageAction::Close => close_page_dialog(wol.as_deref_mut(), dialogs),
         }
     }
-    platform.window.request_redraw();
+    window.request_redraw();
 }
 
 /// A white (-1) CSF line through `0x005E2790`.
 fn notice(
-    frontend: &mut FrontendState,
+    wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
     renderer: &RendererState,
-    process_assets: &ProcessAssets,
+    strings: &Strings,
     key: &str,
 ) {
-    let text = process_assets.csf_label(key, key).encode_utf16().collect();
+    let text = strings.label(key, key).encode_utf16().collect();
     append_page_line(
-        frontend,
+        wol,
+        dialogs,
         renderer,
         LanChatLine {
             text,
@@ -524,21 +573,25 @@ fn notice(
 }
 
 fn apply_received(
-    frontend: &mut FrontendState,
-    window: &Window,
+    wol: Option<&mut WolVisit>,
+    account: &WolAccountOwner,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
     renderer: &RendererState,
     action: Option<WolPageReceivedAction>,
 ) {
     match action {
         Some(WolPageReceivedAction::Send { name, text }) => send_page(
-            frontend,
+            wol,
+            account,
+            dialogs,
             renderer,
             RECEIVED_DIALOG,
             &name,
             text,
             REPLY_COLOR,
         ),
-        Some(WolPageReceivedAction::Close) => close_received(frontend),
+        Some(WolPageReceivedAction::Close) => close_received(wol, dialogs),
         None => {}
     }
     window.request_redraw();
@@ -546,86 +599,82 @@ fn apply_received(
 
 /// `0xCF` on its widgets with `[0xB77E8C]`, process global.
 fn with_last<R>(
-    frontend: &mut FrontendState,
+    wol: Option<&mut WolVisit>,
+    lobby_globals: &mut WolLobbyGlobals,
+    dialogs: &mut DialogController,
     f: impl FnOnce(&mut WolPageDialog, &mut DialogController, &mut u16) -> R,
 ) -> Option<R> {
-    let page = frontend.wol.as_mut()?.page_dialog.as_deref_mut()?;
-    Some(f(
-        page,
-        &mut frontend.shell_controller,
-        &mut frontend.wol_lobby_globals.page_last_control,
-    ))
+    let page = wol?.page_dialog.as_deref_mut()?;
+    Some(f(page, dialogs, lobby_globals.page_last_control_mut()))
 }
 
 /// `0x11E` on its widgets.
 fn with_received<R>(
-    frontend: &mut FrontendState,
+    wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
     f: impl FnOnce(&mut WolPageReceived, &mut DialogController) -> R,
 ) -> Option<R> {
-    let received = frontend.wol.as_mut()?.page_received.as_deref_mut()?;
-    Some(f(received, &mut frontend.shell_controller))
+    let received = wol?.page_received.as_deref_mut()?;
+    Some(f(received, dialogs))
 }
 
-pub(crate) fn cursor_moved(
-    frontend: &mut FrontendState,
-    window: &Window,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+pub fn cursor_moved(
+    mut wol: Option<&mut WolVisit>,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    cursor_px: (i32, i32),
     renderer: &RendererState,
-    sfx_player: &mut Option<SfxPlayer>,
+    sounds: &mut UiSounds,
 ) {
-    if let Some(dialog) = top(frontend.wol.as_ref())
-        && sync(frontend, renderer, dialog).is_some()
+    if let Some(dialog) = top(wol.as_deref())
+        && sync(wol.as_deref_mut(), dialogs, renderer, dialog).is_some()
     {
         // The boxes' hit tests leave the status line under them alone.
-        leaf::pointer_quiet(
-            frontend,
-            window,
-            match_state,
-            process_assets,
-            sfx_player,
-            Pointer::Move,
-        );
+        leaf::pointer_quiet(dialogs, window, cursor_px, sounds, Pointer::Move);
     }
 }
 
 /// A press on an edit takes the focus with its notifications; a press on
 /// `0xCF`'s transcript row hands it back; a released button acts. A row of
 /// `0x11E`'s selectable owner-draw list clicks like the lobby's.
-pub(crate) fn mouse(
-    frontend: &mut FrontendState,
-    platform: &mut PlatformState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
+pub fn mouse(
+    mut wol: Option<&mut WolVisit>,
+    account: &WolAccountOwner,
+    lobby_globals: &mut WolLobbyGlobals,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    cursor_px: (i32, i32),
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    strings: &Strings,
     renderer: &RendererState,
-    audio: &mut AppAudioRuntime,
+    sounds: &mut UiSounds,
     pressed: bool,
 ) {
-    let Some(dialog) = top(frontend.wol.as_ref()) else {
+    let Some(dialog) = top(wol.as_deref()) else {
         return;
     };
-    if sync(frontend, renderer, dialog).is_none() {
+    if sync(wol.as_deref_mut(), dialogs, renderer, dialog).is_none() {
         return;
     }
-    let before = leaf::focused(&frontend.shell_controller);
+    let before = leaf::focused(dialogs);
     let events = leaf::pointer_quiet(
-        frontend,
-        &platform.window,
-        match_state,
-        process_assets,
-        &mut audio.sfx_player,
+        dialogs,
+        window,
+        cursor_px,
+        sounds,
         if pressed { Pointer::Down } else { Pointer::Up },
     );
     // Android: a press that lands on one of the page's edits arms the keyboard
     // for this dialog, the tree those edits live in.
     #[cfg(target_os = "android")]
-    if pressed && frontend.shell_controller.gui().pressed_edit() {
+    if pressed && dialogs.gui().pressed_edit() {
         crate::util::android_ime::arm(dialog.0);
         crate::util::android_ime::request_show();
     }
     if dialog == PAGE_DIALOG {
-        let after = leaf::focused(&frontend.shell_controller);
-        let actions = with_last(frontend, |page, c, last| {
+        let after = leaf::focused(dialogs);
+        let actions = with_last(wol.as_deref_mut(), lobby_globals, dialogs, |page, c, last| {
             let mut actions = page.focus_moved(c, before, after, last);
             for event in events {
                 match event {
@@ -639,17 +688,20 @@ pub(crate) fn mouse(
             actions
         });
         apply(
-            frontend,
-            platform,
-            match_state,
-            process_assets,
+            wol,
+            account,
+            dialogs,
+            window,
+            session,
+            sim_runtime,
+            strings,
             renderer,
             actions.unwrap_or_default(),
         );
         return;
     }
     for event in events {
-        let action = with_received(frontend, |received, c| match event {
+        let action = with_received(wol.as_deref_mut(), dialogs, |received, c| match event {
             PageEvent::Selected(RECEIVED_TRANSCRIPT, row) => {
                 received.select(c, row as usize);
                 None
@@ -658,66 +710,80 @@ pub(crate) fn mouse(
             _ => None,
         });
         if matches!(event, PageEvent::Selected(..)) {
-            App::play_page_cue(
-                frontend,
-                match_state,
-                process_assets,
-                &mut audio.sfx_player,
-                PageCue::ListClick,
-            );
+            sounds.push(UiSound::GenericClick);
         }
-        apply_received(frontend, &platform.window, renderer, action.flatten());
+        apply_received(
+            wol.as_deref_mut(),
+            account,
+            dialogs,
+            window,
+            renderer,
+            action.flatten(),
+        );
     }
 }
 
-pub(crate) fn key_press(
-    frontend: &mut FrontendState,
-    platform: &mut PlatformState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
+pub fn key_press(
+    mut wol: Option<&mut WolVisit>,
+    account: &WolAccountOwner,
+    lobby_globals: &mut WolLobbyGlobals,
+    dialogs: &mut DialogController,
+    platform: &PlatformState,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    strings: &Strings,
     renderer: &RendererState,
     code: Option<KeyCode>,
     text: Option<&str>,
 ) {
-    let shift = platform.live_modifiers.shift_key();
+    let shift = platform.modifiers.live().shift_key();
     let event = crate::ui::shell::controller::gui_input(code, shift, text);
-    let (Some(dialog), Some(event)) = (top(frontend.wol.as_ref()), event) else {
+    let (Some(dialog), Some(event)) = (top(wol.as_deref()), event) else {
         return;
     };
-    if sync(frontend, renderer, dialog).is_none() {
+    if sync(wol.as_deref_mut(), dialogs, renderer, dialog).is_none() {
         return;
     }
     if dialog == RECEIVED_DIALOG {
-        let action = with_received(frontend, |received, c| received.input(c, event));
-        return apply_received(frontend, &platform.window, renderer, action.flatten());
+        let action = with_received(wol.as_deref_mut(), dialogs, |received, c| {
+            received.input(c, event)
+        });
+        return apply_received(
+            wol,
+            account,
+            dialogs,
+            &platform.window,
+            renderer,
+            action.flatten(),
+        );
     }
-    let actions = with_last(frontend, |page, c, last| page.input(c, event, last));
+    let actions = with_last(wol.as_deref_mut(), lobby_globals, dialogs, |page, c, last| {
+        page.input(c, event, last)
+    });
     apply(
-        frontend,
-        platform,
-        match_state,
-        process_assets,
+        wol,
+        account,
+        dialogs,
+        &platform.window,
+        session,
+        sim_runtime,
+        strings,
         renderer,
         actions.unwrap_or_default(),
     );
     // 0xCF's focused NewEdit keeps its caret in view: 0x00623880 paints
     // from the first visible unit, at the popup's retail scale.
-    if let Some(node) = leaf::root(&frontend.shell_controller, PAGE_DIALOG)
-        .and(frontend.shell_controller.gui().focus())
-    {
-        leaf::scroll_edit(&mut frontend.shell_controller, &renderer.bit_font, node);
+    if let Some(node) = leaf::root(dialogs, PAGE_DIALOG).and(dialogs.gui().focus()) {
+        leaf::scroll_edit(dialogs, &renderer.bit_font, node);
     }
 }
 
 /// The transcripts' scrollbar repeats.
 pub(super) fn poll_scroll_repeat(
-    frontend: &mut FrontendState,
-    window: &Window,
+    wol: Option<&WolVisit>,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
 ) -> Option<crate::util::time::Instant> {
-    close_stale(frontend);
-    leaf::poll(
-        &mut frontend.shell_controller,
-        window,
-        open(frontend.wol.as_ref()),
-    )
+    close_stale(wol, dialogs);
+    leaf::poll(dialogs, window, open(wol))
 }

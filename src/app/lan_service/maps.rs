@@ -1,27 +1,28 @@
-//! Bounded LAN map/seed/preview delivery over the existing reliable global FIFO.
+//! Bounded LAN map/seed/preview delivery state machine (`Layer::Services`).
 //!
 //! VERA prefetches while setup is editable. Native file/preview requests
 //! (5E7EB0/693B70/DD8A0) consume the same verified result before GO. This is a
 //! VERA transport adaptation; no legacy file-transfer grammar is retained.
 //! Admission belongs to LanService's current SessionScope and MatchSession.
-//! Source decoding, generated W staging and cache installation have one shared
-//! owner with WOL in shell_network_setup::maps and map::source.
+//! Source decoding, generated W staging and cache installation share their
+//! match-protocol invariants with WOL in `match_protocol::maps` and
+//! `map::source`; UI/AppState orchestration lives in `lan_service_driver::maps`.
 
 use crate::util::time::{Duration, Instant};
 use std::net::SocketAddrV4;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 
 use anyhow::{Result, anyhow, ensure};
 
-use crate::app::AppState;
-use crate::app::shell_main_menu::ClientStep;
-use crate::app::shell_network_setup as setup;
-use crate::app::shell_network_setup::maps::{self as shared, GeneratedMapManifest};
-use crate::map::source::{LoadedTransferAsset, TransferMapSource, TransferResource};
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::match_protocol::maps::{self as shared, GeneratedMapManifest};
+use crate::app::match_runtime::session::MatchSession;
+use crate::app::process_assets::ProcessAssets;
+use crate::map::source::{LoadedMapSource, LoadedTransferAsset, TransferMapSource, TransferResource};
 use crate::net::lan_messages::SessionScope;
 
-pub(super) const MAGIC: &[u8; 4] = b"VLMP";
+pub const MAGIC: &[u8; 4] = b"VLMP";
 // 4 magic + kind + epoch16 + options revision8 + identity32 + resource + offset4.
 const HEADER: usize = 66;
 const CHUNK: usize = crate::net::lan_messages::LAN_MESSAGE_LEN - HEADER;
@@ -50,7 +51,7 @@ struct Key {
 
 impl Key {
     fn selected(
-        session: &crate::app::match_runtime::session::MatchSession,
+        session: &MatchSession,
         scope: SessionScope,
         generated: Option<GeneratedMapManifest>,
     ) -> Result<Self> {
@@ -69,7 +70,7 @@ impl Key {
         let metadata = session
             .network_map_metadata()
             .ok_or_else(|| anyhow!("map transfer has no metadata"))?;
-        // `Transfers::selected` checks the manifest against the selection
+        // `Transfers::select` checks the manifest against the selection
         // (`shared::accept_generated_manifest`) before it keeps this key.
         let total = shared::transfer_length(metadata)?;
         let mut assets = vec![Asset {
@@ -88,6 +89,17 @@ impl Key {
                 total: manifest.preview.byte_length,
             });
         }
+        if let Some(rules) = session.room_inis() {
+            ensure!(rules.valid(), "invalid room rules manifest");
+            assets.insert(
+                0,
+                Asset {
+                    resource: TransferResource::Rules,
+                    digest: rules.source_sha256.clone(),
+                    total: rules.byte_length,
+                },
+            );
+        }
         let mut digest = crate::util::sha256::Sha256::new();
         digest.update(&serde_json::to_vec(&(
             file,
@@ -97,6 +109,7 @@ impl Key {
             &metadata.digest,
             metadata.player_capacity,
             &generated,
+            session.room_inis(),
         ))?);
         let identity = digest.finalize();
         Ok(Self {
@@ -119,6 +132,7 @@ fn resource_index(resource: TransferResource) -> usize {
         TransferResource::Map => 0,
         TransferResource::Seed => 1,
         TransferResource::Preview => 2,
+        TransferResource::Rules => 3,
     }
 }
 
@@ -157,6 +171,7 @@ impl Packet<'_> {
             0 => TransferResource::Map,
             1 => TransferResource::Seed,
             2 => TransferResource::Preview,
+            3 => TransferResource::Rules,
             _ => anyhow::bail!("invalid LAN asset resource"),
         };
         ensure!(
@@ -277,7 +292,7 @@ struct SendWindow {
 }
 struct Peer {
     endpoint: SocketAddrV4,
-    next_offsets: [usize; 3],
+    next_offsets: [usize; 4],
     window: Option<SendWindow>,
 }
 
@@ -359,22 +374,51 @@ impl Worker {
     }
 }
 
+/// Higher-layer side effects that `Transfers::step_state` asks the driver to
+/// execute synchronously before resuming.
+pub enum MapPumpAction {
+    /// Show a room notice in the setup dialog (e.g. `"VERA:SyncingHostInis"`).
+    RoomNotice(&'static str),
+    /// Update the guest's map transfer progress bar.
+    Progress(Option<(u32, u32)>),
+    /// Resolve `local_transfer_source(resource)` and pass the result to
+    /// [`Transfers::provide_local_source`].
+    NeedLocalSource { resource: TransferResource },
+    /// Resolve `local_transfer_source(Preview)` and pass the result to
+    /// [`Transfers::provide_host_preview`].
+    NeedHostPreview { bytes: Vec<u8> },
+    /// Install `loaded` through `accept_transfer_asset` and then call
+    /// [`Transfers::advance_after_resource`].
+    AcceptTransferAsset {
+        loaded: LoadedTransferAsset,
+        resource: TransferResource,
+        generated: Option<GeneratedMapManifest>,
+    },
+    /// Every resource is verified. Verify the selected-mode setup agreement,
+    /// call `accept_network_map_source(..., effective)`, and finish with
+    /// [`Transfers::mark_finalized`].
+    Finalize { effective: String },
+}
+
 #[derive(Default)]
 enum Flow {
     #[default]
     Idle,
     Inspect,
+    AwaitingDriver,
     AwaitRead(TransferResource),
     AwaitCache(TransferResource),
     Download(Download),
     AwaitInstall(TransferResource),
+    InstallRules(Vec<u8>),
+    Finalizing,
     Serving,
     Complete,
     Failed,
 }
 
 #[derive(Default)]
-pub(super) struct Transfers {
+pub struct Transfers {
     generation: u64,
     key: Option<Key>,
     resource: usize,
@@ -388,7 +432,7 @@ pub(super) struct Transfers {
 }
 
 impl Transfers {
-    pub(super) fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.key = None;
         self.resource = 0;
@@ -400,19 +444,22 @@ impl Transfers {
         self.peers.clear();
     }
 
-    fn selected(
+    /// Select a new transfer scope/manifest. Returns `Ok(Some(total_bytes))`
+    /// when a guest starts a new transfer and the UI should initialize its
+    /// progress bar to `(0, total_bytes)`.
+    pub fn select(
         &mut self,
-        frontend: &mut crate::app::frontend::state::FrontendState,
-        session: &mut crate::app::match_runtime::session::MatchSession,
+        runtime: &mut MultiplayerShellRuntime,
+        session: &mut MatchSession,
         scope: SessionScope,
         generated: Option<GeneratedMapManifest>,
-    ) -> Result<()> {
+    ) -> Result<Option<u32>> {
         let key = Key::selected(session, scope, generated)?;
         if self.key.as_ref() == Some(&key) {
-            return Ok(());
+            return Ok(None);
         }
         shared::accept_generated_manifest(
-            &mut frontend.multiplayer_shell_runtime,
+            runtime,
             session,
             self.key.as_ref().and_then(|key| key.generated.as_ref()),
             key.generated.as_ref(),
@@ -427,20 +474,39 @@ impl Transfers {
         self.deadline = Some(Instant::now() + TRANSFER_TIMEOUT);
         self.host_bytes.clear();
         self.peers.clear();
-        if !key.host {
-            setup::set_network_map_progress(
-                &mut frontend.network_setup_protocol,
-                session,
-                Some((0, key.assets[0].total as u32)),
-            );
-        }
+        let initial_total = (!key.host).then_some(key.assets[0].total as u32);
         self.key = Some(key);
-        Ok(())
+        Ok(initial_total)
     }
 
-    pub(super) fn current_verified(&self, scope: SessionScope) -> bool {
+    pub fn current_verified(&self, scope: SessionScope) -> bool {
         self.key.as_ref().is_some_and(|key| key.scope == scope)
             && matches!(self.flow, Flow::Serving | Flow::Complete)
+    }
+
+    pub fn has_active_work(&self) -> bool {
+        self.key.is_some() || self.worker.is_some()
+    }
+
+    pub fn scope(&self) -> Option<SessionScope> {
+        self.key.as_ref().map(|key| key.scope)
+    }
+
+    pub fn current_resource_is_rules(&self) -> bool {
+        self.key
+            .as_ref()
+            .and_then(|key| key.assets.get(self.resource))
+            .is_some_and(|asset| asset.resource == TransferResource::Rules)
+    }
+
+    /// Stop the transfer; caller clears map progress and fails GO handoff.
+    pub fn fail(&mut self) {
+        self.flow = Flow::Failed;
+        self.pending_job = None;
+        self.deadline = None;
+        self.worker = None;
+        self.host_bytes.clear();
+        self.peers.clear();
     }
 
     fn queue_job(&mut self, asset: Asset, action: JobAction) -> Result<()> {
@@ -455,176 +521,15 @@ impl Transfers {
         Ok(())
     }
 
-    fn begin_resource(&mut self, state: &mut AppState) -> Result<()> {
-        let key = self.key.as_ref().expect("selected LAN asset");
-        let asset = key.assets[self.resource].clone();
-        let host = key.host;
-        let local = shared::local_transfer_source(
-            state.platform.game_config.as_ref(),
-            &mut state.frontend,
-            &state.match_state.session,
-            &state.process_assets,
-            asset.resource,
-        )?;
-        if let Some(source) = &local {
-            ensure!(
-                source.physical_identity() == Some((asset.total, asset.digest.as_str())),
-                "local LAN asset changed"
-            );
-        }
-        if asset.resource != TransferResource::Preview
-            && let Some(source) = local.clone()
-        {
-            state
-                .match_state
-                .session
-                .accept_verified_network_map_source(source, key.effective.clone())?;
-            if !host {
-                return self.finish_resource(state);
-            }
-        }
-        if host {
-            let assets = state
-                .process_assets
-                .manager()
-                .ok_or_else(|| anyhow!("assets missing"))?;
-            let source = local.ok_or_else(|| anyhow!("host LAN asset is unavailable"))?;
-            let source = crate::map::source::prepare_transfer_map_source(&source, assets)?;
-            self.flow = Flow::AwaitRead(asset.resource);
-            self.queue_job(asset, JobAction::Read(source))?;
-        } else {
-            let directory = state
-                .platform
-                .game_config
-                .as_ref()
-                .ok_or_else(|| anyhow!("settings directory missing"))?
-                .paths
-                .settings_dir()
-                .join("NetworkMaps");
-            self.flow = Flow::AwaitCache(asset.resource);
-            self.queue_job(asset, JobAction::Cached(directory))?;
-        }
-        Ok(())
-    }
-
-    fn finish_resource(&mut self, state: &mut AppState) -> Result<()> {
-        self.resource += 1;
-        let key = self.key.as_ref().expect("selected LAN asset");
-        if self.resource < key.assets.len() {
-            self.flow = Flow::Inspect;
-            self.deadline = Some(Instant::now() + TRANSFER_TIMEOUT);
-            if !key.host {
-                setup::set_network_map_progress(
-                    &mut state.frontend.network_setup_protocol,
-                    &state.match_state.session,
-                    Some((0, key.assets[self.resource].total as u32)),
-                );
-            }
-            return Ok(());
-        }
-        let source = state
-            .match_state
-            .session
-            .network_local_map_source()
-            .cloned()
-            .ok_or_else(|| anyhow!("verified LAN map source missing"))?;
-        // A downloaded seed can change selected-mode/RMG rules. Recompute
-        // through ProcessAssets before K1/Ready acknowledges the host identity.
-        super::verify_setup_agreement(state)?;
-        setup::accept_network_map_source(
-            &state.renderer,
-            &mut state.frontend,
-            &mut state.match_state,
-            &state.process_assets,
-            source,
-            key.effective.clone(),
-        )?;
-        self.deadline = None;
-        self.flow = if key.host {
-            Flow::Serving
-        } else {
-            Flow::Complete
-        };
-        Ok(())
-    }
-
-    fn completion(&mut self, state: &mut AppState, completion: Completion) -> Result<()> {
-        if completion.generation != self.generation || self.key.is_none() {
-            return Ok(());
-        }
-        let resource = completion.resource;
-        let value = completion
-            .result
-            .map_err(|()| anyhow!("LAN asset read or validation failed"))?;
-        match (&self.flow, value) {
-            (Flow::AwaitRead(expected), IoValue::Bytes(bytes)) if *expected == resource => {
-                let key = self.key.as_ref().expect("selected LAN asset");
-                if resource == TransferResource::Preview {
-                    let source = shared::local_transfer_source(
-                        state.platform.game_config.as_ref(),
-                        &mut state.frontend,
-                        &state.match_state.session,
-                        &state.process_assets,
-                        resource,
-                    )?
-                    .ok_or_else(|| anyhow!("generated preview disappeared"))?;
-                    let asset = key.asset(resource).expect("preview manifest");
-                    ensure!(
-                        source.physical_identity() == Some((asset.total, asset.digest.as_str())),
-                        "generated preview changed"
-                    );
-                    state
-                        .match_state
-                        .session
-                        .accept_network_random_map_preview(&key.assets[0].digest, source)?;
-                }
-                self.host_bytes.push((resource, bytes));
-                self.finish_resource(state)?;
-            }
-            (Flow::AwaitCache(expected), IoValue::Cached(Some(loaded)))
-                if *expected == resource =>
-            {
-                shared::accept_transfer_asset(
-                    &state.platform,
-                    &state.renderer,
-                    &mut state.frontend,
-                    &mut state.match_state.session,
-                    &state.process_assets,
-                    loaded,
-                    resource,
-                    self.key.as_ref().and_then(|key| key.generated.as_ref()),
-                )?;
-                self.finish_resource(state)?;
-            }
-            (Flow::AwaitCache(expected), IoValue::Cached(None)) if *expected == resource => {
-                let asset = self
-                    .key
-                    .as_ref()
-                    .expect("selected LAN asset")
-                    .asset(resource)
-                    .expect("selected resource")
-                    .clone();
-                self.flow = Flow::Download(Download::new(asset));
-            }
-            (Flow::AwaitInstall(expected), IoValue::Installed(loaded)) if *expected == resource => {
-                shared::accept_transfer_asset(
-                    &state.platform,
-                    &state.renderer,
-                    &mut state.frontend,
-                    &mut state.match_state.session,
-                    &state.process_assets,
-                    loaded,
-                    resource,
-                    self.key.as_ref().and_then(|key| key.generated.as_ref()),
-                )?;
-                self.finish_resource(state)?;
-            }
-            _ => anyhow::bail!("LAN asset completion differs from current work"),
-        }
-        Ok(())
-    }
-
-    fn pump(&mut self, state: &mut AppState) -> Result<()> {
+    /// Advance one synchronous state transition (deadline check, worker
+    /// completions, in-memory rules install, resource inspection). Call in a
+    /// loop while it returns `Ok(Some(action))`, then call [`Self::flush_worker_job`]
+    /// and [`Self::poll_network`].
+    pub fn step_state(
+        &mut self,
+        session: &mut MatchSession,
+        process_assets: &mut ProcessAssets,
+    ) -> Result<Option<MapPumpAction>> {
         ensure!(
             self.deadline
                 .is_none_or(|deadline| Instant::now() <= deadline),
@@ -635,14 +540,215 @@ impl Transfers {
                 break;
             };
             match worker.responses.try_recv() {
-                Ok(completion) => self.completion(state, completion)?,
+                Ok(completion) => {
+                    if let Some(action) = self.handle_completion(completion)? {
+                        return Ok(Some(action));
+                    }
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("LAN asset worker stopped"),
             }
         }
-        if matches!(self.flow, Flow::Inspect) {
-            self.begin_resource(state)?;
+        if let Flow::InstallRules(bytes) = &mut self.flow {
+            let taken = std::mem::take(bytes);
+            self.flow = Flow::AwaitingDriver;
+            let manifest = session
+                .room_inis()
+                .cloned()
+                .ok_or_else(|| anyhow!("the room rules changed"))?;
+            session.accept_room_inis(std::sync::Arc::new(
+                crate::rules::room_inis::RoomIniPack {
+                    manifest,
+                    bytes: taken.into(),
+                },
+            ))?;
+            process_assets.sync_room_inis(session.room_ini_inputs())?;
+            return Ok(self.advance_after_resource());
         }
+        if matches!(self.flow, Flow::Inspect) {
+            let key = self.key.as_ref().expect("selected LAN asset");
+            let asset = key.assets[self.resource].clone();
+            let host = key.host;
+            if asset.resource == TransferResource::Rules {
+                if session.verified_room_inis().is_none()
+                    && let Ok(local) = process_assets.local_room_pack(session.room_ini_inputs())
+                    && session.room_inis() == Some(&local.manifest)
+                {
+                    session.accept_room_inis(local)?;
+                }
+                if let Some(pack) = session.verified_room_inis() {
+                    if host {
+                        self.host_bytes
+                            .push((TransferResource::Rules, pack.bytes.to_vec()));
+                    }
+                    process_assets.sync_room_inis(session.room_ini_inputs())?;
+                    return Ok(self.advance_after_resource());
+                }
+                ensure!(!host, "the host's room rules changed");
+                self.flow = Flow::Download(Download::new(asset));
+                return Ok(Some(MapPumpAction::RoomNotice("VERA:SyncingHostInis")));
+            }
+            self.flow = Flow::AwaitingDriver;
+            return Ok(Some(MapPumpAction::NeedLocalSource {
+                resource: asset.resource,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn handle_completion(&mut self, completion: Completion) -> Result<Option<MapPumpAction>> {
+        if completion.generation != self.generation || self.key.is_none() {
+            return Ok(None);
+        }
+        let resource = completion.resource;
+        let value = completion
+            .result
+            .map_err(|()| anyhow!("LAN asset read or validation failed"))?;
+        match (&self.flow, value) {
+            (Flow::AwaitRead(expected), IoValue::Bytes(bytes)) if *expected == resource => {
+                if resource == TransferResource::Preview {
+                    self.flow = Flow::AwaitingDriver;
+                    return Ok(Some(MapPumpAction::NeedHostPreview { bytes }));
+                }
+                self.host_bytes.push((resource, bytes));
+                Ok(self.advance_after_resource())
+            }
+            (Flow::AwaitCache(expected), IoValue::Cached(Some(loaded)))
+                if *expected == resource =>
+            {
+                self.flow = Flow::AwaitingDriver;
+                let generated = self.key.as_ref().and_then(|key| key.generated.clone());
+                Ok(Some(MapPumpAction::AcceptTransferAsset {
+                    loaded,
+                    resource,
+                    generated,
+                }))
+            }
+            (Flow::AwaitCache(expected), IoValue::Cached(None)) if *expected == resource => {
+                let asset = self
+                    .key
+                    .as_ref()
+                    .expect("selected LAN asset")
+                    .asset(resource)
+                    .expect("selected resource")
+                    .clone();
+                self.flow = Flow::Download(Download::new(asset));
+                Ok(None)
+            }
+            (Flow::AwaitInstall(expected), IoValue::Installed(loaded)) if *expected == resource => {
+                self.flow = Flow::AwaitingDriver;
+                let generated = self.key.as_ref().and_then(|key| key.generated.clone());
+                Ok(Some(MapPumpAction::AcceptTransferAsset {
+                    loaded,
+                    resource,
+                    generated,
+                }))
+            }
+            _ => anyhow::bail!("LAN asset completion differs from current work"),
+        }
+    }
+
+    /// Answer [`MapPumpAction::NeedLocalSource`].
+    pub fn provide_local_source(
+        &mut self,
+        settings_dir: Option<&Path>,
+        session: &mut MatchSession,
+        process_assets: &ProcessAssets,
+        local: Option<LoadedMapSource>,
+    ) -> Result<Option<MapPumpAction>> {
+        let key = self.key.as_ref().expect("selected LAN asset");
+        let asset = key.assets[self.resource].clone();
+        let host = key.host;
+        let effective = key.effective.clone();
+        if let Some(source) = &local {
+            ensure!(
+                source.physical_identity() == Some((asset.total, asset.digest.as_str())),
+                "local LAN asset changed"
+            );
+        }
+        if asset.resource != TransferResource::Preview
+            && let Some(source) = local.clone()
+        {
+            session.accept_verified_network_map_source(source, effective)?;
+            if !host {
+                return Ok(self.advance_after_resource());
+            }
+        }
+        if host {
+            let assets = process_assets
+                .manager()
+                .ok_or_else(|| anyhow!("assets missing"))?;
+            let source = local.ok_or_else(|| anyhow!("host LAN asset is unavailable"))?;
+            let source = crate::map::source::prepare_transfer_map_source(&source, assets)?;
+            self.flow = Flow::AwaitRead(asset.resource);
+            self.queue_job(asset, JobAction::Read(source))?;
+        } else {
+            let directory = settings_dir
+                .ok_or_else(|| anyhow!("settings directory missing"))?
+                .join("NetworkMaps");
+            self.flow = Flow::AwaitCache(asset.resource);
+            self.queue_job(asset, JobAction::Cached(directory))?;
+        }
+        Ok(None)
+    }
+
+    /// Answer [`MapPumpAction::NeedHostPreview`].
+    pub fn provide_host_preview(
+        &mut self,
+        session: &mut MatchSession,
+        source: Option<LoadedMapSource>,
+        bytes: Vec<u8>,
+    ) -> Result<Option<MapPumpAction>> {
+        let key = self.key.as_ref().expect("selected LAN asset");
+        let source = source.ok_or_else(|| anyhow!("generated preview disappeared"))?;
+        let asset = key
+            .asset(TransferResource::Preview)
+            .expect("preview manifest");
+        ensure!(
+            source.physical_identity() == Some((asset.total, asset.digest.as_str())),
+            "generated preview changed"
+        );
+        let seed_digest = key
+            .asset(TransferResource::Seed)
+            .expect("selected seed")
+            .digest
+            .clone();
+        session.accept_network_random_map_preview(&seed_digest, source)?;
+        self.host_bytes.push((TransferResource::Preview, bytes));
+        Ok(self.advance_after_resource())
+    }
+
+    /// Advance past the completed current resource, returning either a guest
+    /// progress update for the next resource or [`MapPumpAction::Finalize`].
+    pub fn advance_after_resource(&mut self) -> Option<MapPumpAction> {
+        self.resource += 1;
+        let key = self.key.as_ref().expect("selected LAN asset");
+        if self.resource < key.assets.len() {
+            self.flow = Flow::Inspect;
+            self.deadline = Some(Instant::now() + TRANSFER_TIMEOUT);
+            if !key.host {
+                return Some(MapPumpAction::Progress(Some((
+                    0,
+                    key.assets[self.resource].total as u32,
+                ))));
+            }
+            return None;
+        }
+        self.flow = Flow::Finalizing;
+        Some(MapPumpAction::Finalize {
+            effective: key.effective.clone(),
+        })
+    }
+
+    /// Complete [`MapPumpAction::Finalize`] after the driver verified agreement
+    /// and installed the map source into the setup dialog.
+    pub fn mark_finalized(&mut self) {
+        self.deadline = None;
+        let host = self.key.as_ref().is_some_and(|key| key.host);
+        self.flow = if host { Flow::Serving } else { Flow::Complete };
+    }
+
+    pub fn flush_worker_job(&mut self) -> Result<()> {
         if let Some(job) = self.pending_job.take() {
             match self
                 .worker
@@ -656,55 +762,51 @@ impl Transfers {
                 Err(TrySendError::Disconnected(_)) => anyhow::bail!("LAN asset worker stopped"),
             }
         }
+        Ok(())
+    }
+
+    /// Queue one guest download-window request or up to `MAX_PUMP_PACKETS` host
+    /// chunks onto `service`'s setup FIFO.
+    pub fn poll_network(
+        &mut self,
+        service: &mut super::LanService,
+        session: &MatchSession,
+    ) -> Result<()> {
         let Some(key) = self.key.as_ref() else {
             return Ok(());
         };
-        if let Flow::Download(download) = &mut self.flow {
-            if !download.requested {
-                let endpoint = state
-                    .match_state
-                    .lan_service
-                    .as_ref()
-                    .and_then(|service| service.admitted_host.as_ref())
-                    .map(|(_, endpoint)| *endpoint)
-                    .ok_or_else(|| anyhow!("no admitted LAN map host"))?;
-                let packet = Packet::encode(
-                    PacketKind::Request,
-                    key,
-                    download.asset.resource,
-                    download.bytes.len(),
-                    &[],
-                )?;
-                if queue(&mut state.match_state, endpoint, packet)? {
-                    download.requested = true;
-                }
+        if let Flow::Download(download) = &mut self.flow
+            && !download.requested
+        {
+            let endpoint = service
+                .admitted_host()
+                .map(|(_, endpoint)| endpoint)
+                .ok_or_else(|| anyhow!("no admitted LAN map host"))?;
+            let packet = Packet::encode(
+                PacketKind::Request,
+                key,
+                download.asset.resource,
+                download.bytes.len(),
+                &[],
+            )?;
+            if service.queue_setup(std::iter::once((packet, super::direct(endpoint))))? {
+                download.requested = true;
             }
         }
         if key.host {
-            self.pump_host(&mut state.match_state)?;
+            self.pump_host(service, session)?;
         }
         Ok(())
     }
 
-    fn pump_host(
-        &mut self,
-        match_state: &mut crate::app::match_runtime::state::MatchState,
-    ) -> Result<()> {
-        self.peers.retain(|peer| {
-            match_state
-                .session
-                .network_endpoint_source(peer.endpoint)
-                .is_some()
-        });
+    fn pump_host(&mut self, service: &mut super::LanService, session: &MatchSession) -> Result<()> {
+        self.peers
+            .retain(|peer| session.network_endpoint_source(peer.endpoint).is_some());
         if self.peers.is_empty() {
             return Ok(());
         }
         for _ in 0..MAX_PUMP_PACKETS {
-            if match_state
-                .lan_service
-                .as_ref()
-                .is_none_or(|service| service.pending_setup.len() >= MAX_QUEUED_ASSET_PACKETS)
-            {
+            if service.pending_setup_len() >= MAX_QUEUED_ASSET_PACKETS {
                 break;
             }
             let index = self.next_peer % self.peers.len();
@@ -728,7 +830,7 @@ impl Transfers {
                 window.next,
                 &bytes[window.next..end],
             )?;
-            if !queue(match_state, peer.endpoint, packet)? {
+            if !service.queue_setup(std::iter::once((packet, super::direct(peer.endpoint))))? {
                 break;
             }
             window.next = end;
@@ -740,35 +842,40 @@ impl Transfers {
         Ok(())
     }
 
-    fn receive(
+    /// Decode and apply one `VLMP` packet. Returns `Ok(Some((done, total)))`
+    /// when a guest received a chunk and the UI progress bar should update.
+    pub fn receive_packet(
         &mut self,
-        game_config: Option<&crate::util::config::GameConfig>,
-        frontend: &mut crate::app::frontend::state::FrontendState,
-        match_state: &crate::app::match_runtime::state::MatchState,
+        settings_dir: Option<&Path>,
+        current_scope: Option<SessionScope>,
+        admitted_host: Option<SocketAddrV4>,
+        session: &MatchSession,
         source: SocketAddrV4,
-        packet: Packet<'_>,
-    ) -> Result<()> {
+        bytes: &[u8],
+    ) -> Result<Option<(u32, u32)>> {
+        let packet = Packet::decode(bytes)?;
+        if current_scope != Some(packet.scope) {
+            return Ok(None);
+        }
         let Some(key) = &self.key else {
-            return Ok(());
+            return Ok(None);
         };
         if !packet.matches_key(key) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(asset) = key.asset(packet.resource) else {
-            return Ok(());
+            return Ok(None);
         };
         if key.host {
             ensure!(
                 matches!(packet.kind, PacketKind::Request),
                 "guest supplied LAN map bytes"
             );
-            let admitted = match_state
-                .session
+            let admitted = session
                 .network_endpoint_source(source)
                 .ok_or_else(|| anyhow!("LAN asset request is not admitted"))?;
             ensure!(
-                match_state
-                    .session
+                session
                     .network_setup()
                     .is_some_and(|setup| admitted != setup.local_player_index),
                 "local source requested LAN bytes"
@@ -787,7 +894,7 @@ impl Transfers {
                     );
                     self.peers.push(Peer {
                         endpoint: source,
-                        next_offsets: [0; 3],
+                        next_offsets: [0; 4],
                         window: None,
                     });
                     self.peers.last_mut().expect("new LAN asset peer")
@@ -797,10 +904,10 @@ impl Transfers {
                     window.resource == packet.resource && window.base == packet.offset,
                     "LAN asset peer changed its outstanding window"
                 );
-                return Ok(());
+                return Ok(None);
             }
             if packet.offset < peer.next_offsets[resource_index(packet.resource)] {
-                return Ok(());
+                return Ok(None);
             }
             ensure!(
                 packet.offset == peer.next_offsets[resource_index(packet.resource)],
@@ -812,14 +919,10 @@ impl Transfers {
                 next: packet.offset,
                 end: (packet.offset + WINDOW_BYTES).min(asset.total),
             });
-            return Ok(());
+            return Ok(None);
         }
         ensure!(
-            match_state
-                .lan_service
-                .as_ref()
-                .and_then(|service| service.admitted_host.as_ref())
-                .is_some_and(|(_, host)| *host == source),
+            admitted_host == Some(source),
             "LAN asset chunk is not from the admitted host"
         );
         ensure!(
@@ -827,232 +930,36 @@ impl Transfers {
             "host requested guest map bytes"
         );
         let Flow::Download(download) = &mut self.flow else {
-            return Ok(());
+            return Ok(None);
         };
         if download.asset.resource != packet.resource {
-            return Ok(());
+            return Ok(None);
         }
         let complete = download.receive(packet.offset, packet.bytes)?;
-        setup::set_network_map_progress(
-            &mut frontend.network_setup_protocol,
-            &match_state.session,
-            Some((
-                download.completed_bytes() as u32,
-                download.asset.total as u32,
-            )),
-        );
+        let progress = (download.completed_bytes() as u32, download.asset.total as u32);
         if complete {
-            let directory = game_config
-                .ok_or_else(|| anyhow!("settings directory missing"))?
-                .paths
-                .settings_dir()
-                .join("NetworkMaps");
             let Flow::Download(download) =
                 std::mem::replace(&mut self.flow, Flow::AwaitInstall(packet.resource))
             else {
                 unreachable!("download just completed");
             };
-            self.queue_job(
-                download.asset,
-                JobAction::Install(directory, download.bytes),
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Stop the transfer; the returned step fails the GO handoff.
-    fn fail(
-        &mut self,
-        network_setup_protocol: &mut Option<setup::NetworkSetupProtocol>,
-        session: &crate::app::match_runtime::session::MatchSession,
-    ) -> ClientStep {
-        self.flow = Flow::Failed;
-        self.pending_job = None;
-        self.deadline = None;
-        self.worker = None;
-        self.host_bytes.clear();
-        self.peers.clear();
-        setup::set_network_map_progress(network_setup_protocol, session, None);
-        ClientStep::Now(Box::new(setup::fail_go_handoff))
-    }
-}
-
-fn queue(
-    match_state: &mut crate::app::match_runtime::state::MatchState,
-    endpoint: SocketAddrV4,
-    bytes: Vec<u8>,
-) -> Result<bool> {
-    match_state
-        .lan_service
-        .as_mut()
-        .ok_or_else(|| anyhow!("no LAN service"))?
-        .queue_setup(std::iter::once((bytes, super::direct(endpoint))))
-}
-
-pub(super) fn received_options(
-    state: &mut AppState,
-    scope: SessionScope,
-    generated: Option<GeneratedMapManifest>,
-) -> Result<()> {
-    let mut maps = std::mem::take(
-        &mut state
-            .match_state
-            .lan_service
-            .as_mut()
-            .ok_or_else(|| anyhow!("no LAN service"))?
-            .maps,
-    );
-    let result = maps.selected(
-        &mut state.frontend,
-        &mut state.match_state.session,
-        scope,
-        generated,
-    );
-    if result.is_err() {
-        let step = maps.fail(
-            &mut state.frontend.network_setup_protocol,
-            &state.match_state.session,
-        );
-        crate::app::App::apply_step(state, step);
-    }
-    // The step above runs with the whole app state and can close the visit;
-    // the transfer state then ends with the service it belonged to.
-    if let Some(service) = state.match_state.lan_service.as_mut() {
-        service.maps = maps;
-    }
-    result
-}
-
-pub(super) fn clear_campaign_transfer(
-    frontend: &mut crate::app::frontend::state::FrontendState,
-    match_state: &mut crate::app::match_runtime::state::MatchState,
-) {
-    if let Some(service) = &mut match_state.lan_service {
-        service.maps.cancel();
-    }
-    setup::set_network_map_progress(
-        &mut frontend.network_setup_protocol,
-        &match_state.session,
-        None,
-    );
-}
-
-pub(super) fn poll(state: &mut AppState) {
-    if state.match_state.session.campaign_room().is_some() {
-        return;
-    }
-    // A direct spawn's map is the launcher's file; nothing is transferred.
-    if state
-        .match_state
-        .lan_service
-        .as_ref()
-        .is_some_and(|service| service.preadmitted)
-    {
-        return;
-    }
-    let scope = state
-        .match_state
-        .lan_service
-        .as_ref()
-        .and_then(super::LanService::setup_scope);
-    let mut maps = match state.match_state.lan_service.as_mut() {
-        Some(service) => std::mem::take(&mut service.maps),
-        None => return,
-    };
-    let result = (|| -> Result<()> {
-        let Some(scope) = scope.filter(|scope| scope.revision > 0) else {
-            if maps.key.is_some() || maps.worker.is_some() {
-                maps.cancel();
-                setup::set_network_map_progress(
-                    &mut state.frontend.network_setup_protocol,
-                    &state.match_state.session,
-                    None,
-                );
+            if download.asset.resource == TransferResource::Rules {
+                self.flow = Flow::InstallRules(download.bytes);
+            } else {
+                let directory = settings_dir
+                    .ok_or_else(|| anyhow!("settings directory missing"))?
+                    .join("NetworkMaps");
+                self.queue_job(
+                    download.asset,
+                    JobAction::Install(directory, download.bytes),
+                )?;
             }
-            return Ok(());
-        };
-        if state.frontend.network_setup_protocol.is_none()
-            || state.match_state.session.network_setup().is_none()
-        {
-            if maps.key.is_some() || maps.worker.is_some() {
-                maps.cancel();
-                setup::set_network_map_progress(
-                    &mut state.frontend.network_setup_protocol,
-                    &state.match_state.session,
-                    None,
-                );
-            }
-            return Ok(());
         }
-        if state.match_state.session.host()
-            && maps.key.as_ref().is_none_or(|key| key.scope != scope)
-        {
-            let generated = shared::host_generated_manifest(
-                state.platform.game_config.as_ref(),
-                &state.frontend.multiplayer_shell_runtime,
-                &state.match_state.session,
-            )?;
-            maps.selected(
-                &mut state.frontend,
-                &mut state.match_state.session,
-                scope,
-                generated,
-            )?;
-        }
-        if maps.key.as_ref().is_some_and(|key| key.scope != scope) {
-            maps.cancel();
-            setup::set_network_map_progress(
-                &mut state.frontend.network_setup_protocol,
-                &state.match_state.session,
-                None,
-            );
-        }
-        maps.pump(state)
-    })();
-    if let Err(error) = result {
-        log::warn!("LAN map transfer failed: {error:#}");
-        let step = maps.fail(
-            &mut state.frontend.network_setup_protocol,
-            &state.match_state.session,
-        );
-        crate::app::App::apply_step(state, step);
-    }
-    if let Some(service) = state.match_state.lan_service.as_mut() {
-        service.maps = maps;
+        Ok(Some(progress))
     }
 }
 
-pub(super) fn receive(
-    game_config: Option<&crate::util::config::GameConfig>,
-    frontend: &mut crate::app::frontend::state::FrontendState,
-    match_state: &mut crate::app::match_runtime::state::MatchState,
-    source: SocketAddrV4,
-    bytes: &[u8],
-) -> Result<()> {
-    let packet = Packet::decode(bytes)?;
-    let scope = match_state
-        .lan_service
-        .as_ref()
-        .and_then(super::LanService::setup_scope);
-    if scope != Some(packet.scope) {
-        return Ok(());
-    }
-    let mut maps = std::mem::take(
-        &mut match_state
-            .lan_service
-            .as_mut()
-            .ok_or_else(|| anyhow!("no LAN service"))?
-            .maps,
-    );
-    let result = maps.receive(game_config, frontend, match_state, source, packet);
-    // As in `received_options`: a closed visit takes its transfer state along.
-    if let Some(service) = match_state.lan_service.as_mut() {
-        service.maps = maps;
-    }
-    result
-}
-
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_services))]
 mod tests {
     use super::*;
     use crate::net::global::{GlobalDestination, GlobalMessage};
@@ -1120,15 +1027,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn udp_reordered_asset_windows_install_the_exact_generated_seed() {
-        let mut options = crate::map::rmg::RmgOptions::default();
-        options.seed = 1234;
-        options.normalize();
-        let mut bytes = options.to_sed_bytes(false);
-        bytes.extend_from_slice(b"\n;");
-        bytes.extend(std::iter::repeat_n(b'x', WINDOW_BYTES));
-        let key = key(TransferResource::Seed, &bytes);
+    // Send full, reversed windows over the same sockets and packet codec used in a room.
+    fn transfer_over_udp(resource: TransferResource, bytes: &[u8]) -> Vec<u8> {
+        let key = key(resource, bytes);
         let mut download = Download::new(key.assets[0].clone());
         let (mut host, mut guest) = (transport(), transport());
         let mut now = 0;
@@ -1136,14 +1037,7 @@ mod tests {
             (host.primary_addr().unwrap(), guest.primary_addr().unwrap());
         while download.bytes.len() < bytes.len() {
             let offset = download.bytes.len();
-            let request = Packet::encode(
-                PacketKind::Request,
-                &key,
-                TransferResource::Seed,
-                offset,
-                &[],
-            )
-            .unwrap();
+            let request = Packet::encode(PacketKind::Request, &key, resource, offset, &[]).unwrap();
             assert!(guest.global_mut().send(
                 &request,
                 GlobalDestination::direct(host_address),
@@ -1155,6 +1049,7 @@ mod tests {
             let request = Packet::decode(&received.payload).unwrap();
             assert!(request.matches_key(&key));
             assert_eq!(request.offset, offset);
+            assert_eq!(request.resource, resource);
             let end = (offset + WINDOW_BYTES).min(bytes.len());
             let offsets: Vec<_> = (offset..end).step_by(CHUNK).collect();
             for &start in offsets.iter().rev() {
@@ -1162,7 +1057,7 @@ mod tests {
                 let chunk = Packet::encode(
                     PacketKind::Chunk,
                     &key,
-                    TransferResource::Seed,
+                    resource,
                     start,
                     &bytes[start..finish],
                 )
@@ -1178,6 +1073,7 @@ mod tests {
                 let received = receive(&mut host, &mut guest, &mut now);
                 let chunk = Packet::decode(&received.payload).unwrap();
                 assert!(chunk.matches_key(&key));
+                assert_eq!(chunk.resource, resource);
                 download.receive(chunk.offset, chunk.bytes).unwrap();
             }
         }
@@ -1187,18 +1083,42 @@ mod tests {
             service_udp(&mut host, &mut guest, &mut now);
             assert!(Instant::now() < deadline, "LAN asset ACKs did not drain");
         }
+        download.bytes
+    }
+
+    #[test]
+    fn host_inis_survive_reordered_lan_windows_and_verify_in_memory() {
+        let bytes = b"[General]\nGravity=9\n".repeat(WINDOW_BYTES / 9);
+        let received = transfer_over_udp(TransferResource::Rules, &bytes);
+        let manifest = crate::rules::room_inis::RoomIniManifest {
+            source_sha256: crate::util::sha256::sha256_hex(&bytes),
+            byte_length: bytes.len(),
+        };
+        manifest.verify(&received).unwrap();
+    }
+
+    #[test]
+    fn udp_reordered_asset_windows_install_the_exact_generated_seed() {
+        let mut options = crate::map::rmg::RmgOptions::default();
+        options.seed = 1234;
+        options.normalize();
+        let mut bytes = options.to_sed_bytes(false);
+        bytes.extend_from_slice(b"\n;");
+        bytes.extend(std::iter::repeat_n(b'x', WINDOW_BYTES));
+        let received = transfer_over_udp(TransferResource::Seed, &bytes);
+        let digest = crate::util::sha256::sha256_hex(&bytes);
         let directory = crate::map::source::test_support::TestDirectory::new("lan-udp-seed");
         let loaded = crate::map::source::install_received_asset(
             directory.path(),
-            download.bytes,
-            &key.assets[0].digest,
+            received,
+            &digest,
             bytes.len(),
             TransferResource::Seed,
         )
         .unwrap();
         assert_eq!(
             loaded.source.physical_identity(),
-            Some((bytes.len(), key.assets[0].digest.as_str()))
+            Some((bytes.len(), digest.as_str()))
         );
         let crate::map::source::TransferContent::Scenario(ini) = loaded.content else {
             panic!("received seed INI");
@@ -1238,7 +1158,9 @@ mod tests {
         assert!(download.receive(CHUNK, &[5, 5]).unwrap());
         assert_eq!(download.bytes, bytes);
         let mut malformed = encoded;
-        malformed[61] = 3;
-        assert!(Packet::decode(&malformed).is_err());
+        for unknown in [4, u8::MAX] {
+            malformed[61] = unknown;
+            assert!(Packet::decode(&malformed).is_err());
+        }
     }
 }

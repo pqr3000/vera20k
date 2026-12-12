@@ -2,11 +2,7 @@
 //! lookup, the owner-draw button label clip, the software cursor sprite and
 //! one RGB565-presented composition pass.
 
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
 use crate::app::renderer_state::RendererState;
-use crate::app::state::PlatformState;
 use crate::render::batch::{BatchTexture, SpriteInstance};
 use crate::render::shell_surface_present::SurfaceEffects;
 use crate::render::shell_text::ShellTextDraw;
@@ -14,7 +10,7 @@ use crate::ui::shell::geom::RectPx;
 
 /// Native owner-draw button label clip: unpressed `(x, y+1, w-2, h-1)`,
 /// pressed `(x+2, y+5, w-4, h-5)`.
-pub(crate) fn owner_draw_button_label_rect(rect: RectPx, pressed: bool) -> RectPx {
+pub fn owner_draw_button_label_rect(rect: RectPx, pressed: bool) -> RectPx {
     let (dx, dy) = if pressed { (2, 5) } else { (0, 1) };
     RectPx::new(
         rect.x + dx,
@@ -24,117 +20,29 @@ pub(crate) fn owner_draw_button_label_rect(rect: RectPx, pressed: bool) -> RectP
     )
 }
 
-/// The cursor a page draws. A message box over the page draws it above itself
-/// instead ([`top_software_cursor`]).
-pub(crate) fn software_cursor<'a>(
-    platform: &mut PlatformState,
-    renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &'a mut MatchState,
-    persistence: &PersistenceState,
-    depth: f32,
-) -> Option<(&'a BatchTexture, SpriteInstance)> {
-    use crate::app::input::precedence::{ModalPage, modal_page};
-    if modal_page(platform, renderer, frontend, match_state, persistence)
-        == Some(ModalPage::ShellMessageBox)
-    {
-        return None;
-    }
-    top_software_cursor(
-        platform,
-        renderer,
-        frontend,
-        match_state,
-        persistence,
-        depth,
-    )
-}
-
-/// Default software cursor in screen space (camera at the origin): the raw
-/// pointer minus the hotspot, sized to the current animation frame and grown
-/// with a fitted menu's art, drawn from the sequence's frame-0 texture. `None`
-/// without a software cursor.
-pub(crate) fn top_software_cursor<'a>(
-    platform: &mut PlatformState,
-    renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &'a mut MatchState,
-    persistence: &PersistenceState,
-    depth: f32,
-) -> Option<(&'a BatchTexture, SpriteInstance)> {
-    // Outside the client area, or over an inactive window, the system arrow
-    // owns the pointer; mouse.shp would otherwise stay painted next to it.
-    if !platform.owns_pointer() {
-        return None;
-    }
-    let cursor = match_state.match_presentation.software_cursor.as_ref()?;
-    // Shell screens (menu, skirmish setup, score) only ever show the default
-    // arrow, which is a single static frame.
-    let sequence = cursor.get(crate::app::types::CursorId::Default)?;
-    let frame = sequence.frames.get(
-        match_state
-            .input
-            .software_cursor_frame_index(crate::app::types::CursorId::Default, sequence)?,
-    )?;
-    if crate::app::input::hardware_cursor::takes_cursor(
-        platform,
-        renderer,
-        &frontend.screen,
-        &match_state.input,
-        crate::app::types::CursorId::Default,
-        0,
-    ) {
-        return None;
-    }
-    let texture = &sequence.frames.first()?.texture;
-    let scale = crate::app::frontend::shell_layout::menu_cursor_scale(
-        platform,
-        renderer,
-        frontend,
-        match_state,
-        persistence,
-    );
-    Some((
-        texture,
-        SpriteInstance {
-            position: [
-                match_state.input.cursor_x - sequence.hotspot[0] * scale,
-                match_state.input.cursor_y - sequence.hotspot[1] * scale,
-            ],
-            size: [frame.width * scale, frame.height * scale],
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            depth,
-            tint: [1.0, 1.0, 1.0],
-            alpha: 1.0,
-            ..Default::default()
-        },
-    ))
-}
-
 /// Sprites that share one texture.
-pub(crate) struct TexturedDraw<'a> {
-    pub(crate) texture: &'a BatchTexture,
-    pub(crate) instances: Vec<SpriteInstance>,
+pub struct TexturedDraw<'a> {
+    pub texture: &'a BatchTexture,
+    pub instances: Vec<SpriteInstance>,
 }
 
 /// One shell composition: textured sprite batches in order, then clipped
 /// text, then the optional cursor, presented through the RGB565 presenter
 /// with the optional 16-bit surface effects.
 #[derive(Default)]
-pub(crate) struct ShellComposition<'a> {
-    pub(crate) draws: &'a [TexturedDraw<'a>],
-    pub(crate) text: &'a [ShellTextDraw],
-    pub(crate) cursor: Option<(&'a BatchTexture, SpriteInstance)>,
-    pub(crate) effects: Option<SurfaceEffects>,
+pub struct ShellComposition<'a> {
+    pub draws: &'a [TexturedDraw<'a>],
+    pub text: &'a [ShellTextDraw],
+    pub cursor: Option<(&'a BatchTexture, SpriteInstance)>,
+    pub effects: Option<SurfaceEffects>,
     /// `draws` go through VERA's online client's smoothing
     /// ([`crate::render::batch::BatchRenderer::draw_chrome`]).
-    pub(crate) smooth_art: bool,
+    pub smooth_art: bool,
 }
 
 /// Encode `composition` into the shell source surface and present it to
 /// `destination`.
-pub(crate) fn encode_shell_pass(
+pub fn encode_shell_pass(
     renderer: &RendererState,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
@@ -153,7 +61,7 @@ pub(crate) fn encode_shell_pass(
 
 /// Encode `composition` over what the shell source surface already holds and
 /// present the result to `destination`.
-pub(crate) fn encode_shell_pass_over_page(
+pub fn encode_shell_pass_over_page(
     renderer: &RendererState,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
@@ -189,8 +97,8 @@ fn encode_composition(
     let batch = &renderer.batch_renderer;
     batch.update_camera(
         gpu,
-        gpu.config.width as f32,
-        gpu.config.height as f32,
+        gpu.config().width as f32,
+        gpu.config().height as f32,
         0.0,
         0.0,
         1.0,
@@ -220,7 +128,7 @@ fn encode_composition(
             },
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: &renderer.depth_view,
+            view: renderer.depth_target.surface_view(),
             depth_ops: Some(wgpu::Operations {
                 load: wgpu::LoadOp::Clear(1.0),
                 store: wgpu::StoreOp::Store,
@@ -236,25 +144,21 @@ fn encode_composition(
             batch.draw_chrome(&mut pass, draw.texture, buffer, *count, smooth_art);
         }
     }
-    for (draw, buffer) in text.iter().zip(&text_buffers) {
-        let Some((buffer, count)) = buffer.as_ref() else {
-            continue;
-        };
-        pass.set_scissor_rect(
-            draw.scissor.x,
-            draw.scissor.y,
-            draw.scissor.w,
-            draw.scissor.h,
-        );
-        batch.draw_with_buffer_passthrough(&mut pass, renderer.bit_font.atlas(), buffer, *count);
-    }
+    crate::render::shell_text::draw_clipped(
+        &mut pass,
+        batch,
+        renderer.bit_font.atlas(),
+        text,
+        &text_buffers,
+        (gpu.config().width, gpu.config().height),
+    );
     drop(pass);
     let presenter = &renderer.shell_surface_presenter;
     presenter.stage_cursor_free_composition(
         &renderer.retail_screenshot_frame_cache,
-        &gpu.device,
+        gpu.device(),
         encoder,
-        (gpu.config.width, gpu.config.height),
+        (gpu.config().width, gpu.config().height),
     );
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Shell cursor after retained composition"),
@@ -268,7 +172,7 @@ fn encode_composition(
             },
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: &renderer.depth_view,
+            view: renderer.depth_target.surface_view(),
             depth_ops: Some(wgpu::Operations {
                 load: wgpu::LoadOp::Load,
                 store: wgpu::StoreOp::Store,
@@ -285,7 +189,7 @@ fn encode_composition(
     drop(pass);
     match effects {
         Some(effects) => {
-            presenter.encode_present_with_effects(&gpu.queue, encoder, destination, effects)
+            presenter.encode_present_with_effects(gpu.queue(), encoder, destination, effects)
         }
         None => presenter.encode_present(encoder, destination),
     }
@@ -295,7 +199,7 @@ fn encode_composition(
 /// passthrough pipeline at the window's pixel camera, with no shell surface:
 /// the status card and the startup splash, which must draw without the
 /// shell's chrome or the app state.
-pub(crate) fn encode_sprite_pass(
+pub fn encode_sprite_pass(
     gpu: &crate::render::gpu::GpuContext,
     batch: &crate::render::batch::BatchRenderer,
     encoder: &mut wgpu::CommandEncoder,
@@ -303,7 +207,7 @@ pub(crate) fn encode_sprite_pass(
     label: &str,
     draws: &[TexturedDraw<'_>],
 ) {
-    let (width, height) = (gpu.config.width as f32, gpu.config.height as f32);
+    let (width, height) = (gpu.config().width as f32, gpu.config().height as f32);
     let flat = crate::render::batch::DepthAxis::NONE;
     batch.update_camera(gpu, width, height, 0.0, 0.0, 1.0, flat);
     let buffers: Vec<_> = draws
@@ -343,7 +247,7 @@ pub(crate) fn encode_sprite_pass(
     }
 }
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 

@@ -80,13 +80,22 @@ const UNIT_BARS: [UnitBar; 2] = [
 const UNIT_PIP_STEP: i32 = 2;
 /// A building's row walks up the roof's edge.
 const BUILDING_PIP_STEP: (i32, i32) = (-4, 2);
+/// Stock scale-row origins after the class anchor. The Phobos size/offset
+/// switches add their own step and shift; these stay the slot-zero anchors.
+const SCALE_VEHICLE_ORIGIN: (i32, i32) = (-15, 10);
+const SCALE_INFANTRY_ORIGIN: (i32, i32) = (-4, 10);
+const SCALE_BUILDING_ORIGIN: (i32, i32) = (6, -1);
 /// A building's empty pip.
 const BUILDING_EMPTY_FRAME: u32 = 0;
 /// PIPS.SHP's unit health pips. Original RA2's copy (ra2.mix -> conquer.mix)
 /// has them at 15/16/17; YR's (conqmd) inserts an insignia at 15 and shifts
 /// them to 16/17/18. The `-ra2` launch flag says which strip is loaded.
 fn unit_frame(band: HealthBand) -> u32 {
-    let first = if crate::util::ra2_launch::enabled() { 15 } else { 16 };
+    let first = if crate::util::ra2_launch::enabled() {
+        15
+    } else {
+        16
+    };
     first
         + match band {
             HealthBand::Green => 0,
@@ -101,6 +110,14 @@ const fn building_frame(band: HealthBand) -> u32 {
         HealthBand::Yellow => 2,
         HealthBand::Red => 4,
     }
+}
+
+/// How far right of its first pip's middle the middle of a unit bar's full
+/// row of `pips` pips lies. Under wheel zoom the strip keeps its pixels, grown
+/// by whole steps, and puts that middle where the world puts it
+/// (`ui_overlays`).
+pub(crate) fn unit_row_half_width(pips: u32) -> f32 {
+    UNIT_PIP_STEP as f32 * pips.saturating_sub(1) as f32 / 2.0
 }
 
 const BANDS: [HealthBand; 3] = [HealthBand::Green, HealthBand::Yellow, HealthBand::Red];
@@ -187,7 +204,10 @@ const fn mark_bit(mark: Mark) -> u32 {
     4 << mark as u32
 }
 
-const _: () = assert!(mark_bit(Mark::TalkBubble) < SHIELD, "the marks' bits stay clear of the shield's");
+const _: () = assert!(
+    mark_bit(Mark::TalkBubble) < SHIELD,
+    "the marks' bits stay clear of the shield's"
+);
 
 /// PIPBRD frames are told apart from PIPS frames by this bit of the art id.
 const BORDER_ART: u32 = 1 << 16;
@@ -323,9 +343,24 @@ fn templates() -> Vec<(Family, StatusTemplate)> {
     // foundation edge's (+6,-1) (`6F682C`).
     let frames: Vec<ArtId> = (0..MAX_SLOT_ARTS as u32).map(pips).collect();
     for (name, class, start, step) in [
-        ("scale.vehicle", HealthClass::Vehicle, (-15, 10), (4, 0)),
-        ("scale.infantry", HealthClass::Infantry, (-4, 10), (4, 0)),
-        ("scale.building", HealthClass::Building, (6, -1), (4, 2)),
+        (
+            "scale.vehicle",
+            HealthClass::Vehicle,
+            SCALE_VEHICLE_ORIGIN,
+            (4, 0),
+        ),
+        (
+            "scale.infantry",
+            HealthClass::Infantry,
+            SCALE_INFANTRY_ORIGIN,
+            (4, 0),
+        ),
+        (
+            "scale.building",
+            HealthClass::Building,
+            SCALE_BUILDING_ORIGIN,
+            (4, 2),
+        ),
     ] {
         all.push((
             Family::Scale,
@@ -527,25 +562,25 @@ pub(crate) fn bar(
 /// templates lay it out: each pip's frame and point to `out`, in order.
 pub(crate) fn scale_pips(
     class: HealthClass,
-    pips: &[ScalePipDraw],
+    pips: impl IntoIterator<Item = ScalePipDraw>,
     anchor: (f32, f32),
     mut out: impl FnMut(usize, (f32, f32)),
 ) {
-    if pips.is_empty() {
-        return;
+    let origin = match class {
+        HealthClass::Vehicle => SCALE_VEHICLE_ORIGIN,
+        HealthClass::Infantry => SCALE_INFANTRY_ORIGIN,
+        HealthClass::Building => SCALE_BUILDING_ORIGIN,
+    };
+    for pip in pips {
+        if pip.frame >= MAX_SLOT_ARTS {
+            continue;
+        }
+        let x = anchor.0 + (origin.0 + pip.offset[0]) as f32 + pip.slot as f32 * pip.step[0] as f32;
+        let y = anchor.1
+            + (origin.1 + pip.offset[1] + i32::from(pip.lift)) as f32
+            + pip.slot as f32 * pip.step[1] as f32;
+        out(pip.frame, (x, y));
     }
-    SLOTS.with_borrow_mut(|slots| {
-        slots.clear();
-        slots.extend(pips.iter().map(|pip| Slot {
-            index: u16::try_from(pip.slot).unwrap_or(u16::MAX),
-            code: u16::try_from(pip.frame).unwrap_or(u16::MAX),
-            lift: pip.lift,
-        }));
-        let object = view(Some(class), SCALE, &[], slots);
-        painted(&BUILT_IN.scale, &object, |rect, art| {
-            out(art.0 as usize, placed(anchor, rect))
-        });
-    });
 }
 
 /// The `mark` showing `frame` on an object of `class` (none for a mark
@@ -574,7 +609,6 @@ pub(crate) fn mark(
 /// bracket, a unit's lowered by its bracket delta) as the built-in shield
 /// templates lay them out: each pip's frame and point to `out`, in order.
 /// `frames` are the frames the shield type picks for each pip in turn.
-#[cfg(feature = "phobos")]
 pub(crate) fn shield_pips(
     class: HealthClass,
     frames: impl IntoIterator<Item = usize>,
@@ -605,7 +639,6 @@ pub(crate) fn family(family: Mark) -> Option<[i32; 2]> {
 }
 
 /// `instances` moved by a template's `offset`, where it has one.
-#[cfg(feature = "phobos")]
 pub(crate) fn shift_instances<'a>(
     instances: impl IntoIterator<Item = &'a mut crate::render::batch::SpriteInstance>,
     offset: [i32; 2],
@@ -647,7 +680,9 @@ mod tests {
         health: Option<(HealthBand, i32, i32)>,
     ) -> Vec<HealthDraw> {
         let mut out = Vec::new();
-        bar(class, background, health, (100.0, 50.0), |draw| out.push(draw));
+        bar(class, background, health, (100.0, 50.0), |draw| {
+            out.push(draw)
+        });
         out
     }
 
@@ -662,7 +697,11 @@ mod tests {
     #[test]
     fn a_vehicle_bar_is_its_background_then_its_full_pips() {
         assert_eq!(
-            bars(HealthClass::Vehicle, true, Some((HealthBand::Yellow, 3, 17))),
+            bars(
+                HealthClass::Vehicle,
+                true,
+                Some((HealthBand::Yellow, 3, 17))
+            ),
             [
                 draw(true, 0, 101.0, 24.0),
                 draw(false, 17, 85.0, 25.0),
@@ -692,25 +731,56 @@ mod tests {
 
     #[test]
     fn a_scale_row_starts_at_its_class_place_and_keeps_its_lift() {
-        let row = [
-            ScalePipDraw { slot: 0, frame: 1, lift: 0 },
-            ScalePipDraw { slot: 2, frame: 13, lift: -3 },
-        ];
-        let mut out = Vec::new();
-        for class in [HealthClass::Vehicle, HealthClass::Infantry, HealthClass::Building] {
-            scale_pips(class, &row, (0.0, 0.0), |frame, point| out.push((frame, point)));
+        for (class, step) in [
+            (HealthClass::Vehicle, [4, 0]),
+            (HealthClass::Infantry, [4, 0]),
+            (HealthClass::Building, [4, 2]),
+        ] {
+            let row = [
+                ScalePipDraw {
+                    slot: 0,
+                    frame: 1,
+                    lift: 0,
+                    offset: [0, 0],
+                    step,
+                },
+                ScalePipDraw {
+                    slot: 2,
+                    frame: 13,
+                    lift: -3,
+                    offset: [0, 0],
+                    step,
+                },
+            ];
+            let mut out = Vec::new();
+            scale_pips(class, row, (0.0, 0.0), |frame, point| {
+                out.push((frame, point))
+            });
+            assert_eq!(
+                out,
+                match class {
+                    HealthClass::Vehicle => [(1, (-15.0, 10.0)), (13, (-7.0, 7.0)),],
+                    HealthClass::Infantry => [(1, (-4.0, 10.0)), (13, (4.0, 7.0)),],
+                    HealthClass::Building => [(1, (6.0, -1.0)), (13, (14.0, 0.0)),],
+                }
+            );
         }
-        assert_eq!(
-            out,
-            [
-                (1, (-15.0, 10.0)),
-                (13, (-7.0, 7.0)),
-                (1, (-4.0, 10.0)),
-                (13, (4.0, 7.0)),
-                (1, (6.0, -1.0)),
-                (13, (14.0, 0.0)),
-            ]
-        );
+    }
+
+    #[test]
+    fn a_scale_row_uses_its_own_offset_and_step() {
+        let row = [ScalePipDraw {
+            slot: 2,
+            frame: 7,
+            lift: 1,
+            offset: [3, -2],
+            step: [6, 4],
+        }];
+        let mut out = Vec::new();
+        scale_pips(HealthClass::Vehicle, row, (0.0, 0.0), |frame, point| {
+            out.push((frame, point))
+        });
+        assert_eq!(out, [(7, (0.0, 17.0))]);
     }
 
     #[test]
@@ -721,7 +791,11 @@ mod tests {
             }
             assert_eq!(super::mark(mark, None, 14), Some((14, [0, 0])));
             assert_eq!(super::mark(mark, None, 0), Some((0, [0, 0])));
-            assert_eq!(super::mark(mark, None, MAX_SLOT_ARTS), None, "past the table");
+            assert_eq!(
+                super::mark(mark, None, MAX_SLOT_ARTS),
+                None,
+                "past the table"
+            );
         }
         assert_eq!(
             super::mark(Mark::SelfHeal, Some(HealthClass::Vehicle), 0x14),
@@ -744,6 +818,9 @@ mod tests {
         }
         let point = (-0.0f32, 12.5f32);
         let kept = shifted(point, [0, 0]);
-        assert_eq!((kept.0.to_bits(), kept.1.to_bits()), (point.0.to_bits(), point.1.to_bits()));
+        assert_eq!(
+            (kept.0.to_bits(), kept.1.to_bits()),
+            (point.0.to_bits(), point.1.to_bits())
+        );
     }
 }

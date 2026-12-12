@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Local end-to-end driver for multiplayer spawn.ini launches (docs/spawn.md).
+// Local end-to-end driver for multiplayer spawn.ini launches (docs/en/spawn.md).
 //
 //   node tools/spawn/spawn-e2e.mjs relay  --out DIR --ra2 RETAIL [--players 2] [--port 8787]
 //                                         [--relay 127.0.0.1:5000] [--key HEX] [--cors ORIGIN]
 //                                         [--pacing on|off|continuous] (a VO2C certificate; default VO1C)
 //                                         [--gateway ws://localhost:8788] (browser players)
-//                                         [--watchers N] (DIR/w0.. watch as the lowest source; docs/spawn.md "Watching")
+//                                         [--watchers N] (DIR/w0.. watch as the lowest source; docs/en/spawn.md "Watching")
 //                                         [--alone on] (a VO2C certificate the relay orders with one source,
 //                                         OrderingCertificate::ordered_alone; for --players 1 --ai N)
 //   node tools/spawn/spawn-e2e.mjs direct --out DIR --ra2 RETAIL [--players 2] [--base-port 1300]
@@ -19,13 +19,15 @@
 // --gateway ORIGIN names the WebSocket gateway browser players reach the relay by.
 // --mod FOLDER copies that mod folder into every player's Mods and plays it
 // (config.toml `[paths] mod`; browser players import it, browser.mjs).
+// --bots A,B,... copies bot modules into every player's Bots folder and seats
+// them on the computer houses in order ([HouseBots], docs/en/spawn.md "Bot seats").
 //
 // Both write one directory per player (DIR/p0, DIR/p1, ...) holding spawn.ini,
 // the map as spawnmap.ini and a config.toml pointing at RETAIL with settings
 // kept in that directory. `relay` then serves the match API subset the
 // spawned client uses, signing relay grants in the lobby's format
 // (relay_grant.mjs); it is a test mock, never a deployment.
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -34,10 +36,10 @@ import { base64url, relayGrant, watchGrant } from './relay_grant.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 // The rate the lobby signs as `tick_hz` for each selectable GameSpeed, as the
-// game's own test writes it (docs/lobby-protocol.md).
+// game's own test writes it (docs/en/lobby-protocol.md).
 const LAUNCH_HZ = new Map(JSON.parse(readFileSync(join(ROOT, 'tests/fixtures/lobby/game_contract.json'), 'utf8'))
   .game_speeds.map(({ game_speed, tick_hz }) => [game_speed, tick_hz]));
-// docs/lobby-protocol.md: initial and renewed ticket lifetimes.
+// docs/en/lobby-protocol.md: initial and renewed ticket lifetimes.
 const BOOTSTRAP_GRANT_SECONDS = 120;
 const GRANT_SECONDS = 300;
 
@@ -60,11 +62,13 @@ function options(argv) {
   parsed.spectatorSet = new Set(String(parsed.spectators).split(',').filter(Boolean).map(Number));
   parsed.ipList = String(parsed.ips).split(',').filter(Boolean);
   parsed.startList = String(parsed.starts ?? '').split(',').filter(Boolean).map(Number);
+  parsed.botList = String(parsed.bots ?? '').split(',').filter(Boolean).map((file) => resolve(file));
+  if (parsed.botList.length > parsed.ai) throw new Error('--bots names more bots than --ai seats computers');
   return parsed;
 }
 
 // A participant's spawn.ini: SourceIndex s is house Multi1 locally, every
-// other human an [OtherK] in ascending source order (docs/spawn.md).
+// other human an [OtherK] in ascending source order (docs/en/spawn.md).
 function spawnIni(opts, local, extraSettings, otherKeys, relaySection) {
   const name = (source) => `Player${source}`;
   let text = `[Settings]\nName=${name(local)}\nSide=${local % 2}\nColor=${local % 8}\n` +
@@ -73,7 +77,7 @@ function spawnIni(opts, local, extraSettings, otherKeys, relaySection) {
     `${opts.ai ? `AIPlayers=${opts.ai}\n` : ''}${extraSettings}`;
   let other = 0;
   // [IsSpectator] names houses by this file's own numbering: local Multi1,
-  // [OtherK] Multi{K+1} (docs/spawn.md).
+  // [OtherK] Multi{K+1} (docs/en/spawn.md).
   const spectators = [];
   if (opts.spectatorSet.has(local)) spectators.push('Multi1=yes');
   for (let source = 0; source < opts.players; source++) {
@@ -89,12 +93,19 @@ function spawnIni(opts, local, extraSettings, otherKeys, relaySection) {
     const order = [local, ...Array.from({ length: opts.players }, (_, source) => source).filter((source) => source !== local)];
     text += `[SpawnLocations]\n${order.map((source, house) => `Multi${house + 1}=${opts.startList[source] ?? -2}`).join('\n')}\n`;
   }
-  // AI houses follow every human: Multi{PlayerCount+1}.. (docs/spawn.md).
+  // AI houses follow every human: Multi{PlayerCount+1}.. (docs/en/spawn.md).
   if (opts.ai) {
     const keys = Array.from({ length: opts.ai }, (_, index) => `Multi${opts.players + index + 1}`);
     text += `[HouseHandicaps]\n${keys.map((key) => `${key}=1`).join('\n')}\n`;
     text += `[HouseCountries]\n${keys.map((key, index) => `${key}=${(opts.players + index) % 2}`).join('\n')}\n`;
     text += `[HouseColors]\n${keys.map((key, index) => `${key}=${(opts.players + index) % 8}`).join('\n')}\n`;
+    // Bot seats: the first computers, in order, with each file's digest.
+    if (opts.botList.length) {
+      const bots = opts.botList.map((file, index) => [keys[index], file]);
+      text += `[HouseBots]\n${bots.map(([key, file]) => `${key}=${basename(file)}`).join('\n')}\n`;
+      text += `[HouseBotDigests]\n${bots.map(([key, file]) =>
+        `${key}=${createHash('sha256').update(readFileSync(file)).digest('hex')}`).join('\n')}\n`;
+    }
   }
   return text + (relaySection ?? '');
 }
@@ -111,6 +122,10 @@ function playerDirectory(opts, source, ini, prefix = 'p') {
     rmSync(join(directory, 'Mods', name), { recursive: true, force: true });
     cpSync(resolve(opts.mod), join(directory, 'Mods', name), { recursive: true });
     mod = `mod = ${JSON.stringify(name)}\n`;
+  }
+  for (const file of opts.botList) {
+    mkdirSync(join(directory, 'Bots'), { recursive: true });
+    copyFileSync(file, join(directory, 'Bots', basename(file)));
   }
   writeFileSync(join(directory, 'config.toml'),
     `[paths]\nra2_dir = ${JSON.stringify(resolve(opts.ra2))}\nsettings_dir = "."\n${mod}`);
@@ -156,7 +171,7 @@ async function relay(opts) {
     console.log(`wrote ${playerDirectory(opts, user.source, spawnIni(opts, user.source, '', () => '', section))}`);
   }
   // A watcher's file is the lowest source's with a watch ticket and a watch
-  // token, which only renews (docs/spawn.md "Watching").
+  // token, which only renews (docs/en/spawn.md "Watching").
   const watchers = Array.from({ length: opts.watchers }, (_, index) => ({
     index, watcher_id: randomUUID(), token: base64url(randomBytes(32)), renewals: 0,
   }));
@@ -213,7 +228,7 @@ async function relay(opts) {
   }
 
   const server = createServer(async (request, response) => {
-    // A browser page on another origin (docs/spawn.md: ServiceUrl must
+    // A browser page on another origin (docs/en/spawn.md: ServiceUrl must
     // allow the page's origin through CORS).
     const cors = opts.cors ? {
       'access-control-allow-origin': opts.cors,

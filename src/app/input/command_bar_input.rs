@@ -4,13 +4,13 @@
 use super::*;
 use crate::app::PlatformState;
 use crate::app::audio_runtime::AppAudioRuntime;
-use crate::app::diagnostics::state::DiagnosticsState;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::state::MatchPresentationState;
+use crate::app::presentation::world::{PresentationMatch, PresentationMatchMut};
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
+use crate::app::ui_sound::{UiSound, play_ui_sounds};
+use crate::ui::game_screen::GameScreen;
 
 /// Where the command bar's twelve buttons take the pointer, in frame pixels
 /// (none: no button), and the thumb's id.
@@ -34,30 +34,32 @@ pub(crate) struct CommandBarPlaces {
 pub(crate) fn places(
     platform: &PlatformState,
     renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    persistence: &PersistenceState,
+    screen: &GameScreen,
+    match_state: PresentationMatch<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    settings: &RetailOptionsProfile,
 ) -> CommandBarPlaces {
     let layout = crate::app::presentation::sidebar_build::command_bar::layout_and_slots(
         platform,
         renderer,
-        frontend,
+        screen,
         match_state,
-        persistence,
+        rules,
+        settings,
     );
     let closed = match_state
         .match_presentation
-        .sidebar_gadget_state
+        .sidebar().gadgets()
         .command_bar_closed;
     places_for(
         layout.as_ref(),
         closed,
-        crate::app::state::sidebar_frame(
+        crate::app::presentation::sidebar_surface::sidebar_frame(
             platform,
-            persistence,
+            settings,
             renderer,
-            &frontend.screen,
-            &match_state.match_presentation.sidebar_layout_spec,
+            screen,
+            match_state.match_presentation.sidebar_layout_spec(),
         ),
     )
 }
@@ -157,19 +159,25 @@ pub(crate) fn tooltips(places: &CommandBarPlaces) -> Vec<(u16, Rect, &'static st
     tips
 }
 
-/// A command-bar button fired: `id` its result id; false when it is none.
+/// What a command-bar click did: not ours, handled locally (open/close thumb),
+/// or a command-bar slot for the `Layer::Entry` dispatcher to execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommandBarClick {
+    Ignored,
+    Consumed,
+    Dispatch { command: usize, right: bool },
+}
+
+/// A command-bar button fired: `id` its result id.
 pub(super) fn apply(
-    platform: &mut PlatformState,
-    renderer: &mut RendererState,
-    diag: &DiagnosticsState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &mut ProcessAssets,
+    match_state: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &ProcessAssets,
     audio: &mut AppAudioRuntime,
-    persistence: &mut PersistenceState,
     id: u16,
     right: bool,
-) -> bool {
+) -> CommandBarClick {
     if id == 0xF0 || id == 0xF1 {
         let opening = id == 0xF1;
         // Original gamemd.exe:
@@ -182,61 +190,54 @@ pub(super) fn apply(
                 .runtime()
                 .is_some_and(|runtime| runtime.simulation.local_player_defeated())
         {
-            return true;
+            return CommandBarClick::Consumed;
         }
         // 6D0860/6D091A call750920 with Rules+198/+194, even when the
         // existing bar state already matches. Programmatic6D1610/6D1660
         // remain separate soundless paths. Reuse the fixed catalog/player.
-        crate::app::App::play_shell_rules_sound(
-            frontend,
-            match_state,
-            process_assets,
+        let sound = if opening {
+            UiSound::GuiOpen
+        } else {
+            UiSound::GuiClose
+        };
+        play_ui_sounds(
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+            process_assets.audio_catalog(),
             &mut audio.sfx_player,
-            |rules| {
-                if opening {
-                    rules.general.gui_open_sound()
-                } else {
-                    rules.general.gui_close_sound()
-                }
-            },
+            sound.into(),
         );
         match_state
             .match_presentation
-            .sidebar_gadget_state
+            .sidebar_mut().gadgets_mut()
             .command_bar_closed = !opening;
-        return true;
+        return CommandBarClick::Consumed;
     }
     if !(0xD6..0xE1).contains(&id) {
-        return false;
+        return CommandBarClick::Ignored;
     }
     // Original6D0660 routes these IDs by command identity. Existing action
     // owners retain gameplay authority.
-    crate::app::input::dispatch::dispatch_command_bar(
-        platform,
-        renderer,
-        diag,
-        frontend,
-        match_state,
-        process_assets,
-        audio,
-        persistence,
-        (id - 0xD6) as usize,
+    CommandBarClick::Dispatch {
+        command: (id - 0xD6) as usize,
         right,
-    );
-    true
+    }
 }
 
 /// The bar's pushed looks. The PlanningMode button's look (slot 9) is the
 /// PlanMgr owner's mode, written every frame by
 /// `sidebar_gadgets::update_sidebar_gadget_state`.
 pub(super) fn publish(presentation: &mut MatchPresentationState, pressed: [bool; 12]) {
-    let out = &mut presentation.sidebar_gadget_state;
+    let out = presentation.sidebar_mut().gadgets_mut();
     out.command_pressed[..9].copy_from_slice(&pressed[..9]);
     out.command_pressed[10] = pressed[10];
     out.command_thumb_pressed = pressed[11];
 }
 
-#[cfg(all(test, tests_app_input_a_c))]
+#[cfg(all(test, any(tests_app_presentation_chrome, tests_app_presentation)))]
 mod tests {
     use super::*;
     use crate::ui::sidebar::command_bar::CommandBarLayout;

@@ -20,28 +20,26 @@
 
 use vera20k_gui::{Gui, Layer, NodeId, Origin, Prop, Rect, Rgba, Value};
 
-use crate::app::AppState;
-use crate::app::frontend::state::FrontendState;
+use crate::app::PlatformState;
 use crate::app::input::hotkeys::HotkeyCommand;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::state::MatchPresentationState;
-use crate::app::process_assets::ProcessAssets;
+use crate::app::presentation::world::PresentationMatch;
 use crate::app::renderer_state::RendererState;
-use crate::app::state::PlatformState;
+use crate::app::strings::Strings;
+use crate::ui::game_screen::GameScreen;
 use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::BitFont;
 use crate::render::hud_paint::{HudPaint, HudSpace, Material, NodeDraw, Picture};
 use crate::render::retained_hud::{Rest, RetainedHud, rounded};
 use crate::render::sidebar_chrome::SidebarChromeEntry;
 use crate::ui::added_parts::{AddedKind, Holder, TextShows, TextValue};
-use crate::ui::game_screen::GameScreen;
 use crate::ui::match_layout::{MatchLayout, MoneyText};
 use crate::ui::sidebar::{SidebarPart, SidebarTheme};
 
 /// What a layout button's `Command=` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ButtonCommand {
+pub enum ButtonCommand {
     /// A command-bar button, by its place in `COMMAND_NAMES`.
     Bar(usize),
     Hotkey(HotkeyCommand),
@@ -123,10 +121,15 @@ impl StockParts {
 /// The money counter's text when the layout has it show another value
 /// than the credits; `None` for the credits, which the counter formats
 /// itself (an observer's shows the match's time).
-pub(crate) fn money_value_text(match_state: &MatchState) -> Option<String> {
-    match match_state.match_presentation.stock_parts.money.value {
+pub(crate) fn money_value_text(match_state: PresentationMatch<'_>) -> Option<String> {
+    match match_state.match_presentation.sidebar().stock_parts().money.value {
         TextValue::Credits => None,
-        value => Some(value_text(match_state, value)),
+        value => Some(value_text(
+            &match_state.session,
+            &match_state.sim_runtime,
+            &match_state.match_presentation,
+            value,
+        )),
     }
 }
 
@@ -147,6 +150,14 @@ pub(crate) struct Placed {
     /// A button's picture now, when its `Art=` file was found: frame 0, or
     /// frame 1 while the button is held down.
     pub picture: Option<SidebarChromeEntry>,
+    /// The picture sheet `picture` is on, for a picture file a client node
+    /// names (`render::ui_pictures`); `None`: the named pictures' or the
+    /// layout's atlas.
+    pub sheet: Option<u16>,
+    /// `picture` is the button's own picture for its look (a picture
+    /// file's `NAME.hover.png` and the like, `render::ui_pictures`): drawn
+    /// as it is, not dimmed, brightened or darkened.
+    pub own_look: bool,
     /// Whether the button is held down.
     pub pressed: bool,
     /// Whether the pointer is over the button (a client module's or a map
@@ -224,12 +235,14 @@ impl Written<'_> {
 }
 
 /// What a text part shows now.
-pub(crate) fn value_text(match_state: &MatchState, value: TextValue) -> String {
-    let view = crate::app::presentation::sidebar_render::current_sidebar_view(
-        &match_state.match_presentation,
-    );
-    let sim = match_state
-        .sim_runtime
+pub(crate) fn value_text(
+    session: &crate::app::match_runtime::session::MatchSession,
+    sim_runtime: &crate::app::match_runtime::sim_host::SimHost,
+    presentation: &MatchPresentationState,
+    value: TextValue,
+) -> String {
+    let view = crate::app::presentation::sidebar_render::current_sidebar_view(presentation);
+    let sim = sim_runtime
         .presentation()
         .map(|runtime| &runtime.simulation);
     let house = || {
@@ -242,11 +255,7 @@ pub(crate) fn value_text(match_state: &MatchState, value: TextValue) -> String {
         }
         TextValue::Power => view.map_or(0, |view| view.power_produced).to_string(),
         TextValue::Drain => view.map_or(0, |view| view.power_drained).to_string(),
-        TextValue::Name => match_state
-            .session
-            .local_player_name()
-            .unwrap_or_default()
-            .to_owned(),
+        TextValue::Name => session.local_player_name().unwrap_or_default().to_owned(),
         // Fifteen frames to the second, as the timers count.
         TextValue::Time => crate::app::presentation::super_timers::time_text(
             sim.map_or(0, |sim| (sim.session().binary_frame() / 15) as i32),
@@ -259,10 +268,10 @@ pub(crate) fn value_text(match_state: &MatchState, value: TextValue) -> String {
 }
 
 /// A button's label: its word looked up as every label of the game is
-/// ([`ProcessAssets::csf_label`]), so a word the string table lacks shows as
+/// ([`Strings::label`]), so a word the string table lacks shows as
 /// `MISSING:'word'`, and the word itself stands in while no table is loaded.
-fn label_text(process_assets: &ProcessAssets, label: &str) -> String {
-    process_assets.csf_label(label, label)
+fn label_text(strings: &Strings, label: &str) -> String {
+    strings.label(label, label)
 }
 
 /// Every added part of the local side's layout, where this frame shows it,
@@ -270,35 +279,35 @@ fn label_text(process_assets: &ProcessAssets, label: &str) -> String {
 pub(crate) fn placed(
     platform: &PlatformState,
     renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
-    persistence: &PersistenceState,
+    screen: &GameScreen,
+    match_state: PresentationMatch<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
 ) -> Vec<Placed> {
-    let parts = &match_state.match_presentation.added_parts;
+    let parts = match_state.match_presentation.sidebar().added_parts();
     if parts.is_empty() {
         return Vec::new();
     }
     let font = &renderer.bit_font;
-    let side = crate::app::state::sidebar_frame(
+    let side = crate::app::presentation::sidebar_surface::sidebar_frame(
         platform,
-        persistence,
+        settings,
         renderer,
-        &frontend.screen,
-        &match_state.match_presentation.sidebar_layout_spec,
+        screen,
+        match_state.match_presentation.sidebar_layout_spec(),
     )
     .side_area();
     let (x, y, width, height) = crate::app::input::camera::tactical_viewport_px(
         platform,
         renderer,
-        &frontend.screen,
-        &match_state.match_presentation,
-        persistence,
+        screen,
+        match_state.match_presentation.sidebar_layout_spec(),
+        settings,
     );
     let field = [x as i32, y as i32, width as i32, height as i32];
-    let art =
-        crate::app::presentation::sidebar_render::current_sidebar_chrome(frontend, match_state)
-            .map(|atlas| &atlas.layout_art);
+    let art = crate::app::presentation::sidebar_render::current_sidebar_chrome(match_state, rules)
+        .map(|atlas| &atlas.layout_art);
     // Each part's own content and size first, at no place yet.
     let mut placed: Vec<Placed> = parts
         .iter()
@@ -312,7 +321,7 @@ pub(crate) fn placed(
             let written = written.as_ref();
             let label_of = |own: &str| {
                 let label = written.and_then(|w| w.text(Prop::Label)).unwrap_or(own);
-                label_text(process_assets, label)
+                label_text(strings, label)
             };
             // A picture by its name (the module's, else the layout's):
             // frame 0, or frame 1 while held down.
@@ -334,9 +343,14 @@ pub(crate) fn placed(
                 ),
                 AddedKind::Text { shows } => {
                     let text = match (written.and_then(|w| w.text(Prop::Label)), shows) {
-                        (Some(label), _) => label_text(process_assets, label),
-                        (None, TextShows::Value(value)) => value_text(match_state, *value),
-                        (None, TextShows::Label(label)) => label_text(process_assets, label),
+                        (Some(label), _) => label_text(strings, label),
+                        (None, TextShows::Value(value)) => value_text(
+                            &match_state.session,
+                            &match_state.sim_runtime,
+                            &match_state.match_presentation,
+                            *value,
+                        ),
+                        (None, TextShows::Label(label)) => label_text(strings, label),
                     };
                     (text, false, None)
                 }
@@ -352,10 +366,7 @@ pub(crate) fn placed(
                 }
                 AddedKind::List => {
                     if let Some(Value::Items(items)) = written.and_then(|w| w.get(Prop::Items)) {
-                        lines = items
-                            .iter()
-                            .map(|item| label_text(process_assets, item))
-                            .collect();
+                        lines = items.iter().map(|item| label_text(strings, item)).collect();
                     }
                     (String::new(), false, None)
                 }
@@ -391,6 +402,8 @@ pub(crate) fn placed(
                 text,
                 button,
                 picture,
+                sheet: None,
+                own_look: false,
                 pressed,
                 hovered: false,
                 group: matches!(
@@ -471,18 +484,18 @@ pub(crate) fn click_rect(
     renderer: &RendererState,
     screen: &GameScreen,
     presentation: &MatchPresentationState,
-    persistence: &PersistenceState,
+    settings: &RetailOptionsProfile,
     placed: &Placed,
 ) -> [i32; 4] {
     let [x, y, width, height] = placed.rect;
     match placed.holder {
         Holder::Field | Holder::Group(_) => placed.rect,
-        Holder::Side => crate::app::state::sidebar_frame(
+        Holder::Side => crate::app::presentation::sidebar_surface::sidebar_frame(
             platform,
-            persistence,
+            settings,
             renderer,
             screen,
-            &presentation.sidebar_layout_spec,
+            presentation.sidebar_layout_spec(),
         )
         .rect_to_frame_px(crate::ui::sidebar::Rect {
             x: x as f32,
@@ -493,13 +506,14 @@ pub(crate) fn click_rect(
     }
 }
 
-/// Give the command of the layout's button `index`, as its key or its
-/// command-bar button would.
-pub(crate) fn clicked(state: &mut AppState, index: usize, right: bool) {
-    let command = state
-        .match_state
-        .match_presentation
-        .added_parts
+/// The command of the layout's added button `index`, if any.
+pub(crate) fn button_command(
+    presentation: &MatchPresentationState,
+    index: usize,
+) -> Option<ButtonCommand> {
+    presentation
+        .sidebar()
+        .added_parts()
         .get(index)
         .and_then(|part| match &part.kind {
             AddedKind::Button { command, .. } => command.as_deref().and_then(command_named),
@@ -509,35 +523,7 @@ pub(crate) fn clicked(state: &mut AppState, index: usize, right: bool) {
             | AddedKind::List
             | AddedKind::Group { .. }
             | AddedKind::CameoGrid { .. } => None,
-        });
-    if let Some(command) = command {
-        run(state, command, right);
-    }
-}
-
-/// Give `command` as its key or its command-bar button would: an added
-/// button's, or a built-in button's the layout gives another command.
-pub(crate) fn run(state: &mut AppState, command: ButtonCommand, right: bool) {
-    match command {
-        ButtonCommand::Bar(id) => crate::app::input::dispatch::dispatch_command_bar(
-            &mut state.platform,
-            &mut state.renderer,
-            &state.diag,
-            &mut state.frontend,
-            &mut state.match_state,
-            &mut state.process_assets,
-            &mut state.audio,
-            &mut state.persistence,
-            id,
-            right,
-        ),
-        ButtonCommand::Hotkey(command) => crate::app::input::dispatch::handle_hotkey_pressed(
-            state,
-            crate::app::input::hotkeys::HotkeyResolution::Command(command),
-            // The key matters only to the developer chords of an unbound key.
-            winit::keyboard::KeyCode::F24,
-        ),
-    }
+        })
 }
 
 /// The added parts as HUDs: the sidebar's and the battlefield's, which
@@ -667,7 +653,7 @@ impl PartsHud {
             let tint = if part.disabled { grey } else { side };
             if let Some(picture) = part.picture {
                 let looks = part.node && part.button;
-                let shade = if !looks {
+                let shade = if !looks || part.own_look {
                     None
                 } else if part.disabled {
                     Some(PICTURE_DISABLED)
@@ -683,6 +669,7 @@ impl PartsHud {
                         uv_origin: picture.uv_origin,
                         uv_size: picture.uv_size,
                         pixel_size: picture.pixel_size,
+                        sheet: part.sheet,
                     }),
                     tint: shade,
                     ..Default::default()
@@ -879,6 +866,8 @@ mod tests {
             text: "aaaa".to_owned(),
             button,
             picture: None,
+            sheet: None,
+            own_look: false,
             pressed,
             hovered: false,
             group: false,

@@ -123,7 +123,7 @@
 每条 entry 以一个标签字节开头：
 
 ```
-tag u8:  bit0..3  kind（3 BATCH、4 FRAME_END、5 DEPARTURE、9 PAUSE、10 RATE、11 DESYNC，其他值 Malformed）
+tag u8:  bit0..3  kind（3 BATCH、4 FRAME_END、5 DEPARTURE、9 PAUSE、10 RATE、11 DESYNC、13 SPEED，其他值 Malformed）
          bit4..5  帧号编码：0 = 与上一条相同（第一条与 base_frame 相同）；1 = 上一条 + 1；2 = 后跟 varint 增量（上一条 + d，d ≥ 2）；3 保留（Malformed）
          bit6     仅 BATCH：1 = 批次 ID 是"本包内同一来源上一条 BATCH 的 ID + 1"；0 = 后跟 varint 绝对值
          bit7     保留，必须为 0
@@ -139,6 +139,7 @@ tag u8:  bit0..3  kind（3 BATCH、4 FRAME_END、5 DEPARTURE、9 PAUSE、10 RATE
 | PAUSE（9） | `[epoch varint][paused u8][source u8]` |
 | RATE（10） | `[fps u16][source u8]` |
 | DESYNC（11） | `[sample_frame u32][outlier u8][checksum u32][other u8][checksum u32]` |
+| SPEED（13，VERA） | `[fps u16][source u8]`：玩家设定的游戏速度（relay README "Speed"） |
 
 ### 5.3 解码规则（任何一条不满足，整个 PACK 按 Malformed 丢弃）
 
@@ -218,8 +219,8 @@ tag u8:  bit0..3  kind（3 BATCH、4 FRAME_END、5 DEPARTURE、9 PAUSE、10 RATE
 - **分配：** 中继收到合法的 CONFIRM 后，生成一个在本中继上唯一、非零的 32 位随机数作为 session，写在回复 READY 的信封 `session` 字段里交给客户端。
 - **客户端认领 READY：** 客户端在 READY 到达之前还不知道新会话的 ID。它用正在握手的跳的密钥校验 tag；续期过渡期内有新旧两跳，最多试两次密钥，校验通过的那一跳认领这个 session。之后这一跳的所有数据报都带这个 session，双向一致。
 - **查找：** 中继用 `session → Peer` 的哈希表找到这一跳，取出跳密钥、重放窗口、读者链路状态。以前要从票据重新派生，现在只在 HELLO 和 CONFIRM 时派生一次。
-- **续期：** 新票据走一遍 HELLO/CONFIRM，拿到新 session。中继对每个来源只保留一个 `Peer`（同现状），续期 CONFIRM 被接受时，新 session 接管这一跳，旧 session 转为**离开状态**（同下面的"释放"），保留到旧票据过期后再过 `MAX_TICKET_LIFETIME`（300 s），期间只接受 LEAVE 并回 LEAVE_ACK，其他数据报一律丢弃。
-  - 原因：如果客户端在收到新 READY 之前退出，它的 LEAVE 仍从旧 session 发出。旧 session 立即删除的话，这些 LEAVE 都会按未知会话丢弃，玩家只能等静默超时，被记成失联离开。客户端在 READY 到达之前，可能同时持有新旧两跳，按 session（和认领 READY 时的密钥）区分。客户端收到新 READY 后就不再用旧 session，只需留够它重发 LEAVE 的约一分钟；保留到旧票据过期后 300 s 已经足够，频繁续期也不会让会话表越积越多。
+- **续期：** 新票据走一遍 HELLO/CONFIRM，拿到新 session。确认通过后，中继把新 session 挂为**待切换跳**并回复 READY，**旧跳继续保持活跃和推送**，直到客户端在新 session 上发来第一条合法业务数据报（或旧票据到期）才完成切换：此时新跳继承旧跳的链路测量并接管，旧 session 转为**离开状态**（同下面的"释放"），保留到旧票据过期后再过 `MAX_TICKET_LIFETIME`（300 s），期间只接受 LEAVE 并回 LEAVE_ACK，其他数据报一律丢弃。
+  - 原因：如果 READY 在丢包链路上丢失，旧跳不被提前掐断，客户端不会出现 1–3 秒的推送黑洞，重发 CONFIRM 即可复用同一待切换 session 再拿一次 READY；而如果客户端在收到新 READY 之前退出，它的 LEAVE 从旧跳（或切换后从已泊车的旧 session）发出都能正常被接受并回 LEAVE_ACK。客户端收到新 READY 后立即在新 session 上发 UPLINK 触发切换，之后不再用旧 session。
 - **同一票据重复 CONFIRM：** 沿用原来的 session。
 - **换地址（NAT 重绑定）：** 中继收到一个已知 session、MAC 校验通过、**序号被重放窗口接受**、但来源地址不同的数据报，就把这一跳的端点更新为新地址，推送订阅保持不变。重放的旧包不能改端点。
   - **和现状的区别：** 现状遇到新地址时先回 CHALLENGE，走一遍 cookie 握手，并且要重新订阅推送。v3 不做路径验证，直接切换，这样 NAT 重绑定时不中断推送。
@@ -297,6 +298,7 @@ MAC 长度是一个常量 `HOP_TAG_LEN`。改成 8 时格式其他部分不变�
 - ERROR（event 6）：`[6][code u8][expected varint]`。
 - ordering READY（event 0）、PAUSE_STATUS（event 8）里的 u64 字段同样改为 varint。
 - READY_REQUEST、PULL、PAUSE、LEAVE 等请求里的 u64 字段同样改为 varint。
+- VERA 的 SPEED 请求（request 9）`[9][request_id varint][fps u16]` 和 SPEED_STATUS（event 16）`[16][supported u32][active u32][request_id varint][refused u8]` 一开始就用 varint（relay README "Speed"）。
 - 证书（66 / 67 B）和开局协议摘要（32 B）保持定长。
 
 ---

@@ -7,19 +7,21 @@ oracle families index their own fixtures and producers.
 
 | Job | Owner / entry point |
 | --- | --- |
-| Build the optional browser client and minimal preview page | [Wasm guide](../docs/wasm.md), `python3 tools/wasm/build.py` |
+| Build the optional browser client and minimal preview page | [Wasm guide](../docs/en/wasm.md), `python3 tools/wasm/build.py` |
 | Observe match data or explicitly enable offline trainer/event tools | [Telemetry dashboard and debug build](telemetry-dashboard/README.md) |
 | Give a new worktree its ignored `ini/` and `config.toml`, or a clone its `config.toml`; report what the game, retail tests and oracles still need | `python -m tools.prepare_checkout` |
 | Run all Python tool and source-skill tests | `python -m tools.run_tests` (below) |
+| Plan the fast PR CI gate's Rust, Python and diff-scoped test groups | `.github/workflows/pr-fast.yml`, `python -m tools.pr_fast_plan` |
 | Play a client built on the relay protocol crate of every build the lobby admits against a relay change (CI only) | `.github/workflows/relay-compat.yml`, `tools/relay_compat.py` |
 | Play a launcher's (`-SPAWN`) match on loopback: direct, through a local relay with a stand-in lobby, or with browser players | [spawn runs](spawn/README.md), `tools/spawn/run.sh` |
 | Inspect process audio definitions, sample sources and retention evidence | [Process audio catalog owner](audio_catalog_owner.md), `asset sound` |
 | Wait for builds; test, check, lint or build the current checkout; preserve A/B binaries | `python -m tools.cargo_run` (below) |
 | Avoid shell traps that make a failed run look clean | [shell pitfalls](#shell-pitfalls) |
-| Compile and test one optional capability (`phobos`, `npbug`, diagnostic builds), or all of them | [capabilities](../docs/capabilities.md), `python -m tools.capability_tests` |
-| Run a committed test map headless or interactive, by scenario name | [capabilities](../docs/capabilities.md#test-maps), `python -m tools.run_test_map` |
+| Compile and test one optional capability (`phobos`, diagnostic builds), or all of them | [capabilities](../docs/en/capabilities.md), `python -m tools.capability_tests` |
+| Run a committed test map headless or interactive, by scenario name | [capabilities](../docs/en/capabilities.md#test-maps), `python -m tools.run_test_map` |
 | Generate a large map, such as 500×500 with 30 starts | `python -m tools.scale_map large500.map --size 500 --starts 30` |
-| Time the 20,000-unit, 30-house battle: the simulation tick and the client frame, on the shipping profile | [the scale benchmark](../docs/scale-benchmark.md), `python -m tools.scale_bench` |
+| Time the 20,000-unit, 30-house battle: the simulation tick and the client frame, on the shipping profile | [the scale benchmark](../docs/en/scale-benchmark.md), `python -m tools.scale_bench` |
+| Rebuild the docs Atlas index, search index and per-document content packs to preview them locally; the [docs site workflow](../.github/workflows/docs-pages.yml) builds and publishes them, and they are not committed | `python -m tools.build_docs_atlas` |
 | Find a built or preserved host executable for shell use | `python -m tools.cargo_run --resolve asset --profile release` (below) |
 | Run retail corpus checks or export a decoder-baseline candidate | [retail corpus](retail_corpus.md) |
 | Check hermetic gameplay fixtures against production-selected retail sources | [retail fixture contracts](retail_fixture_contracts.md), ordinary library tests with `RA2_DIR` |
@@ -27,6 +29,9 @@ oracle families index their own fixtures and producers.
 | Inspect exact retail INI values through production sources and readers | [INI lookup](ini_lookup.md), `asset ini-get` |
 | Select media archives without ambient argument parsing | [media policy](media_policy.md) |
 | Inspect/extract/render assets | [asset browser](asset_browser/README.md), `asset` binary |
+| Convert a game folder's Bink movies to AV1 WebM replacements in rebuilt movie archives | [WebM movies](../docs/en/webm-movies.md), `python3 -m tools.movies_webm --game-dir <game> --out <dir>` |
+| Convert an HD art pack's PNG pictures to WebP twins a viewer cannot tell apart at 1:1 | [HD art](../docs/en/hd-art.md#install-an-hd-art-pack), `python3 -m tools.webp_twins <pack> <out>` |
+| Make a smaller copy of a game folder whose sounds, music and taunts are Opus (docs/en/opus-audio.md) | `python3 -m tools.opus_pack --asset <asset> --src <game> --out <new>`; `asset mix-rebuild`, `asset audio-export` |
 | Convert RA3's end-game art into `[EndGameScreens]` pictures: banners unclipped, score pages filled | `python -m tools.end_game_cards --sources <dir> --out <dir>` |
 | Reproduce FireAt-tail launch goldens | [projectile fixture family](projectile_oracle/README.md) |
 | Reproduce native projectile launch, timer, collision and arc-domain goldens | [projectile comparisons](projectile_oracle/README.md); shared [slope initializer](native_slope.py) |
@@ -95,7 +100,7 @@ Library tests that need the retail install, take minutes or need a device are
 `run` is their routine run. Before any build it requires `RA2_DIR` to be the game
 folder (with `ra2md.mix` and `gamemd.exe`) and `ini/rulesmd.ini` to exist, the
 checks `prepare_checkout` reports; a missing one exits 2. It then lists the
-ignored tests of both crates through `cargo_run` (`--lib`), keeps the selected
+ignored tests of every crate with test groups through `cargo_run` (`--lib`), keeps the selected
 ones and runs them with `--ignored --exact`, `VERA20K_REQUIRE_RETAIL_INI=1` and
 `VERA20K_REQUIRE_RETAIL_ASSETS=1`, so a fixture without its input fails instead
 of printing `SKIPPED` and passing. The closing summary names each selected test
@@ -115,6 +120,15 @@ wins, and `list --all` shows where every test landed:
 | `manual` | manual timing, a census, a benchmark or a local export | no |
 | `run` | starts with `slow;` or `physical`, or with `requires`/`needs` and names the retail install, archives or stock data | yes |
 | `other` | anything else, such as a recorded failure | no |
+
+A slow test that passes without the retail data, by checking only what needs none
+or by printing `SKIPPED`, is ignored as `slow; CI runs it`: CI ran it before it
+left ordinary runs and still does. The library test job (`.github/workflows/test.yml`)
+runs `python -m tools.retail_tests ci` after `cargo test --workspace --lib`; it
+runs that build's two library test executables with `--ignored --exact` on those
+tests alone, without the retail-requirement variables, and reports like `run`.
+It refuses to start outside GitHub Actions, since it runs Cargo directly; `run`
+takes these tests locally with the rest of the `run` class.
 
 An ignore reason must therefore name every input beyond `RA2_DIR` and `ini/`.
 Coverage stops there: the excluded classes stay manual, tests this platform
@@ -145,9 +159,10 @@ python -m tools.cargo_run -- build --locked --release --no-default-features --bi
 A test run that names one part of one crate compiles only that part's tests:
 
 ```sh
-python -m tools.cargo_run -- test -p vera20k-core --lib sim::combat::gattling
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib sim::combat::gattling
+python -m tools.cargo_run -- test -p vera20k-sim-runtime --lib air_motion_matches_original_queries_independently_of_orders_and_restore
 python -m tools.cargo_run -- test -p vera20k --lib app::input::camera::
-python -m tools.cargo_run --all-tests -- test -p vera20k-core --lib sim::combat::gattling
+python -m tools.cargo_run --all-tests -- test -p vera20k-sim-runtime --lib sim::combat::gattling
 python -m tools.group_tests list
 python -m tools.group_tests check
 python -m tools.group_tests tag
@@ -157,20 +172,45 @@ python -m tools.group_tests lend sim::deploy_tests sim-movement
 Each crate's test modules belong to groups. A group is a `tests-<group>` feature
 and, under `[package.metadata.test-groups]` in the crate's Cargo.toml
 (`src/Cargo.toml` for the engine), the module path prefixes it owns; the longest
-prefix that starts a module's path owns it. A test module is declared
+prefix that starts a module's path owns it. The tools find the crates from the
+workspace: every member whose manifest has that table, the client last. A group
+listed under `[package.metadata.test-groups-follow]` holds tests of another crate's
+code (core's `rules-in-core` and `map-in-core`, the rules' and maps' tests that need
+the engine), and the fast PR gate runs it whenever a listed leader matches (a crate
+name matches any group of that crate, or `package:group` matches that specific group). A
+test module is declared
 `#[cfg(all(test, tests_<group>))]`. The crate's build script
 (`src/test_group_cfgs.rs`) switches every group on, so `cargo test`, a
 `--workspace` run, the Test workflow and the Release test job compile and run
 every test as before. Only the `test-focus` feature narrows a build, to the groups
 whose features are on.
 
-The runner adds those features itself. When a test run names one crate with `-p`
-and every filter is a module path from the crate root (`sim::combat::`, not
-`gattling_`) that falls inside one or two groups, it builds with `test-focus` and
-those groups and prints `Test groups: sim-combat-d-z of vera20k-core`. Every other
-test run compiles every test: no filter, a bare test name, a filter that spans
-three or more groups, `--workspace`, or `--all-tests` before `--`. A test run in
-which no test matched exits 101, focused or not, so a mistyped filter cannot pass.
+For one package selected with `-p`, use filters starting with the complete
+module root, such as `sim::movement::`. The runner reads the manifest and
+selects at most two independent groups. A parent Cargo feature can include
+a smaller group. For example, movement includes the motion queries, driving,
+jumpjet and locomotor tests. Editing one of these modules still runs the
+broader movement checks in the fast PR plan. A whole-crate selection reuses
+the ordinary test executable and incremental cache.
+
+A single short name on a default-feature `--lib` run can also select a group.
+The runner checks for a unique literal occurrence in Rust source, including
+untracked files, and requires a direct test declaration. It checks again
+after waiting for a compile slot. A module named via `#[path]` can carry
+its own group declaration. An unresolved path alias, explicit output format
+or target runner in the environment disables short-name inference. If a
+custom runner bypasses the recorder and the result of an inferred run is
+unknown, the command fails with a diagnostic instead of repeating a test
+that may have run. Libtest gets the original filter. If the inferred
+group has no match, the runner retries with the full crate compiled. For
+`--exact`, use the complete test path.
+
+Ambiguous names, partial short names, mixed short and qualified filters,
+more than two independent groups, `--workspace` and `--all-tests` before
+`--` keep full compilation. In particular, a name beginning with
+`simulation_` cannot select a group just because it starts with `sim`.
+A run with no matching tests exits 101. The module ownership audit still
+runs alongside Cargo.
 
 Measured on the same one-value edit with the same command, with every test
 compiled and with one group (November 2026, Cargo time):
@@ -183,8 +223,8 @@ compiled and with one group (November 2026, Cargo time):
 With no test at all the engine crate rebuilds in about 8 s and the client crate in
 about 10 s, and a group adds roughly 0.05 s per 1,000 test lines it compiles: the
 client crate cannot go far below half, and an engine group should stay under about
-65,000 compiled lines. Each group, and each pair of groups a run names, is its
-own build of the crate's tests. Its first build compiles them from nothing, and it
+65,000 compiled lines. Each distinct selection that narrows the
+crate's tests has its own build. Its first build compiles them from nothing, and it
 keeps its own incremental cache (0.5 to 1.3 GiB) and test executable (0.13 to
 0.18 GiB); the build of every test keeps 2.6 GiB and 0.3 GiB for the engine. The
 cache retention below treats them like any other build: its budgets and the
@@ -195,7 +235,9 @@ Test code that more than one group uses:
 
 - A test module that code outside the groups uses (a `#[cfg(test)]` function or
   impl in production files) is marked `#[cfg(test)] // shared by test groups` and
-  compiles in every test build.
+  compiles in every test build. Keep shared helpers available and put the
+  owning cfg (for example `#[cfg(tests_sim_world_c_o)]`) on the test
+  functions or private test submodules in that file.
 - A test module another group's tests use lists that group after its own:
   `#[cfg(all(test, any(tests_sim_h_o, tests_sim_movement)))]`.
   `python -m tools.group_tests lend <test module path> <group>` writes it, and
@@ -210,7 +252,8 @@ names to repair the group.
 A new `#[cfg(test)] mod tests` works without a group: it compiles in every test
 build. `python -m tools.group_tests tag` writes each test module's group, `check`
 lists the modules that are out of step, and a focused run prints the first of
-them. To add or split a group, edit the table and the features in the crate's
+them once Cargo finishes (it checks while Cargo builds; the check only advises).
+To add or split a group, edit the table and the features in the crate's
 Cargo.toml, then run `tag` and build the new groups once.
 
 ## Cargo ownership and labeled builds
@@ -230,10 +273,10 @@ incrementally, so a play-test, capture or other run after an edit rebuilds in a 
 time. Keep timing and performance numbers on `--release`. The runner records, labels and
 resolves `fast` host executables as it does `release` and `debug` ones.
 
-A timing run needs the same quiet: `tools.scale_bench` takes the shared lock
-for each timed run (`cargo_run.build_lock`), so a cooperating build waits for
-it as it would for another build, and the run starts only once no Cargo or
-rustc is running.
+`tools.scale_bench` takes the repository lock exclusively for every timed
+run. It waits for both Cargo and rustc to leave the machine and for tests
+started by this runner to finish. Waiting for exclusivity blocks new
+admissions once the benchmark holds the queue lock.
 
 `--wait-seconds 60` bounds the wait (default one hour). Ctrl-C interrupts the
 runner. It does not kill other owners. Failed commands retain their exit code,
@@ -241,21 +284,41 @@ produce no label and leave compiler diagnostics visible. Source edits during a
 run fail validation even if Cargo succeeds: labelled builds compare file
 contents, other runs compare sizes and timestamps.
 
-One kernel lock in the shared Git directory serializes cooperating worktrees.
-The runner also waits for any observed `cargo` or `rustc` process on this host.
-Unwrapped Cargo can still start after that observation: all sessions must use the
-runner to eliminate the check/start race. This coordinates one repository's
-worktrees; independent repository clones do not share the lock.
+The repository lock covers all worktrees sharing a Git directory. On POSIX
+hosts two unlabelled native builds can overlap in different worktrees.
 
-`cargo test` holds that lock only while Cargo compiles. Cargo hands each test
-executable to a recorder, and the runner starts them after releasing the lock, with
-the arguments, environment and working directory Cargo gave them. They run at the
-same time (the client suite fills the cores the core suite leaves idle near its
-end); the first streams its output and each later one prints when those before it
-end. Every executable runs to its end, and any failure exits 101. A
-second lock per checkout stays held until the tests finish, so another run from the
-same checkout waits instead of relinking a running test. A runner configured for the
-host target in Cargo configuration takes precedence; the tests then run under the lock.
+- The first build keeps its usual worker count. A focused library test or a
+  single-package `check --lib` can join a debug build, check, Clippy run,
+  test or a `build --profile fast --bin vera20k`. The joining job uses at
+  most two Cargo workers.
+- The fast game can also join a focused test or single-package library
+  check if it has already been built in that checkout. It uses at most
+  four workers. Two fast builds cannot overlap.
+- The joining profile must already have Cargo fingerprints. Both jobs must
+  use the same cache root and policy. Admission requires free space above
+  the reserve equal to the retention headroom, capped at 2 GiB when both
+  profiles are warm. The runner reports the worker limit when it shares.
+- When either job finishes, a waiting warm job can take the open slot
+  under the same checks and worker limits. A surviving second job must
+  hold a live ownership lock for this handoff. Older runners without it
+  finish before another pair can start.
+- Set `VERA20K_SERIAL_CARGO=1` for exclusive compilation. Explicit Cargo job
+  counts, target overrides, other profiles, labels, maintenance, Windows
+  and older runners retain exclusive compilation.
+
+The runner waits for any other observed Cargo or rustc process on the host.
+Only descendants of a live peer holding a compile slot may overlap. Use the
+runner in every worktree. Independent clones have separate locks and an
+unwrapped process can still start after inspection.
+
+Registry updates and dependency seeding stay serialized. The last compiler
+out checks retention, including on failure. Each checkout holds its own lock
+through testing to prevent relinking a running executable. Cargo hands the
+test recorder each executable's arguments, environment and working directory.
+The runner releases the compile lock before launching the tests in parallel.
+The first streams its output and the others print in order. Every executable
+runs to completion and any failure exits 101. A configured host target runner
+takes precedence and executes tests under the compile lock.
 
 Every run ends with one stderr line saying where its time went, including after a
 failure, for example
@@ -269,8 +332,8 @@ checkout (the parent of the common Git directory), never the worktree's own `tar
 A checkout therefore has one cache whichever session builds it, as long as every
 session either leaves the variable unset or points it at that same directory; the
 runner notes on stderr when the registry holds another cache for the checkout.
-The first build of a profile (`debug`, `fast` or `release`) in a checkout's cache
-starts from the registry and git dependency units of another live checkout's cache,
+The first build of a profile (`debug`, `fast` or `release`) in a checkout's cache,
+also the first after retention cleared that profile (below), starts from the registry and git dependency units of another live checkout's cache,
 preferring one built from the same `Cargo.lock`, then the most recently used. The
 runner copies them under both locks, as copy-on-write clones where the filesystem
 supports them (APFS, Btrfs, XFS) and plain copies elsewhere, keeping timestamps, and
@@ -311,6 +374,10 @@ labels are not attached to checks or executed tests. A preserved test binary rea
 its fixtures from the checkout that built it when it runs (`src/test_fixture.rs`),
 so run it from that checkout while it still matches the manifest's source hash.
 
+A label hashes every source file again. An unlabelled run instead keeps each
+file's digest in the checkout's own Git directory (`cargo-run-sources.json`), and
+its next run reads only the files whose size, timestamps or file ID changed.
+
 The manifest identifies source and executable bytes; it is **not** a hermetic
 reproducibility claim. Ignored/local retail inputs, external dependencies, Cargo
 user configuration and arbitrary build-script environment inputs are not sealed.
@@ -333,14 +400,17 @@ worktree, so the runner starts one only when it can matter:
   within that interval and nothing deciding removability has changed since:
   cache directories, registered roots and profiles, protected executables,
   which cache profiles are idle, and the checkout locks that held an otherwise
-  reclaimable executable back. While the reserve is short, only a pass that
+  reclaimable executable or idle profile back. While the reserve is short, only a pass that
   found it short counts.
 
 Between passes the cache can exceed its budgets; the free-space reserve is still
 measured on every invocation. Defaults are **40 GiB total compiler
 cache**, **16 GiB incremental cache**, and **12 GiB minimum free space** per cache
-volume. A pass that finds the reserve short trims until **8 GiB of headroom**
-above it is free, so the next build does not need another pass at once. Set
+volume. When the reserve is short, retention aims to free **8 GiB of headroom**
+above it. It seeks the full amount from disposable files and idle profiles.
+Before discarding another active profile's entire incremental cache it allows
+the last quarter of the headroom (at most 2 GiB) to go unmet. With the defaults
+that protects active caches once 18 GiB is free. Set
 `VERA20K_CACHE_GIB`, `VERA20K_INCREMENTAL_GIB`, `VERA20K_MIN_FREE_GIB` and
 `VERA20K_FREE_HEADROOM_GIB`, or pass `--cache-gib`, `--incremental-gib`, and
 `--min-free-gib` before `--`; they set the policy the next pass applies. Sizes
@@ -379,8 +449,9 @@ from files a preserved or latest build
 still names; its latest record goes first, since only its live checkout could resolve
 it. Empty directories go with it, and a cache left empty leaves the registry.
 Unregistered or unverifiable caches stay untouched.
-Only orphaned `deps/*.rcgu.o`, complete finalized incremental sessions and older
-Mach-O/ELF executables in `deps` are eligible; paths must belong to exact Cargo
+Only orphaned `deps/*.rcgu.o`, complete finalized incremental sessions, older
+Mach-O/ELF executables in `deps` and, while the reserve is short, all of a profile
+unused for an hour (below) are eligible; paths must belong to exact Cargo
 profile directories. An older executable is a `<name>-<16 hex>` file with a newer
 one of the same name beside it, no other link, and no preserved or latest record
 naming it; a checkout whose `cargo_run` holds its lock keeps all of them, since
@@ -398,20 +469,30 @@ directory (`debug`, `fast`, `release`) at a time and least recently used first,
 so the most recent work keeps all of its own. Recency is the last run the
 registry records for that profile, or its cache's last run where none is
 recorded; a run registers when it starts and when Cargo ends. A short reserve evicts profiles in
-that order until the headroom is free; the budgets evict only profiles unused for
-an hour (`ACTIVE_PROFILE_SECONDS`). Working sessions and sessions containing links
-or unknown files stay protected. Shared compiler objects are eligible only when every inode alias
+that order subject to the headroom rule above. The budgets evict only profiles
+unused for an hour (`ACTIVE_PROFILE_SECONDS`). Outside a clear, working sessions and sessions
+containing links or unknown files stay protected. Shared compiler objects are eligible only when every inode alias
 is accounted for in registered caches and required debug-reference paths survive.
 Unknown external hardlinks remain protected; the cleaner never unlinks a required
 debug path. Cache and reclaimed-space accounting counts each inode once, and
 removing an alias does not claim freed allocation while another alias remains. Source, assets, native evidence,
-libraries, labels, debug sidecars and other executables are never deletion
-candidates. Every saved executable remains protected, including library-test binaries.
+labels and debug sidecars are never deletion candidates, nor are libraries and other
+executables outside a clear. Every saved executable remains protected, including library-test binaries.
 Already absent debug inputs are reported separately as degraded debugging support;
 their absence does not block deletion of independently verified orphan objects.
 Existing dependencies remain protected even when another input of the same binary
 is missing. Restored/mutated dependencies invalidate an in-progress deletion plan.
 This does not restore lost symbols or claim complete debugging support.
+
+While the reserve is short, a profile unused for an hour is also cleared, least
+recently used first like the working sets: its libraries, build scripts and their
+output, fingerprints and executables go, the build `--resolve` names included,
+then rustc's session lock files, sessions a stopped build left and the emptied
+directories, so the profile's next build seeds it like a new one. A clear keeps the
+files an executable it keeps names (one outside the profile, or with a link the
+caches do not account for), PE images, PDBs and dSYM bundles, and all of a checkout
+whose `cargo_run` holds its lock; a profile it keeps any file of compiles its
+dependencies again. The budgets never clear a profile.
 
 Mach-O inspection reads every N_OSO/N_AST reference directly from every symbol
 table/universal slice, including missing inputs that dsymutil's debug-map output
@@ -535,6 +616,73 @@ other custom-profile builds (such as `shipping`) still support explicit
 paths/labels; they are not auto-run by host tooling. Conventional target paths
 are not a fallback.
 
+## Measuring concurrent Cargo builds
+
+`tools.bench_cargo` compares runners on the **same two dedicated, clean,
+detached worktrees** of one source commit. Each worktree keeps its own
+target throughout. Use two disposable checkouts because the harness edits
+and restores a Rust source file in each. Leave both checkouts alone during
+the run. Run the harness from the checkout containing the updated tools.
+
+For example, with `TEST_TREE` and `GAME_TREE` set to the absolute paths of
+two worktrees at `d588e6c6a7`, keep the output outside those worktrees.
+
+```sh
+python -m tools.cargo_run --trim-cache --dry-run
+python -m tools.bench_cargo "$TEST_TREE" "$GAME_TREE" --runner "$TEST_TREE" --rounds 5 > before.jsonl
+python -m tools.bench_cargo "$TEST_TREE" "$GAME_TREE" --rounds 5 > after.jsonl
+```
+
+The first invocation selects the runner from the baseline test tree. The
+second uses the current tools. To check for changes in machine load, run
+them again in reverse order with new output names. Each invocation excludes
+its first solo test and game build (round zero) from the medians on stderr.
+The JSON lines include those warm-ups, lock wait, Cargo and retention time,
+and the packages Cargo reported compiling. Check for unrelated lock waits
+or retention passes before interpreting the results.
+
+Each round includes two solo edits and both orders of the pair. The second
+edit starts when the first runner announces its Cargo command. Wall time
+starts after writing the edit and ends when the runner exits, including
+test execution or publishing the executable. Every edit has a unique tag.
+The harness checks that the renamed pathfinding test passed among the five
+history hash tests. After each native `--profile fast --bin vera20k` build it
+uses `--resolve` and verifies the tag in the game's `--version` output outside
+the timed interval. These are build latencies. Measure gameplay with
+`tools.scale_bench`.
+
+Use `--motion` to replace the pathfinding edit with a fresh marker in the
+movement query. The harness runs the corresponding test by short name,
+checks the marker and the passing case, and reports the compiled test count
+as `registered`. For a slot handoff, use `--refill-tree "$THIRD_TREE"`
+instead. This requires a third clean detached worktree at the same commit.
+Each round starts a pathfinding test, then a playable build, then another
+pathfinding test from the third tree. Check the game joined the first test
+before interpreting the third test's wait. A third request still allows
+at most two compilers at once.
+
+On an Apple M4 Mac mini with 16 GB of RAM, Python 3.13.2 and Rust 1.98.1,
+both trials used `d588e6c6a7` for the sources and baseline runner and
+`09b947d84b` for the updated runner. The table gives median seconds from
+baseline to updated. “Second” means an edit during the other build.
+
+| Edit | First five rounds | Time saved | Three more rounds, reversed runner order |
+| --- | ---: | ---: | ---: |
+| Test second | 11.49 → 1.81 s | 84% | 12.73 → 1.67 s |
+| Game second | 12.27 → 8.60 s | 30% | 11.77 → 9.19 s |
+| Test first | 3.94 → 1.81 s | 54% | 4.47 → 2.47 s |
+| Game first | 8.60 → 7.94 s | 8% | 10.80 → 7.50 s |
+| Test solo | 5.20 → 2.29 s | 56% | 4.28 → 1.88 s |
+| Game solo | 10.63 → 9.06 s | 15% | 11.40 → 8.00 s |
+
+All 16 pairs shared the compile lock with the updated runner. In the first
+five rounds median lock wait for a test arriving second fell from 7.1 s to
+0.0 s and for a game from 1.6 s to 0.0 s, at 0.1 s reporting precision.
+One game starting first in the repeat waited 20.6 s for an unrelated lock
+owner before the pair started. That sample remains in the repeat. Machine
+load varied and solo game builds retained the same worker count. These
+figures cover warm edits on one host.
+
 ## Shell pitfalls
 
 These fail quietly, so a broken run can read as a clean one.
@@ -569,12 +717,12 @@ Requires Python 3.12+ (including Windows junction detection). The runner finds
 `test_*.py` recursively under `tools/` and authoritative `.agents/skills/`, including
 folders without `__init__.py`; it excludes generated `.claude` mirrors and the
 machine-local `ghidra-up` skill. It prints every module and its test count, fails
-on import errors or empty test modules, and propagates test failures. Focus a
-module with ordinary `python -m unittest <module> -v` when investigating a failure.
-Agents run it once on the final candidate for Python tool or skill-script
-changes (AGENTS.md). Markdown-only skills need content, link and example checks
-plus relevant tooling such as skill sync; they do not need the full suite. The
-`python-tools` workflow runs the same suite and the skill-mirror check on Linux,
+on import errors or empty test modules, and propagates test failures.
+
+Before opening a PR for a Python tool or skill script, run the relevant test
+modules with `python -m unittest <module> -v`. For Markdown-only skills, check
+content, links, examples and skill sync as applicable. The `python-tools` workflow
+runs the full suite and the skill-mirror check on Linux,
 macOS and Windows when a maintainer dispatches it. No Cargo, game executable, GPU
 or retail install is needed; Unicorn exercises synthetic x86 in the runner failure tests.
 This protects native execution contracts; it does not reproduce retail goldens.

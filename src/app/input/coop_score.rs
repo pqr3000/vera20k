@@ -1,49 +1,60 @@
 //! BC6 (`0xBC6`) window input adapter. The dialog produces intents;
 //! `app::cooperative_round` and `MatchSession` decide their effects.
 
-use crate::app::frontend::state::FrontendState;
-use crate::app::frontend::{shell_layout, shell_transition};
-use crate::app::match_runtime::state::MatchState;
-use crate::app::process_assets::ProcessAssets;
+use crate::app::frontend::frontend_owners::ScorePagesOwner;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
+use crate::app::frontend::shell_layout::{self, ShellLayout};
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_runtime::session::MatchSession;
+use crate::app::match_runtime::sim_host::SimHost;
 use crate::app::renderer_state::RendererState;
-use crate::app::{App, AppState};
-use crate::audio::sfx::SfxPlayer;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::UiSounds;
 use crate::render::gpu::GpuContext;
 use crate::ui::coop_score_shell::*;
+use crate::ui::game_screen::GameScreen;
 use crate::ui::shell::controller::DialogController;
 use crate::ui::shell::page::PageEvent;
 use crate::util::time::Instant;
 use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::Window;
 
-pub(crate) fn layout(gpu: &GpuContext) -> CoopScoreLayout {
+/// Co-op score layout, for painting and for the pointer alike; `wide` is
+/// [`ShellLayout::wide`].
+pub fn layout(gpu: &GpuContext, wide: bool) -> CoopScoreLayout {
     let (w, h) = shell_layout::shell_screen_size(gpu);
-    CoopScoreLayout::new(w as i32, h as i32, shell_layout::fills_window(gpu))
+    let (w, h) = (w as i32, h as i32);
+    wide.then(|| CoopScoreLayout::wide(w, h))
+        .flatten()
+        .unwrap_or_else(|| CoopScoreLayout::new(w, h, shell_layout::fills_window(gpu)))
 }
 
-/// BC6 owns the result screen while its page is open.
-pub(crate) fn active(frontend: &FrontendState) -> bool {
-    matches!(
-        frontend.screen,
-        crate::app::GameScreen::MissionResult { .. }
-    ) && frontend.coop_score_page.is_some()
+/// The cooperative score dialog owns the result screen while its page is open.
+pub fn active(chrome: &ShellChromeOwner, scores: &ScorePagesOwner) -> bool {
+    matches!(chrome.screen(), GameScreen::MissionResult { .. })
+        && scores.coop_score_page().is_some()
 }
 
-/// BC6's page is the active dialog, its nodes on `layout` and the round:
-/// a control the round hides has no rect, the lists and the slider show
-/// the slots' picks, the flags their PCX. The chat edit holds the focus
-/// throughout (BC6 never moves it), the transcript's list follows new
-/// lines, and NewEdit keeps the chat's caret in view.
 fn sync(
     renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+    scores: &ScorePagesOwner,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
     layout: &CoopScoreLayout,
 ) {
-    let view = crate::app::cooperative_round::view(frontend, match_state, process_assets);
-    let page = frontend.coop_score_page.as_ref();
+    let view = crate::app::cooperative_round::view(
+        multiplayer_shell_runtime,
+        session,
+        sim_runtime,
+        rules,
+        strings,
+    );
+    let page = scores.coop_score_page();
     let can_continue = page.is_some_and(|page| page.model.can_continue);
     let enabled = [CONTINUE, QUIT].map(|id| (id, enabled_in(view.as_ref(), page, id)));
     let rows = page.map_or(0, |page| page.ui.chat.lines.len());
@@ -51,7 +62,7 @@ fn sync(
         view.slots.each_ref().map(Option::is_some)
     });
     let font = &renderer.bit_font;
-    let controller = &mut frontend.shell_controller;
+    let controller = dialogs;
     controller.ensure_active(COOP_SCORE_DIALOG);
     controller.set_scale_in(COOP_SCORE_DIALOG, layout.page.scale);
     let rect_of = |id| match id {
@@ -148,30 +159,53 @@ fn sync_values(
     }
 }
 
-pub(crate) fn update_geometry(
+pub fn update_geometry(
     renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+    chrome: &ShellChromeOwner,
+    scores: &ScorePagesOwner,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
 ) {
-    if active(frontend) {
-        let layout = layout(&renderer.gpu);
-        sync(renderer, frontend, match_state, process_assets, &layout);
+    if active(chrome, scores) {
+        let layout = layout(&renderer.gpu, shell_layout.wide());
+        sync(
+            renderer,
+            scores,
+            multiplayer_shell_runtime,
+            dialogs,
+            session,
+            sim_runtime,
+            rules,
+            strings,
+            &layout,
+        );
     }
 }
 
-/// Whether control `id` takes input now (`0x0046FB50`, `0x0046DE20`).
 fn enabled(
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+    scores: &ScorePagesOwner,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
     id: u16,
 ) -> bool {
-    let view = crate::app::cooperative_round::view(frontend, match_state, process_assets);
-    enabled_in(view.as_ref(), frontend.coop_score_page.as_ref(), id)
+    let view = crate::app::cooperative_round::view(
+        multiplayer_shell_runtime,
+        session,
+        sim_runtime,
+        rules,
+        strings,
+    );
+    enabled_in(view.as_ref(), scores.coop_score_page(), id)
 }
 
-/// [`enabled`] on the round's `view`.
 fn enabled_in(
     view: Option<&crate::app::cooperative_round::CoopScoreView>,
     page: Option<&CoopScorePage>,
@@ -191,131 +225,208 @@ fn enabled_in(
     }
 }
 
-pub(crate) fn key(state: &mut AppState, event: &KeyEvent) {
-    if !event.state.is_pressed() || shell_transition::blocks_shell_input(&state.frontend) {
-        return;
+pub fn key_action(
+    renderer: &RendererState,
+    scores: &ScorePagesOwner,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    event: &KeyEvent,
+) -> Option<CoopScoreAction> {
+    if !event.state.is_pressed() {
+        return None;
     }
     let code = if let PhysicalKey::Code(code) = event.physical_key {
         Some(code)
     } else {
         None
     };
-    key_press(state, code, event.text.as_deref());
+    key_press_action(
+        renderer,
+        scores,
+        multiplayer_shell_runtime,
+        dialogs,
+        shell_layout,
+        session,
+        sim_runtime,
+        rules,
+        strings,
+        code,
+        event.text.as_deref(),
+    )
 }
 
-pub(crate) fn key_press(state: &mut AppState, code: Option<KeyCode>, text: Option<&str>) {
-    if state.frontend.coop_score_page.is_none() {
-        return;
+pub fn key_press_action(
+    renderer: &RendererState,
+    scores: &ScorePagesOwner,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    code: Option<KeyCode>,
+    text: Option<&str>,
+) -> Option<CoopScoreAction> {
+    if scores.coop_score_page().is_none() {
+        return None;
     }
-    let layout = layout(&state.renderer.gpu);
+    let layout = layout(&renderer.gpu, shell_layout.wide());
     sync(
-        &state.renderer,
-        &mut state.frontend,
-        &state.match_state,
-        &state.process_assets,
+        renderer,
+        scores,
+        multiplayer_shell_runtime,
+        dialogs,
+        session,
+        sim_runtime,
+        rules,
+        strings,
         &layout,
     );
-    // The chat edit has the focus and takes every key; Enter submits.
-    let controller = &mut state.frontend.shell_controller;
-    let sent = crate::ui::lan_shell::chat_key(controller, COOP_SCORE_DIALOG, code, text);
-    if let Some(action) = sent.map(CoopScoreAction::Chat) {
-        crate::app::cooperative_round::apply_action(state, action);
-    }
+    crate::ui::lan_shell::chat_key(dialogs, COOP_SCORE_DIALOG, code, text).map(CoopScoreAction::Chat)
 }
 
-/// One pointer message (`down`: `None` moves) on the page's nodes: hover
-/// writes the status help, a press on an enabled Continue or Quit plays
-/// GUIMainButtonSound, one on the chat edit keeps its focus and one on the
-/// log's scrollbar scrolls it (its rows take no click sound). Returns the
-/// activated button.
 fn pointer(
     renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
-    sfx_player: &mut Option<SfxPlayer>,
+    scores: &ScorePagesOwner,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    sounds: &mut UiSounds,
     layout: &CoopScoreLayout,
     down: Option<bool>,
 ) -> Option<u16> {
-    sync(renderer, frontend, match_state, process_assets, layout);
-    let (x, y) = match_state.input.cursor_px();
+    sync(
+        renderer,
+        scores,
+        multiplayer_shell_runtime,
+        dialogs,
+        session,
+        sim_runtime,
+        rules,
+        strings,
+        layout,
+    );
+    let (x, y) = input.cursor_px();
     let event = crate::app::input::dialog_page::event_at(x, y, down);
-    frontend.shell_controller.on_input(event);
-    let events = App::shell_page_events(frontend, match_state, process_assets, sfx_player, false);
+    dialogs.on_input(event);
+    let events = crate::app::shell_main_menu::shell_page_events(dialogs, sounds, false);
     events.into_iter().rev().find_map(|event| match event {
         PageEvent::Activated(id) => Some(id),
         _ => None,
     })
 }
 
-pub(crate) fn cursor_moved(
+pub fn cursor_moved(
     renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
-    sfx_player: &mut Option<SfxPlayer>,
+    scores: &ScorePagesOwner,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    sounds: &mut UiSounds,
 ) {
-    let layout = layout(&renderer.gpu);
+    let layout = layout(&renderer.gpu, shell_layout.wide());
     pointer(
         renderer,
-        frontend,
-        match_state,
-        process_assets,
-        sfx_player,
+        scores,
+        multiplayer_shell_runtime,
+        dialogs,
+        session,
+        sim_runtime,
+        input,
+        rules,
+        strings,
+        sounds,
         &layout,
         None,
     );
 }
 
-pub(crate) fn mouse(state: &mut AppState, button: MouseButton, pressed: bool) {
-    if button != MouseButton::Left || shell_transition::blocks_shell_input(&state.frontend) {
-        return;
+pub fn mouse_action(
+    renderer: &RendererState,
+    scores: &ScorePagesOwner,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    button: MouseButton,
+    pressed: bool,
+) -> Option<CoopScoreAction> {
+    if button != MouseButton::Left {
+        return None;
     }
     if crate::app::cooperative_round::view(
-        &state.frontend,
-        &state.match_state,
-        &state.process_assets,
+        multiplayer_shell_runtime,
+        session,
+        sim_runtime,
+        rules,
+        strings,
     )
     .is_none()
-        || state.frontend.coop_score_page.is_none()
+        || scores.coop_score_page().is_none()
     {
-        return;
+        return None;
     }
-    let layout = layout(&state.renderer.gpu);
-    let controller = &state.frontend.shell_controller;
-    let over =
-        crate::ui::shell::menu_page::hovered_id(controller, COOP_SCORE_DIALOG).filter(|id| {
-            enabled(
-                &state.frontend,
-                &state.match_state,
-                &state.process_assets,
-                *id,
-            )
-        });
-    let action = match pointer(
-        &state.renderer,
-        &mut state.frontend,
-        &state.match_state,
-        &state.process_assets,
-        &mut state.audio.sfx_player,
+    let layout = layout(&renderer.gpu, shell_layout.wide());
+    let over = crate::ui::shell::menu_page::hovered_id(dialogs, COOP_SCORE_DIALOG).filter(|id| {
+        enabled(
+            scores,
+            multiplayer_shell_runtime,
+            session,
+            sim_runtime,
+            rules,
+            strings,
+            *id,
+        )
+    });
+    let activated = pointer(
+        renderer,
+        scores,
+        multiplayer_shell_runtime,
+        dialogs,
+        session,
+        sim_runtime,
+        input,
+        rules,
+        strings,
+        sounds,
         &layout,
         Some(pressed),
-    ) {
+    );
+    let action = match activated {
         Some(CONTINUE) => Some(CoopScoreAction::Continue),
         Some(QUIT) => Some(CoopScoreAction::Quit),
         _ => None,
     };
-    // A click over a control that takes no input leaves no status help
-    // until the pointer moves again.
     if over.is_none() {
-        state.frontend.shell_controller.gui_mut().cancel_pointer();
+        dialogs.gui_mut().cancel_pointer();
     }
-    if let Some(action) = action {
-        crate::app::cooperative_round::apply_action(state, action);
-    }
+    action
 }
 
 /// The chat list's scrollbar repeat timer.
-pub(crate) fn poll(window: &Window, controller: &mut DialogController) -> Option<Instant> {
+pub fn poll(
+    window: &crate::app::state::PlatformWindow,
+    controller: &mut DialogController,
+) -> Option<Instant> {
     controller.poll_then(|| window.request_redraw())
 }

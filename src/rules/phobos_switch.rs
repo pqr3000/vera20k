@@ -6,47 +6,278 @@
 //! (AGENTS.md, "Stability, extensions and online play"), as a modder expects
 //! from Phobos.dll: adding Phobos keys to an INI is all it takes. Phobos plays
 //! in a game when its Rules projection finds a key that a reader in
-//! [`phobos_read`] asked for and no stock or Ares reader read in that
-//! section. Only the readers of the Phobos pieces that run in every build
-//! open that scope: the parallel AI queue limits
-//! (`rules::phobos_parallel_ai_queues`), the last-legs sale, hunt and
+//! [`phobos_read`] asked for and no stock, Ares, Kratos or NPatch reader read in
+//! that section, or when one of its Rules passes found such a key
+//! ([`PhobosInputs`]). Only the readers of the Phobos pieces that run in every
+//! build open that scope: the parallel AI queue limits
+//! (`rules::phobos_parallel_ai_queues`), building type select
+//! (`[General] BuildingTypeSelectable`), optional placement preview
+//! (`[AudioVisual] PlacementPreview`, `PlacementPreview.Translucency`,
+//! `PlacementGrid.Translucency`, `PlacementGrid.TranslucencyWithPreview` and a
+//! BuildingType's `PlacementPreview*` keys), the last-legs sale, hunt and
 //! regroup switches (`[General] AIFireSale`, `AIFireSaleDelay`, `AIAllToHunt`,
-//! `GatherWhenMCVDeploy`), the AI's spare power (`[AI] EnablePowerSurplus`,
-//! `PowerSurplus.ScaleToDrainAmount`) and the target zone scan (a TechnoType's
-//! `TargetZoneScanType`). `AllowParallelAIQueues`, which Ares reads too,
-//! turns neither switch on. Retail data holds none of these keys, so a retail
-//! game plays as gamemd.
+//! `GatherWhenMCVDeploy`), the unit power drain (`[General] UnitPowerDrain`
+//! with the native TechnoType `Power` values), the AI's spare power (`[AI]
+//! EnablePowerSurplus`, `PowerSurplus.ScaleToDrainAmount`), the target zone
+//! scan (a TechnoType's `TargetZoneScanType`), the target scan/guard range (a
+//! TechnoType's `AreaGuardRange` and `MaxGuardRange`), the team-member
+//! considered-as list (a TechnoType's `TeamMember.ConsideredAs`), the fly
+//! wobble switch
+//! (`[AudioVisual] FlyNoWobbles` and an AircraftType's `FlyNoWobbles`), the
+//! aircraft attack scatter switch (`[General] AircraftFiringForceScatter` and
+//! an AircraftType's `FiringForceScatter`), the
+//! sinking rules (`[General] Sinkable`/`SinkSpeed`/`Sinkable.SquidGrab` and a
+//! VehicleType's same keys), the image swap (`[General] ArtImageSwap`), the
+//! airstrike flare colours
+//! (`[AudioVisual] AirstrikeLineColor`, `AirstrikeLineZAdjust`, and a
+//! TechnoType's `LaserTargetColor` and `AirstrikeLineColor`), and airstrike
+//! target eligibility (a TechnoType's
+//! `AllowAirstrike` and a WarheadType's `AirstrikeTargets`), and the
+//! alternate fire FLH space/carrier gates and ports (`[General]` and a
+//! TechnoType's `AlternateFLH.OnTurret`, `AlternateFLH.ApplyVehicle` and
+//! ports from `AlternateFLH5` on), and the live
+//! radar invisibility by house (a TechnoType's `RadarInvisibleToHouse` when
+//! `RadarInvisible` is set), and the building-provided self-heal caps, sharing
+//! switches, pip frames/offsets and a TechnoType's `SelfHealGainType`, and
+//! DigitalDisplay (`[DigitalDisplayTypes]`, the `[AudioVisual]` default lists
+//! and `DigitalDisplay.Health.FakeAtDisguise`, and a TechnoType's
+//! `DigitalDisplayTypes`, `DigitalDisplay.Disable`,
+//! `DigitalDisplay.Health.FakeAtDisguise`, `HealthBar.Permanent`,
+//! `HealthBar.Hide`, `HealthBar.HidePips` and
+//! `HealthBar.Permanent.PipScale`), and Phobos Shields (`[ShieldTypes]`, a
+//! TechnoType's `ShieldType=`, the shield globals and the warhead shield
+//! keys), and AttachEffects and critical hits (`[AttachEffectTypes]`, the
+//! attach/remove lists and blocks on a TechnoType, WarheadType and WeaponType,
+//! and a WarheadType's `Crit.*` block with `[CombatDamage]`'s crit globals),
+//! and optional self-damage (`[General] AllowDamageOnSelf` and a WarheadType's
+//! `AllowDamageOnSelf`, with the airborne `DamageSelf` fix), optional warhead
+//! decloaking (`[General] DecloakDamagedTargets` and a WarheadType's
+//! `DecloakDamagedTargets`), the building start direction (`[General]
+//! BuildingStartFacing`/`BuildingStartFacing.Random` and a BuildingType's
+//! `StartFacing`/`StartFacing.Random`), the target-selection over-optimisation
+//! switch (`[General] DisableOveroptimizationInTargeting`), the repair step
+//! cost precision (`[General] FixRepairStepCost`), the ready-to-next-mission
+//! moving check (`[General] ReadyToNextMission.MovingCheck`), the unit
+//! destroy-animation pick (`[General] DestroyAnim.Random` and a TechnoType's
+//! `DestroyAnim.Random`), the optional
+//! superweapon sidebar (`[GlobalControls]` and `[AudioVisual]` sidebar keys and
+//! a SuperWeaponType's sidebar keys), the timer blink colour (`[AudioVisual]
+//! TimerBlinkColorScheme`), and custom insignia (`[InsigniaTypes]`,
+//! the `[AudioVisual] DrawInsignia.*` and `[General]
+//! DisguiseBlinkingVisibility` globals, a country/house type's
+//! `DisguiseBlinkingVisibility`, and a TechnoType's `InsigniaFrames`,
+//! `Insignia.WeaponN`/`InsigniaFrame.WeaponN`/`InsigniaFrames.WeaponN`,
+//! `Insignia.PassengersN`/`InsigniaFrame.PassengersN`/`InsigniaFrames.PassengersN`
+//! and `InsigniaType`/`InsigniaType.WeaponN`/`InsigniaType.PassengersN`; the
+//! Ares-compatible base `Insignia`/`InsigniaFrame` keys and
+//! `Insignia.ShowEnemy` turn neither switch on), the custom ore spawners (a
+//! TerrainType's `SpawnsTiberium.*` keys), the custom harvester gather
+//! animations (a VehicleType's `OreGathering.Anims`, `OreGathering.Tiberiums`
+//! and `OreGathering.FramesPerDir`), the custom paradrop missions (`[General]`
+//! `ParadropMission`/`AIParadropMission` and a TechnoType's nullable
+//! overrides), the ApproachTarget pursuit and in-range stop (`[General]
+//! ApproachTarget.StopWhenInRange` and a TechnoType's
+//! `ApproachTarget.PursuitTarget`/`ApproachTarget.StopWhenInRange`), the
+//! keep-target-on-move latch (a VehicleType's `KeepTargetOnMove`,
+//! `KeepTargetOnMove.Weapon`, `KeepTargetOnMove.NoMorePursuit` and
+//! `KeepTargetOnMove.ExtraDistance`), the simple-deploy ammo change (a
+//! VehicleType's `Ammo.AddOnDeploy`), the weapon recoil suppression (a
+//! WeaponType's `TurretRecoil.Suppress`), the
+//! per-projectile gravity (a
+//! `[Projectiles]` entry's `Gravity=`), custom explosion behaviour (`[General]
+//! Explodes.KillPassengers`/`Explodes.DuringBuildup` and a TechnoType's
+//! `Explodes.KillPassengers` or BuildingType's `Explodes.DuringBuildup`), the
+//! parasite water-exit override (`[General] Parasite.AllowWaterExit` and a
+//! TechnoType's same key), the crush tilt and slowdown keys (`[General]
+//! CrushSlowdownMultiplier`/`SkipCrushSlowdown` and a VehicleType's
+//! `TiltsWhenCrushes.Vehicles`/`TiltsWhenCrushes.Overlays`,
+//! `CrushForwardTiltPerFrame`, `CrushOverlayExtraForwardTilt`,
+//! `CrushSlowdownMultiplier` and `SkipCrushSlowdown`), the per-mode IFV type
+//! selection (`[General] TypeSelectUseIFVMode` and a VehicleType's
+//! `WeaponGroupAsN`), and the power plant
+//! enhancers (a BuildingType's `PowerPlantEnhancer.*` keys and
+//! `PowerPlant.DamageFactor`,
+//! and `[AudioVisual] ShowPowerPlantEnhancerRange`), and custom pip sizes and
+//! frames (`[AudioVisual]` `Pips.Generic.*Size`, `Pips.Ammo.*Size`,
+//! `Pips.Tiberiums.*`, and a TechnoType's `AmmoPip*`, `SpawnsPip*` and
+//! `ShowSpawnsPips`), crate improvements (`[CrateRules]` `CrateOnlyOnLand`,
+//! `UnitCrateVehicleCap`, `HealBaseNoScatter`, `FreeMCV.CreditsThreshold`, and
+//! a VehicleType's `CrateGoodie.RerollChance`), custom water wakes
+//! (`[General] Wake.Grapple`/`Wake.Sinking`, the four `[AudioVisual]`
+//! `*LocomotorMakesWake` switches and a TechnoType's
+//! `MakesWake`/`Wake`/`Wake.Grapple`/`Wake.Sinking`), the infantry auto-deploy
+//! key (`[General] InfantryAutoDeploy` and an InfantryType's
+//! `InfantryAutoDeploy`), the prone speed keys (`[General] ProneSpeed.Crawls`
+//! and `ProneSpeed.NoCrawls`, and an InfantryType's `ProneSpeed`), the land-only
+//! secondary-fire sequences (`[General] SecondaryFireSequenceLandOnly` and an
+//! infantry Image section's key of the same name), and the warhead animation
+//! enhancements (a
+//! WarheadType's `AnimList.PickRandom`/`CreateAll`/`CreationInterval`/
+//! `ScatterMin`/`ScatterMax`, `SplashList` and its `PickRandom`/`CreateAll`/
+//! `CreationInterval`/`ScatterMin`/`ScatterMax`, `CreateAnimsOnZeroDamage`,
+//! `Conventional.IgnoreUnits`, `PlayAnimAboveSurface`, `PlayAnimUnderground`
+//! and `AnimZAdjust`, with the `[General]`
+//! `CreateAnimsOnZeroDamage`/`Conventional.IgnoreUnits` and `[AudioVisual]`
+//! `WarheadAnimZAdjust` fallbacks), the powered spawner blackout (a
+//! BuildingType's `Powered.KillSpawns`) and the missile target cell
+//! (`[CombatDamage] MissileSpawnAttackCell`), and the beacon placement options
+//! (`[General] AllowBeaconHotKeyInSinglePlayer`/`AutoRemoveEarliestBeacon`).
+//! `AllowParallelAIQueues`, which Ares reads too, turns neither switch on.
+//! A semantic `Locomotor=` alias is a Phobos input value rather than an INI
+//! key: the shared locomotor resolver notes `[Locomotor] Alias` when it selects
+//! one, and the resolver's owner clears the aliases again if the master switch
+//! says no.
+//! Retail data holds none of these keys, so a retail game plays as gamemd.
 //!
-//! Only the projection's reads count. The processing passes' reads reach
-//! Ares through `AresInputs`, which keeps no Phobos or stock reads, so a
-//! Phobos reader in a pass, or a Phobos key a pass reader also reads, needs
-//! those reads passed here first.
+//! The game's own `[General] Phobos=` is the data master switch: `yes` plays
+//! every Phobos path with its default values whatever the keys say, `no` keeps
+//! them off, and an absent key leaves the answer to them. A plain read, not a
+//! `phobos_read`: the key selects the extension, so its presence alone must not
+//! turn it on. The player's Phobos setting
+//! (`util::phobos_launch::PhobosSetting`, `[VERA] Phobos=` and the Options
+//! screen) is the stronger, outer answer for a whole launch, as the NPatch
+//! setting is for its extension.
 //!
 //! The answer comes from the recorded reads that also decide Ares
-//! (`ares_switch::record`), and the RuleSet stores it, so a save, a replay
-//! and every peer reach it again from the same rules, mode and map. Until the
-//! `phobos` build feature is deleted, a build with it plays Phobos in every
-//! game, as it always has: the rest of its Phobos code still runs there
-//! without asking.
+//! (`ares_switch::record`) and from the pass reads that travel with the
+//! processed rules, and the RuleSet stores it, so a save, a replay and every
+//! peer reach it again from the same rules, mode and map. The log names the
+//! deciding input, so a modder can see why.
+//!
+//! The pieces still behind the `phobos` build feature do not answer to this
+//! switch yet: their code is compiled only by that feature and runs without
+//! asking (AGENTS.md: the wrapped code stays as it is until its PR adds the
+//! switch). A release build therefore reads no mod's Phobos keys into them.
+//! The feature also stays the launch identity (`rules::PHOBOS_ENABLED`) for
+//! those pieces and for the build the launcher is told about.
+
+use std::collections::BTreeSet;
 
 use crate::rules::ares_switch::KeyReads;
+use crate::util::phobos_launch::PhobosSetting;
 
 /// One Phobos read written inline (a struct field), marked as a Phobos
 /// reader's, so its key turns Phobos on (see the module notes). The scope is
 /// noted by the reader recorder both switches share
 /// (`ares_switch::phobos_reads`).
-pub(crate) fn phobos_read<T>(read: impl FnOnce() -> T) -> T {
+pub fn phobos_read<T>(read: impl FnOnce() -> T) -> T {
     let _phobos = crate::rules::ares_switch::phobos_reads();
     read()
 }
 
-/// Whether Phobos plays in the game whose Rules projection made these reads:
-/// a key only Phobos readers found, or a build with the `phobos` feature. The
-/// deciding key goes to the log, so a modder can see why.
-pub(super) fn decide(projection: &KeyReads) -> bool {
-    let key = projection.phobos_only().min();
-    if let Some((section, key)) = key {
-        log::info!("Phobos plays in this game: [{section}] {key} is a Phobos key");
+/// Note that a `Locomotor=` value selected a Phobos semantic alias rather than
+/// a CLSID. The synthetic key makes the alias one of the game's Phobos inputs;
+/// `RuleSet::from_processed_rules` clears the alias-selected kinds again when
+/// the master switch or the player's setting keeps Phobos off.
+pub(crate) fn note_locomotor_alias() {
+    crate::rules::ares_switch::note_phobos_key("Locomotor", "Alias");
+}
+
+/// The Phobos-only keys the processing passes found and the launch's setting.
+/// The image swap is read per pass, before the projection whose reads
+/// [`PhobosInputs::decide`] also counts, so those keys come with the processed
+/// rules: saved with them, a loaded game decides the same answer from the same
+/// files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhobosInputs {
+    /// `(section, key)` pairs only a Phobos reader of the passes found. A save
+    /// made with this PR's master switches also carries
+    /// [`Self::CURRENT_SAVE_KEY`], so a save from before them (whose missing
+    /// field the migration fills with an empty set) is recognisable and does
+    /// not start reading the new `[General]` master switches.
+    keys: BTreeSet<(String, String)>,
+    /// The player's setting this game's rules were processed under
+    /// (`AssetManager::phobos_setting`).
+    #[serde(default)]
+    setting: PhobosSetting,
+}
+
+impl PhobosInputs {
+    /// Not a Rules key: a section and key no INI reader accepts. It marks the
+    /// processed layers as made after the Ares/Kratos/Phobos master switches
+    /// were added; saves without it keep the pre-switch answer.
+    const CURRENT_SAVE_KEY: (&'static str, &'static str) = ("\0VERA", "\0current");
+
+    fn marker() -> (String, String) {
+        (
+            Self::CURRENT_SAVE_KEY.0.to_owned(),
+            Self::CURRENT_SAVE_KEY.1.to_owned(),
+        )
     }
-    crate::rules::PHOBOS_ENABLED || key.is_some()
+
+    fn is_marker(section: &str, key: &str) -> bool {
+        (section, key) == Self::CURRENT_SAVE_KEY
+    }
+
+    pub fn from_passes(reads: &KeyReads, setting: PhobosSetting) -> Self {
+        let mut keys: BTreeSet<(String, String)> = reads
+            .phobos_only()
+            .map(|(section, key)| (section.to_owned(), key.to_owned()))
+            .collect();
+        keys.insert(Self::marker());
+        Self { keys, setting }
+    }
+
+    /// Whether these layers were processed after the master switches existed.
+    /// A save from before them has no marker and keeps its old answer.
+    pub(crate) fn saved_with_switches(&self) -> bool {
+        self.keys.contains(&Self::marker())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_saved_with_switches_for_test(&mut self) {
+        self.keys.remove(&Self::marker());
+    }
+
+    /// Whether Phobos plays in the game whose passes and projection made these
+    /// reads: the launch's setting when it says, else `[General] Phobos=`, else
+    /// a key only Phobos readers found in either. The deciding input goes to
+    /// the log, so a modder can see why.
+    pub fn decide(&self, global: Option<bool>, projection: &KeyReads) -> bool {
+        let key = || {
+            self.keys
+                .iter()
+                .filter(|(section, key)| !Self::is_marker(section, key))
+                .map(|(section, key)| (section.as_str(), key.as_str()))
+                .chain(projection.phobos_only())
+                .min()
+        };
+        match self.setting {
+            PhobosSetting::On => {
+                log::info!("Phobos plays in this game: the Phobos setting is On");
+                true
+            }
+            PhobosSetting::Off => {
+                if let Some((section, key)) = key() {
+                    log::info!(
+                        "Phobos stays off in this game, as the Phobos setting Off says: \
+                         [{section}] {key} is a Phobos key"
+                    );
+                }
+                false
+            }
+            PhobosSetting::Auto => match global {
+                Some(true) => {
+                    log::info!("Phobos plays in this game: [General] Phobos=yes");
+                    true
+                }
+                Some(false) => {
+                    if let Some((section, key)) = key() {
+                        log::info!(
+                            "Phobos stays off in this game, as [General] Phobos=no says: \
+                             [{section}] {key} is a Phobos key"
+                        );
+                    }
+                    false
+                }
+                None => match key() {
+                    Some((section, key)) => {
+                        log::info!("Phobos plays in this game: [{section}] {key} is a Phobos key");
+                        true
+                    }
+                    None => false,
+                },
+            },
+        }
+    }
 }

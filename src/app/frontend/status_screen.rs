@@ -14,319 +14,111 @@
 use std::borrow::Cow;
 
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::PhysicalKey;
 
-use vera20k_gui::{DialogId, DialogKind, Gui, InputEvent, NodeKind, Prop, UiEvent, Value};
+use vera20k_gui::InputEvent;
 
 use crate::app::frontend::shell_pass::{TexturedDraw, encode_sprite_pass};
-use crate::app::frontend::state::FrontendState;
-use crate::app::input::precedence::{InputLayer, ModalPage, ScreenPage};
 use crate::app::input::state::MatchInputState;
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
-use crate::app::{App, AppState, BUILD_STAMP};
-use crate::render::batch::{BatchRenderer, BatchTexture, SpriteInstance};
+use crate::app::startup::Startup;
+pub use crate::app::startup::{Action, CardUi};
+use crate::app::strings::Strings;
+use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::BitFont;
-use crate::render::gpu::GpuContext;
 use crate::render::text_engine::fonts::{BASELINE, CAP_HEIGHT};
 use crate::ui::asset_import::AssetImport;
-use crate::ui::pause_menu::{InGameMenuState, ModalOutcome};
 use crate::ui::shell::geom::RectPx;
+use crate::util::folder_picker::Pick;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Action {
-    Quit,
-    BackToMenu,
-    Resume,
-    Abort,
-    Leave,
-    /// Open the import dialog on the startup-failure card.
-    ImportAssets,
-    /// Ask the platform for the folder holding the retail installation.
-    ChooseFolder,
-    /// Leave the import dialog.
-    CancelImport,
-    /// Dismiss the finished import dialog.
-    CloseImport,
+fn action_label(action: Action, strings: &Strings) -> Cow<'_, str> {
+    let (key, fallback) = match action {
+        // VERA's own words: these cards show before, or without, the
+        // game's string table.
+        Action::Quit => return crate::i18n::tr("VERA:Quit").into(),
+        Action::BackToMenu => return crate::i18n::tr("VERA:BackToMenu").into(),
+        Action::WatchReplay => return crate::i18n::tr("VERA:WatchReplay").into(),
+        Action::ImportAssets => return crate::i18n::tr("VERA:ImportGameFiles").into(),
+        Action::Choose(Pick::Folder) => return crate::i18n::tr("VERA:ChooseFolder").into(),
+        Action::Choose(Pick::Zip) => return crate::i18n::tr("VERA:ChooseZip").into(),
+        Action::CancelImport => return crate::i18n::tr("VERA:Cancel").into(),
+        Action::CloseImport => return crate::i18n::tr("VERA:Close").into(),
+        Action::OpenGameFolder => return crate::i18n::tr("VERA:OpenGameFolder").into(),
+        Action::TryAgain => return crate::i18n::tr("VERA:TryAgain").into(),
+        // The game's own labels, on the in-game cards.
+        Action::Resume => ("GUI:ResumeMission", "Resume Mission"),
+        Action::Abort => ("GUI:AbortMission", "Abort Mission"),
+        Action::Leave => ("GUI:Leave", "Quit"),
+    };
+    strings.label(key, fallback).into()
 }
 
-impl Action {
-    fn label(self, process_assets: &ProcessAssets) -> Cow<'_, str> {
-        let (key, fallback) = match self {
-            // VERA's own words: these cards show before, or without, the
-            // game's string table.
-            Self::Quit => return crate::i18n::tr("VERA:Quit").into(),
-            Self::BackToMenu => return crate::i18n::tr("VERA:BackToMenu").into(),
-            Self::ImportAssets => return crate::i18n::tr("VERA:ImportGameFiles").into(),
-            Self::ChooseFolder => return crate::i18n::tr("VERA:ChooseFolder").into(),
-            Self::CancelImport => return crate::i18n::tr("VERA:Cancel").into(),
-            Self::CloseImport => return crate::i18n::tr("VERA:Close").into(),
-            // The game's own labels, on the in-game cards.
-            Self::Resume => ("GUI:ResumeMission", "Resume Mission"),
-            Self::Abort => ("GUI:AbortMission", "Abort Mission"),
-            Self::Leave => ("GUI:Leave", "Quit"),
-        };
-        process_assets.csf_label(key, fallback).into()
-    }
-
-    /// Escape's button: the one that backs out of the card.
-    fn cancels(self) -> bool {
-        matches!(
-            self,
-            Self::Resume | Self::Quit | Self::BackToMenu | Self::CancelImport | Self::CloseImport
-        )
-    }
-
-    fn commit(self, state: &mut AppState, event_loop: &ActiveEventLoop) {
-        match self {
-            // A startup failure must not write defaults over the retail profile.
-            Self::Quit => event_loop.exit(),
-            Self::BackToMenu => App::leave_mission_result_screen(state),
-            Self::Resume => App::enter_in_game_menu_state(
-                &mut state.platform,
-                &state.renderer,
-                &mut state.frontend,
-                &mut state.match_state,
-                &state.process_assets,
-                &mut state.audio,
-                &mut state.persistence,
-                InGameMenuState::Closed,
-            ),
-            Self::Abort => App::enter_in_game_menu_state(
-                &mut state.platform,
-                &state.renderer,
-                &mut state.frontend,
-                &mut state.match_state,
-                &state.process_assets,
-                &mut state.audio,
-                &mut state.persistence,
-                InGameMenuState::AbortConfirm,
-            ),
-            Self::Leave => App::apply_in_game_modal_outcome(
-                &mut state.platform,
-                &state.renderer,
-                &state.diag,
-                &mut state.frontend,
-                &mut state.match_state,
-                &state.process_assets,
-                &mut state.audio,
-                &mut state.persistence,
-                ModalOutcome::LeaveMatch { destruct: false },
-            ),
-            // The import dialog is self-contained: it owns the step, and the
-            // picker itself belongs to the platform (`ui::asset_import`).
-            Self::ImportAssets => {
-                state.frontend.asset_import.open();
-                state.platform.window.request_redraw();
-            }
-            Self::ChooseFolder => {
-                if !crate::ui::asset_import::choose_folder() {
-                    // The build has no system picker. Say so on the card: a
-                    // button that only writes to the log looks broken.
-                    state
-                        .frontend
-                        .asset_import
-                        .fail(crate::i18n::tr("VERA:NoFolderPicker"));
-                }
-                state.platform.window.request_redraw();
-            }
-            Self::CancelImport => {
-                state.frontend.asset_import.press_right();
-                if crate::util::folder_picker::cancel_import() {
-                    state.frontend.asset_import.cancel_copy();
-                }
-                state.platform.window.request_redraw();
-            }
-            Self::CloseImport => {
-                state.frontend.asset_import.close();
-                state.platform.window.request_redraw();
-            }
-        }
-    }
-}
-
+/// A card's buttons, in click order.
 #[derive(Clone, Copy)]
-pub(crate) struct Buttons([Option<Action>; 2]);
+pub struct Buttons(&'static [Action]);
 
 impl Buttons {
-    pub(crate) const NONE: Self = Self([None, None]);
-    pub(crate) const QUIT: Self = Self([Some(Action::Quit), None]);
-    pub(crate) const BACK_TO_MENU: Self = Self([Some(Action::BackToMenu), None]);
-    pub(crate) const MISSING_MENU: Self = Self([Some(Action::Resume), Some(Action::Abort)]);
-    pub(crate) const ABORT_CONFIRM: Self = Self([Some(Action::Leave), Some(Action::Resume)]);
+    pub const NONE: Self = Self(&[]);
+    pub const QUIT: Self = Self(&[Action::Quit]);
+    pub const BACK_TO_MENU: Self = Self(&[Action::BackToMenu]);
+    pub const MISSING_MENU: Self = Self(&[Action::Resume, Action::Abort]);
+    pub const ABORT_CONFIRM: Self = Self(&[Action::Leave, Action::Resume]);
 
-    /// The card that takes input now: render draws the same card from the
-    /// same decision (`input::precedence`).
-    fn for_state(
-        platform: &crate::app::PlatformState,
-        renderer: &RendererState,
-        frontend: &FrontendState,
-        match_state: &crate::app::match_runtime::state::MatchState,
-        process_assets: &ProcessAssets,
-        persistence: &crate::app::persistence::PersistenceState,
-    ) -> Option<Self> {
-        match crate::app::input::precedence::input_layer(
-            platform,
-            renderer,
-            frontend,
-            match_state,
-            persistence,
-        ) {
-            InputLayer::Page(ModalPage::ShellError) => Some(Self::for_shell_error(
-                &frontend.asset_import,
-                process_assets,
-            )),
-            InputLayer::Screen(ScreenPage::ResultCard) => Some(Self::BACK_TO_MENU),
-            InputLayer::Screen(ScreenPage::InGameCard) => Some(
-                if match_state.match_presentation.in_game_menu == InGameMenuState::AbortConfirm {
-                    Self::ABORT_CONFIRM
-                } else {
-                    Self::MISSING_MENU
-                },
-            ),
-            _ => None,
+    pub fn for_result(has_replay: bool) -> Self {
+        if has_replay {
+            Self(&[Action::WatchReplay, Action::BackToMenu])
+        } else {
+            Self::BACK_TO_MENU
         }
     }
 
     fn actions(self) -> Vec<Action> {
-        self.0.into_iter().flatten().collect()
+        self.0.to_vec()
     }
 
     /// The startup-failure card: the plain quit, or the import dialog's step
     /// while one is open. Without a loaded installation the import is the way
-    /// out that does not need a file browser.
-    fn for_shell_error(asset_import: &AssetImport, process_assets: &ProcessAssets) -> Self {
+    /// out that does not need a file browser. The app bundle and the AppImage
+    /// without the game show the folder to copy it into, then start again.
+    pub fn for_shell_error(startup: &Startup, process_assets: &ProcessAssets) -> Self {
         use crate::ui::asset_import::ImportStep;
-        match asset_import.step() {
+        match startup.asset_import().step() {
             ImportStep::Closed
                 if crate::ui::asset_import::AVAILABLE && process_assets.manager().is_none() =>
             {
-                Self([Some(Action::ImportAssets), Some(Action::Quit)])
+                Self(&[Action::ImportAssets, Action::Quit])
+            }
+            // Try Again first, Enter's, as the card's text ends on it.
+            ImportStep::Closed if startup.files().copy_game_to().is_some() => {
+                Self(&[Action::TryAgain, Action::OpenGameFolder, Action::Quit])
             }
             ImportStep::Closed => Self::QUIT,
-            ImportStep::ChooseFolder | ImportStep::Failed(_) => {
-                Self([Some(Action::ChooseFolder), Some(Action::CancelImport)])
-            }
-            ImportStep::Copying { .. } => Self([None, Some(Action::CancelImport)]),
+            ImportStep::Choose | ImportStep::Failed(_) => Self(&[
+                Action::Choose(Pick::Folder),
+                Action::Choose(Pick::Zip),
+                Action::CancelImport,
+            ]),
+            ImportStep::Copying { .. } => Self(&[Action::CancelImport]),
             ImportStep::Cancelling => Self::NONE,
-            ImportStep::Done => Self([Some(Action::CloseImport), None]),
+            ImportStep::Done => Self(&[Action::CloseImport]),
         }
     }
 }
 
 /// The buttons the startup-failure card shows right now, for the render path
 /// that paints the same decision `handle_event` acts on.
-pub(crate) fn shell_error_buttons(
-    asset_import: &AssetImport,
-    process_assets: &ProcessAssets,
-) -> Buttons {
-    Buttons::for_shell_error(asset_import, process_assets)
+pub fn shell_error_buttons(startup: &Startup, process_assets: &ProcessAssets) -> Buttons {
+    Buttons::for_shell_error(startup, process_assets)
 }
 
-/// The card's buttons as gui nodes, in click order: the gui runs hover, press
-/// capture and Enter (the first button) / Escape (the first that backs out);
-/// the card only paints them.
-pub(crate) struct CardUi {
-    gui: Gui,
-    dialog: Option<DialogId>,
-    /// The actions and rects the nodes were built from.
-    built: Vec<(Action, RectPx)>,
-    /// The window-pixel pointer the gui last saw.
-    pointer: Option<(i32, i32)>,
-}
-
-impl Default for CardUi {
-    fn default() -> Self {
-        Self {
-            gui: Gui::new(4),
-            dialog: None,
-            built: Vec::new(),
-            pointer: None,
-        }
-    }
-}
-
-impl CardUi {
-    /// Rebuilds the nodes when the card's buttons or size changed, and moves
-    /// the gui's pointer to `cursor`: a card that appears under a still
-    /// pointer shows its hover at once.
-    fn sync(&mut self, actions: &[Action], layout: &CardLayout, cursor: (i32, i32)) {
-        let wanted: Vec<(Action, RectPx)> = actions
-            .iter()
-            .copied()
-            .zip(layout.button_rects(actions.len()))
-            .collect();
-        if self.dialog.is_none() || wanted != self.built {
-            if let Some(dialog) = self.dialog.take() {
-                let _ = self.gui.pop_dialog(dialog);
-            }
-            self.dialog = self.build(&wanted);
-            self.built = wanted;
-            self.pointer = None;
-        }
-        if self.pointer != Some(cursor) {
-            self.pointer = Some(cursor);
-            let (x, y) = cursor;
-            self.gui.input(InputEvent::PointerMove { x, y }, 0);
-        }
-    }
-
-    fn build(&mut self, buttons: &[(Action, RectPx)]) -> Option<DialogId> {
-        let root = self.gui.create(NodeKind::Dialog, None).ok()?;
-        let mut nodes = Vec::new();
-        for (_, rect) in buttons {
-            let node = self.gui.create(NodeKind::Button, Some(root)).ok()?;
-            let _ = self.gui.set(node, Prop::Rect, Value::Rect(*rect));
-            // The card acts on a left release over a button alone: a press
-            // dragged onto it, or one held since before the card showed.
-            let _ = self
-                .gui
-                .set(node, Prop::ReleaseActivates, Value::Bool(true));
-            nodes.push(node);
-        }
-        let cancel = buttons
-            .iter()
-            .zip(&nodes)
-            .find(|((action, _), _)| action.cancels())
-            .map(|(_, node)| *node);
-        for (node, prop) in [
-            (nodes.first().copied(), Prop::Default),
-            (cancel, Prop::Cancel),
-        ] {
-            let _ = node.map(|n| self.gui.set(n, prop, Value::Bool(true)));
-        }
-        self.gui.push_dialog(root, DialogKind::Page).ok()
-    }
-
-    fn index_of(&self, node: vera20k_gui::NodeId) -> Option<usize> {
-        let root = self.gui.dialog_root(self.dialog?)?;
-        self.gui
-            .tree()
-            .children(root)
-            .ok()?
-            .iter()
-            .position(|n| *n == node)
-    }
-
-    /// The button under the pointer, by click order.
-    fn hovered(&self) -> Option<usize> {
-        self.index_of(self.gui.hovered()?)
-    }
-
-    /// Feeds one input; the actions its buttons activated.
-    fn input(&mut self, event: InputEvent) -> Vec<Action> {
-        self.gui.input(event, 0);
-        self.gui
-            .drain_events()
-            .into_iter()
-            .filter_map(|event| match event {
-                UiEvent::Activated { node } => self.index_of(node),
-                _ => None,
-            })
-            .filter_map(|index| self.built.get(index).map(|(action, _)| *action))
-            .collect()
-    }
+fn sync_card(card: &mut CardUi, actions: &[Action], layout: &CardLayout, cursor: (i32, i32)) {
+    let wanted = actions
+        .iter()
+        .copied()
+        .zip(layout.button_rects(actions.len()))
+        .collect();
+    card.sync_rects(wanted, cursor);
 }
 
 /// Move the importing thread's progress and outcome into the dialog.
@@ -355,8 +147,6 @@ const FRAME_BLACK: [f32; 3] = [0.0, 0.0, 0.0];
 /// The short rule under the heading, one step down from the frame so the two
 /// red lines do not read as a single thick band.
 const RULE_DIM_RED: [f32; 3] = [0.62, 0.0, 0.0];
-/// Button core colour, before the radial falloff darkens it toward the rim.
-const FIELD_RED: [u8; 3] = [0xCE, 0x00, 0x00];
 const TEXT_YELLOW: [f32; 3] = [1.0, 1.0, 0.0];
 /// The build stamp is furniture; it stays dimmer than the message.
 const TEXT_DIM: [f32; 3] = [0.62, 0.62, 0.0];
@@ -365,10 +155,6 @@ const TEXT_DIM: [f32; 3] = [0.62, 0.62, 0.0];
 const GLOW_DEPTH: f32 = 0.3;
 const SHAPE_DEPTH: f32 = 0.2;
 const TYPE_DEPTH: f32 = 0.1;
-
-/// Radial gradient resolution. It is a smooth ramp, so a small texture
-/// stretched over the window is indistinguishable from a per-pixel one.
-const GRADIENT_TEXELS: u32 = 256;
 
 /// The card's design grid for one window size; every pixel value is a rounded
 /// multiple of the height scale so the frame stays crisp.
@@ -413,20 +199,25 @@ impl CardLayout {
         }
     }
 
-    /// Button rects in click order, centred along the card's foot.
+    /// Button rects in click order, centred along the card's foot. A row wider
+    /// than the text column, such as the import's three buttons on a portrait
+    /// tablet, narrows its buttons to fit; their labels shrink with them.
     fn button_rects(&self, count: usize) -> Vec<RectPx> {
         if count == 0 {
             return Vec::new();
         }
+        let count = count as i32;
         let gap = (12.0 * self.scale).round() as i32;
-        let total = self.button_w * count as i32 + gap * (count as i32 - 1);
+        let column = self.width - self.pad * 2 - gap * (count - 1);
+        let button_w = self.button_w.min(column / count).max(1);
+        let total = button_w * count + gap * (count - 1);
         let x = (self.width - total).max(0) / 2;
         (0..count)
             .map(|index| {
                 RectPx::new(
-                    x + index as i32 * (self.button_w + gap),
+                    x + index * (button_w + gap),
                     self.button_y,
-                    self.button_w,
+                    button_w,
                     self.button_h,
                 )
             })
@@ -434,53 +225,34 @@ impl CardLayout {
     }
 }
 
-/// Build the button face: a radial ramp from #CE0000 at the centre to black at
-/// the rim, which is what gives the Red Alert 2 button its inward glow.
-pub(crate) fn build_button_glow(gpu: &GpuContext, batch: &BatchRenderer) -> BatchTexture {
-    let size = GRADIENT_TEXELS;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let half = size as f32 / 2.0;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = (x as f32 + 0.5 - half) / half;
-            let dy = (y as f32 + 0.5 - half) / half;
-            let radius = (dx * dx + dy * dy).sqrt().min(1.0);
-            // Bright core, black rim: smooth falloff, so no banding shows.
-            let glow = (1.0 - radius).powf(1.6);
-            let index = ((y * size + x) * 4) as usize;
-            rgba[index] = (FIELD_RED[0] as f32 * glow).round() as u8;
-            rgba[index + 1] = (FIELD_RED[1] as f32 * glow).round() as u8;
-            rgba[index + 2] = (FIELD_RED[2] as f32 * glow).round() as u8;
-            rgba[index + 3] = 255;
-        }
-    }
-    batch.create_texture(gpu, &rgba, size, size)
+/// What the status card did with a window event.
+pub enum CardEvent {
+    /// No card takes input now: the event goes on.
+    Passed,
+    /// The card took the event.
+    Taken,
+    /// The card took the event, which fired these buttons (often none): the
+    /// caller commits them in order, then redraws.
+    Pressed(Vec<Action>),
 }
 
-pub(crate) fn handle_event(
-    state: &mut AppState,
+pub fn handle_event(
+    platform: &crate::app::PlatformState,
+    renderer: &RendererState,
+    screen: &crate::ui::game_screen::GameScreen,
+    input_state: &mut MatchInputState,
+    startup: &mut Startup,
+    buttons: Buttons,
     event: &WindowEvent,
-    event_loop: &ActiveEventLoop,
-) -> bool {
-    let Some(buttons) = Buttons::for_state(
-        &state.platform,
-        &state.renderer,
-        &state.frontend,
-        &state.match_state,
-        &state.process_assets,
-        &state.persistence,
-    ) else {
-        return false;
-    };
+) -> CardEvent {
     let input = match event {
         WindowEvent::CursorMoved { position, .. } => {
             // Match input keeps source pixels even while a card covers a
             // zoomed match; the card maps back through `window_cursor_position`.
-            crate::app::state::set_cursor_from_window(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &mut state.match_state.input,
+            input_state.set_cursor_from_window_in_screen(
+                platform,
+                renderer,
+                screen,
                 position.x as f32,
                 position.y as f32,
             );
@@ -491,10 +263,7 @@ pub(crate) fn handle_event(
             button: MouseButton::Left,
             ..
         } => {
-            let (x, y) = state
-                .match_state
-                .input
-                .window_cursor_position(state.renderer.tactical_zoom(&state.frontend.screen));
+            let (x, y) = input_state.window_cursor_position(renderer.tactical_zoom(screen));
             let (x, y) = (x as i32, y as i32);
             Some(match pressed {
                 ElementState::Pressed => InputEvent::PointerDown {
@@ -511,7 +280,7 @@ pub(crate) fn handle_event(
         }
         WindowEvent::KeyboardInput { event, .. } => {
             if !event.state.is_pressed() || event.repeat {
-                return true;
+                return CardEvent::Taken;
             }
             match event.physical_key {
                 PhysicalKey::Code(code) => {
@@ -520,26 +289,15 @@ pub(crate) fn handle_event(
                 _ => None,
             }
         }
-        WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => return true,
+        WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => return CardEvent::Taken,
         // Focus, resize and close retain the platform lifecycle handler.
-        _ => return false,
+        _ => return CardEvent::Passed,
     };
-    let layout = CardLayout::new(
-        state.renderer.gpu.config.width,
-        state.renderer.gpu.config.height,
-    );
-    let (x, y) = state
-        .match_state
-        .input
-        .window_cursor_position(state.renderer.tactical_zoom(&state.frontend.screen));
-    let card = &mut state.frontend.status_card;
-    card.sync(&buttons.actions(), &layout, (x as i32, y as i32));
-    let activated = input.map_or_else(Vec::new, |input| card.input(input));
-    for action in activated {
-        action.commit(state, event_loop);
-    }
-    state.platform.window.request_redraw();
-    true
+    let layout = CardLayout::new(renderer.gpu.config().width, renderer.gpu.config().height);
+    let (x, y) = input_state.window_cursor_position(renderer.tactical_zoom(screen));
+    let card = startup.status_card_mut();
+    sync_card(card, &buttons.actions(), &layout, (x as i32, y as i32));
+    CardEvent::Pressed(input.map_or_else(Vec::new, |input| card.input(input)))
 }
 
 /// Push one solid rectangle.
@@ -645,32 +403,33 @@ impl CardType {
     }
 }
 
-pub(crate) fn render(
+pub fn render(
     renderer: &RendererState,
-    frontend: &mut FrontendState,
+    screen: &crate::ui::game_screen::GameScreen,
     input: &MatchInputState,
-    process_assets: &ProcessAssets,
+    strings: &Strings,
+    startup: &mut Startup,
+    build_stamp: &str,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     title: &str,
     detail: &str,
     buttons: Buttons,
 ) {
-    apply_import_events(&mut frontend.asset_import);
-    frontend.status_screen_drawn = true;
+    apply_import_events(startup.asset_import_mut());
+    startup.mark_status_drawn();
     // The heading and the buttons are set in capitals, as the Red Alert 2
     // front end sets its own; the message keeps its case to stay readable.
     let title = title.to_uppercase();
-    let layout = CardLayout::new(renderer.gpu.config.width, renderer.gpu.config.height);
+    let layout = CardLayout::new(renderer.gpu.config().width, renderer.gpu.config().height);
     let actions = buttons.actions();
     let labels: Vec<String> = actions
         .iter()
-        .map(|action| action.label(process_assets).to_uppercase())
+        .map(|&action| action_label(action, strings).to_uppercase())
         .collect();
-    let (cursor_x, cursor_y) =
-        input.window_cursor_position(renderer.tactical_zoom(&frontend.screen));
-    let card = &mut frontend.status_card;
-    card.sync(&actions, &layout, (cursor_x as i32, cursor_y as i32));
+    let (cursor_x, cursor_y) = input.window_cursor_position(renderer.tactical_zoom(screen));
+    let card = startup.status_card_mut();
+    sync_card(card, &actions, &layout, (cursor_x as i32, cursor_y as i32));
     let hovered = card.hovered();
     let button_rects = layout.button_rects(actions.len());
     let thickness = (layout.scale.round() as i32).max(1);
@@ -838,7 +597,8 @@ pub(crate) fn render(
         // largest whole scale under it at which they all fit: a heading-sized
         // label overruns its button. One too long even at 1:1 squeezes as the
         // menus' labels do.
-        let room = layout.button_w as f32 - 8.0 * layout.scale;
+        let button_w = button_rects.first().map_or(layout.button_w, |rect| rect.w);
+        let room = button_w as f32 - 8.0 * layout.scale;
         let face = body.fitting(font, &labels, room);
         for (rect, label) in button_rects.iter().zip(&labels) {
             let fit = font.fit_line(label, (room / face.scale) as u32);
@@ -856,11 +616,11 @@ pub(crate) fn render(
         }
 
         // Build stamp at the bottom right, clear of the frame.
-        let width = stamp.text_width(font, BUILD_STAMP);
+        let width = stamp.text_width(font, build_stamp);
         stamp.push_text(
             font,
             &mut text,
-            BUILD_STAMP,
+            build_stamp,
             layout.width as f32 - layout.pad as f32 - width,
             layout.height as f32 - layout.margin as f32 - (12.0 * layout.scale),
             TEXT_DIM,
@@ -870,11 +630,11 @@ pub(crate) fn render(
 
     let draws = [
         TexturedDraw {
-            texture: &renderer.status_card_glow,
+            texture: renderer.status_card_glow(),
             instances: glows,
         },
         TexturedDraw {
-            texture: &renderer.status_screen_fill,
+            texture: renderer.status_screen_fill(),
             instances: shapes,
         },
         TexturedDraw {
@@ -882,11 +642,11 @@ pub(crate) fn render(
             instances: text,
         },
     ];
-    let targets = (view, &renderer.depth_view);
+    let targets = (view, renderer.depth_target.surface_view());
     encode_sprite_pass(gpu, batch, encoder, targets, "Utility status card", &draws);
 }
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_frontend_render))]
 mod tests {
     use super::*;
     use vera20k_gui::Key;
@@ -906,6 +666,38 @@ mod tests {
         assert!((two[0].x + span / 2 - layout.width / 2).abs() <= 1);
     }
 
+    /// The app bundle's and the AppImage's card without the game offers
+    /// their own game folder and a fresh start, Escape still quitting; a
+    /// launch the player's own files stopped keeps the plain quit.
+    #[test]
+    fn a_card_without_the_game_offers_the_own_game_folder_and_a_fresh_start() {
+        use crate::app::startup::{StartupFiles, StartupProblem};
+        use crate::assets::asset_manager::MediaArchiveMode;
+        if crate::ui::asset_import::AVAILABLE {
+            // Android imports the game instead.
+            return;
+        }
+        let assets = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false);
+        let buttons = |problem: Option<StartupProblem>, own_game_folder: Option<&str>| {
+            let files = StartupFiles {
+                config_file: None,
+                problem,
+                own_game_folder: own_game_folder.map(Into::into),
+            };
+            shell_error_buttons(&Startup::new(files, None), &assets).actions()
+        };
+        let own = Some("/data/VERA20k/ra2");
+        let offered = buttons(None, own);
+        assert_eq!(
+            offered,
+            [Action::TryAgain, Action::OpenGameFolder, Action::Quit]
+        );
+        assert!(offered[..2].iter().all(|action| !action.cancels()));
+        assert_eq!(buttons(None, None), [Action::Quit]);
+        let settings = Some(StartupProblem::Settings(None));
+        assert_eq!(buttons(settings, own), [Action::Quit]);
+    }
+
     #[test]
     fn card_buttons_take_hover_clicks_and_enter_escape_from_the_gui() {
         let layout = CardLayout::new(800, 600);
@@ -915,12 +707,12 @@ mod tests {
         };
         let mut card = CardUi::default();
         // A card shown under a still pointer hovers at once.
-        card.sync(&actions, &layout, (resume.x + 1, resume.y + 1));
+        sync_card(&mut card, &actions, &layout, (resume.x + 1, resume.y + 1));
         assert_eq!(card.hovered(), Some(1));
         assert_eq!(card.input(InputEvent::Key(Key::Enter)), [Action::Leave]);
         assert_eq!(card.input(InputEvent::Key(Key::Escape)), [Action::Resume]);
         let (x, y) = (leave.x + 2, leave.y + 2);
-        card.sync(&actions, &layout, (x, y));
+        sync_card(&mut card, &actions, &layout, (x, y));
         let button = vera20k_gui::MouseButton::Left;
         assert!(
             card.input(InputEvent::PointerDown { x, y, button })
@@ -936,7 +728,7 @@ mod tests {
                 .is_empty()
         );
         let (x, y) = (resume.x + 2, resume.y + 2);
-        card.sync(&actions, &layout, (x, y));
+        sync_card(&mut card, &actions, &layout, (x, y));
         assert_eq!(
             card.input(InputEvent::PointerUp { x, y, button }),
             [Action::Resume]
@@ -956,10 +748,16 @@ mod tests {
 
     #[test]
     fn buttons_sit_clear_of_the_frame() {
-        let layout = CardLayout::new(1920, 1080);
-        for rect in layout.button_rects(2) {
-            assert!(rect.y + rect.h <= layout.height - layout.margin);
-            assert!(rect.x >= layout.margin);
+        // The import's three buttons on a portrait tablet (Android 16 ignores
+        // the manifest's landscape there) would run past the right edge at
+        // their full width.
+        for (width, height, count) in [(1920, 1080, 2), (2400, 3392, 3)] {
+            let layout = CardLayout::new(width, height);
+            for rect in layout.button_rects(count) {
+                assert!(rect.y + rect.h <= layout.height - layout.margin);
+                assert!(rect.x >= layout.margin, "{width}x{height}: {rect:?}");
+                assert!(rect.x + rect.w <= layout.width - layout.margin);
+            }
         }
     }
 

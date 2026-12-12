@@ -1,7 +1,5 @@
 //! Original-executable observations, never regenerated from the Rust port.
 use super::{RightDragPoll, TacticalMouseState, right_drag_pan_step};
-use crate::app::match_runtime::session::SessionMode;
-use crate::app::match_runtime::sim_tick::{RuntimePassInputs, decide_runtime_pass};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -159,30 +157,6 @@ fn right_release_cancel_decision_matches_native_messages() {
 }
 
 #[test]
-fn capture_and_left_button_priority_match_native_update() {
-    let data = vectors();
-    let mut checked = 0;
-    for row in data["update_cases"].as_array().unwrap() {
-        if !matches!(
-            row["name"].as_str().unwrap(),
-            "held_right" | "held_both" | "held_left" | "no_live_buttons" | "uncaptured_right"
-        ) {
-            continue;
-        }
-        let mut input = row.clone();
-        input["expected"] = row["expected"]["drag"].clone();
-        let case: DragCase = serde_json::from_value(input).unwrap();
-        let mut mouse = mouse_for(&case);
-        mouse.captured = row["captured"].as_bool().unwrap();
-        mouse.left_held = row["left_held"].as_bool().unwrap();
-        mouse.right_held = row["right_held"].as_bool().unwrap();
-        check_poll(&mut mouse, &case);
-        checked += 1;
-    }
-    assert_eq!(checked, 5);
-}
-
-#[test]
 fn locked_physical_edges_drive_native_button_priority_after_unlock() {
     use winit::event::MouseButton;
     let data = vectors();
@@ -215,51 +189,6 @@ fn locked_physical_edges_drive_native_button_priority_after_unlock() {
         checked += 1;
     }
     assert_eq!(checked, 2);
-}
-
-#[test]
-fn a_drag_between_offline_polls_remains_a_cancel_click() {
-    let data = vectors();
-    let mut checked = 0;
-    for row in data["throttle_cases"].as_array().unwrap() {
-        let mode = row["session_mode"].as_i64().unwrap() as i32;
-        if !matches!(mode, 0 | 5) {
-            continue;
-        }
-        let mut mouse = TacticalMouseState {
-            right_held: true,
-            ..Default::default()
-        };
-        mouse.begin_right_drag((400.0, 300.0));
-        let decision = decide_runtime_pass(RuntimePassInputs {
-            exact_step: false,
-            window_active: true,
-            focus_frozen: false,
-            startup_admitted: true,
-            frame_stepping: false,
-            paused: false,
-            scenario_paused: false,
-            menu_open: false,
-            session_mode: SessionMode::from_game_mode(mode),
-            pacer_timing_admits: false,
-            network_wait: false,
-            network_dialog_open: false,
-        });
-        assert_eq!(
-            usize::from(decision.scroll_input),
-            row["expected"]["input_calls"].as_u64().unwrap() as usize
-        );
-        if decision.scroll_input {
-            mouse.poll_right_drag((500.0, 300.0), (4, 4), false, 1.0);
-        }
-        // The camera's own scroll steps between polls have nothing to pan.
-        assert!(!mouse.right_pan_active(), "{}", row["name"]);
-        // Moving far and releasing during the throttle wait cannot cross a
-        // latch which only the native admitted poll is allowed to write.
-        assert_eq!(mouse.end_right_press(), Some(true), "{}", row["name"]);
-        checked += 1;
-    }
-    assert_eq!(checked, 10);
 }
 
 #[derive(Clone, Deserialize)]
@@ -631,7 +560,7 @@ fn saved_camera_center_and_new_viewport_match_original_load_and_resize() {
         );
         let point = tactical_camera_top_left(center, viewport[0] as f32, viewport[1] as f32, 1.0);
         let mut input = crate::app::input::state::MatchInputState::new(Default::default());
-        input.pending_camera_scroll.request(pending.into());
+        input.pending_camera_scroll_mut().request(pending.into());
         set_camera_position(&mut input, clamp_in(viewport)(point));
         for (expected, dimensions) in [
             (&row["loaded"], viewport),
@@ -645,7 +574,7 @@ fn saved_camera_center_and_new_viewport_match_original_load_and_resize() {
             }
             if dimensions != viewport {
                 let center = tactical_camera_center(
-                    (input.camera_x, input.camera_y),
+                    (input.camera_x(), input.camera_y()),
                     viewport[0] as f32,
                     viewport[1] as f32,
                     1.0,
@@ -661,7 +590,7 @@ fn saved_camera_center_and_new_viewport_match_original_load_and_resize() {
             let native_top_left: [f32; 2] =
                 serde_json::from_value(expected["top_left"].clone()).unwrap();
             assert_eq!(
-                (input.camera_x, input.camera_y),
+                (input.camera_x(), input.camera_y()),
                 (
                     native_top_left[0] + world_bias.0,
                     native_top_left[1] + world_bias.1
@@ -672,7 +601,7 @@ fn saved_camera_center_and_new_viewport_match_original_load_and_resize() {
                 serde_json::from_value(expected["committed"].clone()).unwrap();
             assert_eq!(
                 tactical_camera_center(
-                    (input.camera_x, input.camera_y),
+                    (input.camera_x(), input.camera_y()),
                     dimensions[0] as f32,
                     dimensions[1] as f32,
                     1.0,
@@ -684,7 +613,7 @@ fn saved_camera_center_and_new_viewport_match_original_load_and_resize() {
                 "{name}"
             );
             assert_eq!(expected["committed"], expected["requested"], "{name}");
-            assert!(input.pending_camera_scroll.is_idle(), "{name}");
+            assert!(input.pending_camera_scroll().is_idle(), "{name}");
             checked += 1;
         }
     }

@@ -7,6 +7,9 @@ use super::*;
 use crate::map::resolved_terrain::test_flat_ground_grid;
 use crate::sim::components::BuildingUp;
 use crate::sim::world::PlacementEvidence;
+use crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::world_spawn::spawn_object_limbo_at_height;
 use serde_json::Value;
 
 fn corpus() -> &'static Value {
@@ -14,19 +17,52 @@ fn corpus() -> &'static Value {
 }
 
 fn constructed(control: [i32; 3], origin: i32) -> (Simulation, RuleSet, u64) {
-    let mut rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-        "[BuildingTypes]\n0=B\n[B]\nStrength=100\n",
-    ))
+    constructed_with("", control, origin)
+}
+
+fn constructed_with(
+    extra_general: &str,
+    control: [i32; 3],
+    origin: i32,
+) -> (Simulation, RuleSet, u64) {
+    let mut rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(&format!(
+        "{extra_general}[BuildingTypes]\n0=B\n[B]\nStrength=100\n"
+    )))
     .unwrap();
     rules.set_buildup_control_for_test("B", control);
     let mut sim = Simulation::new();
     sim.session.set_binary_frame_for_test(origin as u32);
     sim.session.game_options_mut_for_test().game_speed = 0;
-    sim.install_resolved_terrain_for_new_map(test_flat_ground_grid(16));
+    install_resolved_terrain_for_new_map(
+        &mut sim.terrain_objects,
+        &mut sim.houses,
+        &mut sim.movement_pass_cache,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.shared_cell_dummy,
+        &mut sim.map.real_cell_bridge_flags_0x1180,
+        &mut sim.map.dynamic_terrain_cells,
+        &mut sim.map.ice_cracks,
+        test_flat_ground_grid(16),
+    );
     crate::sim::arena_fixture::supply_native_map(&mut sim);
-    let id = sim
-        .spawn_object_limbo_at_height("B", "Americans", 5, 5, 0, 0, &rules)
-        .unwrap();
+    let id = spawn_object_limbo_at_height(
+        &mut sim.substrate,
+        &mut sim.interner,
+        &sim.session,
+        &sim.object_placement_scope,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.houses,
+        &mut sim.planning,
+        "B",
+        "Americans",
+        5,
+        5,
+        0,
+        0,
+        &rules,
+    )
+    .unwrap();
     assert!(
         sim.reveal_constructed_object_at_height(
             id,
@@ -65,18 +101,16 @@ fn construction_completes_within_its_native_object_visit() {
         };
         sim.substrate
             .entities
-            .get_mut(id)
-            .unwrap()
-            .install_building_up(entry, 0);
+            .install_building_up_for_test(id, entry, 0);
         if route == "player" {
             // Original4FB4A6 ->43CD01. This inherited primitive row supplies
             // the already selected yard; the production PLACE test exercises
             // its actual selection, HELLO, C and first-contact teardown.
-            sim.substrate
-                .entities
-                .get_mut(id)
-                .unwrap()
-                .begin_building_body(crate::sim::building_construction::BuildingBodyMode::Idle, 0);
+            sim.substrate.entities.begin_building_body(
+                id,
+                crate::sim::building_construction::BuildingBodyMode::Idle,
+                0,
+            );
         }
         let mut completed_at = None;
         for frame in row["frames"].as_array().unwrap() {
@@ -84,9 +118,13 @@ fn construction_completes_within_its_native_object_visit() {
             sim.session.set_binary_frame_for_test(now);
             sim.object_ai_visit_one(id, Some(&rules), &mut ObjectAiCtx::default());
             let entity = sim.substrate.entities.get(id).unwrap();
+            let stage_value = sim.substrate.entities.construction_stage_value(id).unwrap();
             let context = format!("{} frame{now}", input["name"]);
-            if crate::sim::building_construction::native_route::assert_frame(
-                entity, frame, &context,
+            if crate::sim::building_construction_tests::native_route::assert_frame(
+                entity,
+                stage_value,
+                frame,
+                &context,
             ) {
                 completed_at = Some(now as i32);
                 break;
@@ -121,15 +159,40 @@ fn construction_matches_the_original_mission_visits() {
         let origin = frames[0]["timer"][0].as_i64().unwrap() as i32 - 1;
         let control = serde_json::from_value(input["control"].clone()).unwrap();
         let (mut sim, rules, id) = constructed(control, origin);
-        sim.substrate
-            .entities
-            .get_mut(id)
-            .unwrap()
-            .install_building_up(BuildingUp::placed_by_computer(control, origin), origin);
+        sim.substrate.entities.install_building_up_for_test(
+            id,
+            BuildingUp::placed_by_computer(control, origin),
+            origin,
+        );
         for frame in frames {
             let now = origin + frame["frame"].as_i64().unwrap() as i32;
             sim.session.set_binary_frame_for_test(now as u32);
-            update_animation(&mut sim, id, &rules);
+            update_animation(
+                sim.object_placement_scope_depth(),
+                &mut sim.substrate,
+                &mut sim.interner,
+                &sim.building_upgrade_art_names,
+                &mut sim.terrain_objects,
+                &sim.ore_growth_config,
+                &mut sim.ore_growth_state,
+                &sim.session,
+                &mut sim.scenario_rng,
+                &mut sim.native_unique_ids,
+                &mut sim.fog,
+                &mut sim.lifecycle_test_events,
+                &mut sim.sound_events,
+                &mut sim.projectiles,
+                &mut sim.waves,
+                &sim.houses,
+                &mut sim.expiry_listeners,
+                &mut sim.map,
+                &mut sim.dirty_cells,
+                &sim.power_states,
+                &sim.super_weapons,
+                &mut sim.alpha_shapes,
+                id,
+                &rules,
+            );
             dispatch(
                 &mut sim,
                 id,
@@ -164,7 +227,7 @@ fn construction_matches_the_original_mission_visits() {
                 frame["done"].as_u64().unwrap(),
                 "{context}: ready"
             );
-            let stage = entity.native_stage();
+            let stage = sim.substrate.entities.stage(id).unwrap();
             assert_eq!(
                 i64::from(stage.value()),
                 frame["stage"].as_i64().unwrap(),
@@ -205,4 +268,43 @@ fn construction_matches_the_original_mission_visits() {
         compared += 1;
     }
     assert_eq!(compared, 5);
+}
+
+/// Phobos `BuildingStartFacing` replaces the byte the construction site writes
+/// at its ready step (`0x449AFE`); the port must keep the ruled direction after
+/// the buildup, not snap back to the dormant north.
+#[test]
+fn a_ruled_start_facing_survives_the_construction_mission() {
+    let corpus = corpus();
+    let row = corpus["route"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["input"]["route"] == "computer")
+        .expect("a computer construction route");
+    let control = serde_json::from_value(row["input"]["control"].clone()).unwrap();
+    for (extra_general, expected) in [("[General]\nBuildingStartFacing=64\n", 64u8), ("", 0)] {
+        let (mut sim, rules, id) = constructed_with(extra_general, control, 0);
+        sim.substrate.entities.install_building_up_for_test(
+            id,
+            BuildingUp::placed_by_computer(control, 0),
+            0,
+        );
+        for frame in row["frames"].as_array().unwrap() {
+            let now = frame["frame"].as_u64().unwrap() as u32;
+            sim.session.set_binary_frame_for_test(now);
+            sim.object_ai_visit_one(id, Some(&rules), &mut ObjectAiCtx::default());
+        }
+        let entity = sim.substrate.entities.get(id).expect("built");
+        assert_eq!(
+            i64::from(entity.mission.current().raw()),
+            5,
+            "{extra_general:?}: the ready step queued Guard"
+        );
+        assert_eq!(
+            entity.body_facing_dir(sim.session.binary_frame()),
+            expected,
+            "{extra_general:?}: the direction after the buildup"
+        );
+    }
 }

@@ -89,10 +89,17 @@ pub(crate) trait AoECellPrelude {
 }
 
 struct AoEWallDamageHost<'borrow, 'prelude> {
+    buildings: Option<crate::sim::cell_kernel::WallBuildings<'borrow>>,
     prelude: &'borrow mut Option<&'prelude mut dyn AoECellPrelude>,
 }
 
 impl WallDamageTransactionHost for AoEWallDamageHost<'_, '_> {
+    fn wall_buildings(&self) -> Option<&dyn crate::sim::sim_geo::WallBuildingConnect> {
+        self.buildings
+            .as_ref()
+            .map(|b| b as &dyn crate::sim::sim_geo::WallBuildingConnect)
+    }
+
     fn dirty_step(&mut self, step: WallDirtyStep, packed_coord: (u16, u16)) {
         if let Some(prelude) = self.prelude.as_deref_mut() {
             prelude.wall_dirty_step(step, packed_coord);
@@ -143,16 +150,21 @@ pub(crate) fn tiberium_reduction_cell_admitted(
 /// `0x00447AC0`, Cell `0x00486840`). Native's `IsAreaFire` and subsequent
 /// weapon read both use `GetDeployWeapon @ 0x0070E120`; this pure selection is
 /// resolved once here and consumes no RNG or mutable state.
+#[cfg(test)]
 pub fn techno_triggers_cell_inset(
-    world: &crate::sim::world::Simulation,
+    entities: &EntityStore,
+    voxel_anims: &crate::sim::voxel_anim::VoxelAnimStore,
+    interner: &StringInterner,
+    terrain_objects: &crate::sim::terrain_object::TerrainObjectStore,
+    terrain: Option<&ResolvedTerrainGrid>,
     techno_id: u64,
     target: super::TargetKind,
     rules: &RuleSet,
 ) -> bool {
-    let Some(techno) = world.substrate.entities.get(techno_id) else {
+    let Some(techno) = entities.get(techno_id) else {
         return false;
     };
-    let Some(object_type) = world.interner.object_type(techno.type_ref(), rules) else {
+    let Some(object_type) = interner.object_type(techno.type_ref(), rules) else {
         return false;
     };
     let (_, deployed) = super::combat_weapon::deploy_weapon(object_type, techno.veterancy.rank());
@@ -172,20 +184,23 @@ pub fn techno_triggers_cell_inset(
     // Keep the native GetCoords (+0x48) dispatch in ground_pose/target_get_coords
     // so Buildings, Cells and Terrain targets do not fall back to raw Location
     // fields or a fabricated point.
-    let cells = world
-        .resolved_terrain
-        .as_ref()
-        .map(NativeCellQuery::canonical);
+    let cells = terrain.map(NativeCellQuery::canonical);
     let Some(techno_coords) = crate::sim::movement::ground_pose::target_get_coords(
         super::TargetKind::Entity(techno_id),
-        world,
+        entities,
+        voxel_anims,
+        terrain_objects,
         cells.as_ref(),
     ) else {
         return false;
     };
-    let Some(target_coords) =
-        crate::sim::movement::ground_pose::target_get_coords(target, world, cells.as_ref())
-    else {
+    let Some(target_coords) = crate::sim::movement::ground_pose::target_get_coords(
+        target,
+        entities,
+        voxel_anims,
+        terrain_objects,
+        cells.as_ref(),
+    ) else {
         return false;
     };
     let techno_x = crate::util::lepton::lepton_to_cell_packed(techno_coords.x);
@@ -205,6 +220,7 @@ pub fn techno_triggers_cell_inset(
     cell_inset_distance_within_threshold(distance, threshold)
 }
 
+#[cfg(test)]
 fn cell_inset_distance_within_threshold(distance: i16, threshold: f32) -> bool {
     if threshold.is_nan() {
         // Native FCOMP sets the unordered C0/C3 flags; TEST AH, 0x41 is then
@@ -345,7 +361,7 @@ fn air_impact_from_layer_z(
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CellTargetDetach {
+pub struct CellTargetDetach {
     pub listener_id: u64,
     pub restored: bool,
     pub cleared: bool,
@@ -368,13 +384,13 @@ pub(crate) struct AoEDamageResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AreaDamageReceiver {
+pub enum AreaDamageReceiver {
     Entity(EntityDamageEvent),
     Terrain(TerrainDamageEvent),
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TerrainCollectionView<'a> {
+pub struct TerrainCollectionView<'a> {
     pub store: &'a crate::sim::terrain_object::TerrainObjectStore,
 }
 
@@ -499,6 +515,9 @@ pub(crate) struct AoECollector {
     /// Whether Ares plays in this game, read once at the entry: the cells
     /// walked and the record limit must not change under the collector.
     ares: bool,
+    /// VERA improvement (`[General] CollapseIsolatedFences=`, default true):
+    /// post-destruction collapse of newly isolated crushable wall/fence posts.
+    collapse_isolated_fences: bool,
     /// [`crate::sim::scenario_session::ScenarioSession::truce_harvester_types`]:
     /// the `HarvesterUnit=` types while ScenarioFlags bit 0x800 is set.
     truce_harvesters: Vec<crate::sim::intern::InternedId>,
@@ -572,17 +591,20 @@ impl AoECollector {
             .get(origin.source_id)
             .and_then(|source| interner.object_type(source.type_ref(), rules))
             .is_some_and(|source_type| source_type.damage_self);
+        let allow_damage_on_self = rules.allow_damage_on_self_for(warhead);
         let ground_source_admitted = handles
             .is_some_and(|handles| handles.is_crush(origin.warhead_ref))
             || source_damage_self
-            || rules.allow_damage_on_self_for(warhead);
+            || allow_damage_on_self;
         // Retail's airborne phase admits the source unconditionally. Phobos
         // `MapClass_DamageArea_AirDamageSelfFix @ 0x00489416` applies the same
         // DamageSelf/AllowDamageOnSelf rule there (CrushWarhead does not).
-        #[cfg(feature = "phobos")]
-        let air_source_admitted = source_damage_self || rules.allow_damage_on_self_for(warhead);
-        #[cfg(not(feature = "phobos"))]
-        let air_source_admitted = true;
+        // The bug fix is part of Phobos, so it applies only while Phobos plays.
+        let air_source_admitted = if rules.phobos() {
+            source_damage_self || allow_damage_on_self
+        } else {
+            true
+        };
 
         let cell_spread = warhead.cell_spread_f64;
 
@@ -690,6 +712,7 @@ impl AoECollector {
             exact_impact,
             native_occupancy: native_occupancy.is_some(),
             ares: rules.ares(),
+            collapse_isolated_fences: rules.general.collapse_isolated_fences,
             truce_harvesters,
             result,
         })
@@ -700,6 +723,7 @@ impl AoECollector {
         dx: i16,
         dy: i16,
         warhead: &WarheadType,
+        buildings: Option<crate::sim::cell_kernel::WallBuildings<'_>>,
         layer_context: &mut AoELayerContext<'_>,
         cell_prelude: &mut Option<&mut dyn AoECellPrelude>,
     ) -> AoESpreadCell {
@@ -751,6 +775,8 @@ impl AoECollector {
             initial_wall,
             self.base_damage,
             warhead,
+            buildings,
+            self.collapse_isolated_fences,
             layer_context,
             cell_prelude,
             &mut self.result,
@@ -1018,7 +1044,23 @@ pub(crate) fn apply_aoe_damage_with_terrain_and_scenario<O: Into<AoEDamageOrigin
         return AoEDamageResult::default();
     };
     for (dx, dy) in cell_spread::area_damage_cells(warhead.cell_spread_f64, rules.ares()) {
-        let cell = collector.prepare_cell(dx, dy, warhead, &mut layer_context, &mut cell_prelude);
+        let buildings =
+            layer_context
+                .occupancy
+                .map(|occupancy| crate::sim::cell_kernel::WallBuildings {
+                    occupancy,
+                    entities,
+                    interner,
+                    rules,
+                });
+        let cell = collector.prepare_cell(
+            dx,
+            dy,
+            warhead,
+            buildings,
+            &mut layer_context,
+            &mut cell_prelude,
+        );
         collector.capture_cell(&cell, entities, &layer_context, terrain_objects);
     }
     collector.finish(entities, &layer_context, warhead)
@@ -1029,6 +1071,8 @@ fn route_wall_before_cell_objects(
     initial_wall: Option<(bool, bool)>,
     raw_damage: i32,
     warhead: &WarheadType,
+    buildings: Option<crate::sim::cell_kernel::WallBuildings<'_>>,
+    collapse_isolated_fences: bool,
     context: &mut AoELayerContext<'_>,
     cell_prelude: &mut Option<&mut dyn AoECellPrelude>,
     _result: &mut AoEDamageResult,
@@ -1056,6 +1100,7 @@ fn route_wall_before_cell_objects(
 
     let _wall_result = {
         let mut host = AoEWallDamageHost {
+            buildings,
             prelude: cell_prelude,
         };
         damage_wall_overlay_with_runtime_host(
@@ -1066,10 +1111,18 @@ fn route_wall_before_cell_objects(
             routed_damage,
             rng,
             Some(&mut host),
+            collapse_isolated_fences,
         )
     };
     #[cfg(any(test, feature = "test-support"))]
     _result.wall_mutations.extend(_wall_result.mutations);
+}
+
+pub(super) fn warhead_damages_wall(
+    warhead: &WarheadType,
+    wall_flags: &crate::rules::overlay_types::OverlayTypeFlags,
+) -> bool {
+    warhead.wall || warhead.wall_absolute_destroyer || (warhead.wood && wall_flags.armor_is_wood)
 }
 
 fn select_object_damage_layer(
@@ -1173,9 +1226,10 @@ fn push_airborne_aoe_damage(
     rules: &RuleSet,
     interner: &StringInterner,
 ) {
-    // Phobos `MapClass_DamageArea_AirDamageSelfFix @ 0x00489416`: the airborne
-    // phase skips its own source unless DamageSelf or AllowDamageOnSelf admits
-    // it. A non-Phobos build keeps retail's unconditional admission.
+    // Phobos `MapClass_DamageArea_AirDamageSelfFix @ 0x00489416`: while Phobos
+    // plays, the airborne phase skips its own source unless DamageSelf or
+    // AllowDamageOnSelf admits it. A game with Phobos off keeps retail's
+    // unconditional admission.
     if entity_id == source_id && !source_self_admitted {
         return;
     }
@@ -1264,7 +1318,7 @@ fn push_entity_aoe_damage(
     // Apply_area_damage's selected ground/deck list excludes the source object
     // unless its type opts into DamageSelf, the warhead is Rules.CrushWarhead,
     // or Phobos AllowDamageOnSelf admits the firer. Airborne collection is a
-    // separate native phase and deliberately does not use this admission gate.
+    // separate native phase with its own `air_source_admitted` gate.
     if entity_id == source_id && !source_self_admitted {
         return;
     }
@@ -1375,6 +1429,30 @@ fn push_terrain_aoe_damage(
             ry: scan_ry,
             damage: base_damage,
             distance_leptons,
+            warhead_ref,
+            near_center_ic_isolation_eligible: false,
+        });
+    }
+    // Phobos `Hooks.VeinholeMonster.cpp` at `0x00489671`: the hit cell's
+    // overlay type must have `IsVeinholeMonster=yes`, so only the hole cell
+    // forwards to the monster Terrain instance. The monster is not a Cell
+    // occupant, so this lookup is separate from `members_at`.
+    if let Some(stable_id) = view.store.veinhole_monster_at((scan_rx, scan_ry))
+        && view
+            .store
+            .get(stable_id)
+            .is_some_and(|object| object.is_live())
+    {
+        // `VeinholeMonsterClass::ReceiveDamage(&damage, 0, ...)`: the hook
+        // passes distance 0, so the monster takes the cell packet without
+        // warhead distance falloff.
+        result.push_terrain(TerrainDamageEvent {
+            damage_writeback: None,
+            stable_id,
+            rx: scan_rx,
+            ry: scan_ry,
+            damage: base_damage,
+            distance_leptons: 0,
             warhead_ref,
             near_center_ic_isolation_eligible: false,
         });

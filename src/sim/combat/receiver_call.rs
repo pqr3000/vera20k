@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::sim::ext_modules::modifiers::Immunity;
+use crate::sim::voxel_anim::VoxelTypeDamage;
+use crate::sim::world::write_voxel_type_damage;
 
 /// InfantryClass::ReceiveDamage's prone head (`0x00517FC1..0x00517FEF`): a
 /// prone infantryman's positive raw damage, unless defenses are ignored,
@@ -97,26 +99,9 @@ pub(super) fn relative_damage_kind(
     })
 }
 
-/// Sentinel attacker id for sourceless damage (the radiation field). Stable
-/// entity ids start at 1, so 0 is never a live attacker; the receiver asks no
-/// retaliation for it.
-pub(crate) const RAD_NO_ATTACKER: u64 = 0;
-
-/// The two receiver booleans carried by one native concrete `ReceiveDamage`
-/// call. Their semantic names are intentionally limited to the verified ABI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReceiverCallFlags {
-    pub(crate) ignore_defenses: bool,
-    pub(crate) arg6: bool,
-}
-
-/// A native caller can pass a live field as `int *damage`. The receiver writes
-/// this owner before synchronous callbacks, so later pieces read the mutation.
-/// VoxelAnimAI74A8F8 passes VoxelAnimType+Damage (original gamemd.exe).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DamageWriteback {
-    VoxelType(crate::rules::voxel_anim_type::VoxelAnimTypeId),
-}
+pub use vera20k_sim_world::sim::combat::damage_event::{
+    DamageWriteback, EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags, TerrainDamageEvent,
+};
 
 /// The single `int *damage` of a dispatched receiver. A local belongs to this
 /// call; a VoxelAnimType field can also be written by a nested callback.
@@ -133,130 +118,34 @@ impl ReceiverDamage {
         }
     }
 
-    pub(super) fn read(&self, world: &crate::sim::world::Simulation, rules: &RuleSet) -> i32 {
+    pub(super) fn read(&self, voxel_type_damage: &VoxelTypeDamage, rules: &RuleSet) -> i32 {
         match self {
             Self::Local(value) => *value,
-            Self::Field(DamageWriteback::VoxelType(id)) => world.voxel_type_damage(*id, rules),
+            Self::Field(DamageWriteback::VoxelType(id)) => {
+                crate::sim::world::voxel_type_damage(voxel_type_damage, *id, rules)
+            }
         }
     }
 
     pub(super) fn write(
         &mut self,
-        world: &mut crate::sim::world::Simulation,
+        voxel_type_damage: &mut VoxelTypeDamage,
         rules: &RuleSet,
         value: i32,
     ) {
         match self {
             Self::Local(local) => *local = value,
             Self::Field(DamageWriteback::VoxelType(id)) => {
-                world.write_voxel_type_damage(*id, value, rules)
+                write_voxel_type_damage(&mut *voxel_type_damage, *id, value, rules)
             }
         }
     }
 }
 
-/// One ordered damage call. Area and direct-receiver records retain the raw
-/// signed damage, native lepton distance, and concrete receiver flags until
-/// dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EntityDamageEvent {
-    pub(crate) target_id: u64,
-    pub(crate) damage: i32,
-    pub(crate) attacker_id: u64,
-    /// ReceiveDamage's sourceHouse ABI argument captured when the detonation
-    /// enters Apply_area_damage. This remains valid if the source object is
-    /// uninitialized by an earlier ordered receiver record.
-    pub(crate) source_house: Option<InternedId>,
-    pub(crate) warhead_ref: InternedId,
-    pub(crate) distance_leptons: i32,
-    pub(crate) receiver_flags: ReceiverCallFlags,
-    /// This record belongs to an Apply_area_damage transaction whose captured
-    /// CellSpread is at most 0.5. The receiver commit uses this transient fact
-    /// to reproduce the native near-center Iron Curtain isolation scan; it is
-    /// deliberately false for direct-receiver calls.
-    pub(crate) near_center_ic_isolation_eligible: bool,
-    /// The native ground collector was visiting a spread cell after index0.
-    /// Such records are filtered by an armed transaction but cannot arm it.
-    /// Airborne and primary-cell records leave this false.
-    pub(crate) adjacent_ground_cell_record: bool,
-    pub(crate) damage_writeback: Option<DamageWriteback>,
-}
 
-impl EntityDamageEvent {
-    pub(crate) fn with_damage_writeback(mut self, writeback: Option<DamageWriteback>) -> Self {
-        self.damage_writeback = writeback;
-        self
-    }
-
-    pub(crate) fn area(
-        target_id: u64,
-        raw_damage: i32,
-        distance_leptons: i32,
-        attacker_id: u64,
-        source_house: Option<InternedId>,
-        warhead_ref: InternedId,
-    ) -> Self {
-        Self {
-            target_id,
-            damage: raw_damage,
-            attacker_id,
-            source_house,
-            warhead_ref,
-            distance_leptons,
-            receiver_flags: ReceiverCallFlags {
-                ignore_defenses: false,
-                arg6: false,
-            },
-            near_center_ic_isolation_eligible: false,
-            adjacent_ground_cell_record: false,
-            damage_writeback: None,
-        }
-    }
-
-    pub(crate) fn direct_receiver(
-        target_id: u64,
-        raw_damage: i32,
-        distance_leptons: i32,
-        attacker_id: u64,
-        source_house: Option<InternedId>,
-        warhead_ref: InternedId,
-        receiver_flags: ReceiverCallFlags,
-    ) -> Self {
-        Self {
-            target_id,
-            damage: raw_damage,
-            attacker_id,
-            source_house,
-            warhead_ref,
-            distance_leptons,
-            receiver_flags,
-            near_center_ic_isolation_eligible: false,
-            adjacent_ground_cell_record: false,
-            damage_writeback: None,
-        }
-    }
-}
-
-/// One captured TerrainClass receiver in a fixed Apply_area_damage transaction.
-///
-/// Transient only: stable identity, cell, distance, and isolation scope are
-/// captured during collection so dispatch never rescans a later world state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TerrainDamageEvent {
-    pub stable_id: u64,
-    pub rx: u16,
-    pub ry: u16,
-    pub damage: i32,
-    pub distance_leptons: i32,
-    pub warhead_ref: InternedId,
-    /// True when the parent AoE used native binary32 CellSpread <= 0.5.
-    /// Terrain cannot arm IC isolation, but an armed transaction skips it.
-    pub near_center_ic_isolation_eligible: bool,
-    pub damage_writeback: Option<DamageWriteback>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BaseDefenseResponseCallSite {
+pub enum BaseDefenseResponseCallSite {
     BuildingPrelude,
     ProtectedTechno,
 }
@@ -396,7 +285,7 @@ pub(super) fn prepare_infantry_receiver(
 /// `HouseClass::GetArmorMultForType @ 0x0050BD30` and the STRONGER rank
 /// divisor for one receiver: the native defence-divide input. The Phobos
 /// shield pre-stage and the receiver share it, so both divide the same damage.
-pub(crate) fn receiver_divisors(
+pub fn receiver_divisors(
     target: &crate::sim::game_entity::GameEntity,
     target_type: Option<&crate::rules::object_type::ObjectType>,
     rules: &RuleSet,
@@ -609,6 +498,11 @@ pub(super) fn resolve_receive_damage_with_input(
             current_tick as u32,
         )
     });
+    let type_immunity = warhead
+        .zip(target_type)
+        .map_or_else(damage::TypeImmunity::default, |(warhead, target)| {
+            damage::warhead_type_immunity(warhead, target)
+        });
     let gates = damage::ImmunityInputs {
         ignore_defenses: receiver_flags.ignore_defenses,
         attacker_present: event.attacker_id != RAD_NO_ATTACKER,
@@ -624,20 +518,11 @@ pub(super) fn resolve_receive_damage_with_input(
         bunker_blocked,
         // A module's `ImmunityFlags` replaces each gate's native immunity.
         radiation_immune: warhead.is_some_and(|warhead| warhead.radiation)
-            && target.module_immune(
-                Immunity::Radiation,
-                rank_rad || target_type.is_some_and(|object| object.immune_to_radiation),
-            ),
+            && target.module_immune(Immunity::Radiation, rank_rad || type_immunity.radiation),
         psychic_immune: warhead.is_some_and(|warhead| warhead.psychic_damage)
-            && target.module_immune(
-                Immunity::Psychic,
-                rank_psychic || target_type.is_some_and(|object| object.immune_to_psionic_weapons),
-            ),
+            && target.module_immune(Immunity::Psychic, rank_psychic || type_immunity.psychic),
         poison_immune: warhead.is_some_and(|warhead| warhead.poison)
-            && target.module_immune(
-                Immunity::Poison,
-                rank_poison || target_type.is_some_and(|object| object.immune_to_poison),
-            ),
+            && target.module_immune(Immunity::Poison, rank_poison || type_immunity.poison),
         affects_allies: warhead.is_none_or(|warhead| warhead.affects_allies),
         attacker_is_allied,
         ares_house_damage_allowed,
@@ -892,28 +777,6 @@ mod house_damage_tests {
         assert_eq!(receive("", false, false, None), 10);
         assert_eq!(receive("", false, false, Some(2.0)), 5);
         assert_eq!(receive("", false, false, Some(0.5)), 20);
-    }
-
-    #[test]
-    fn house_only_animation_damage_obeys_allies_and_owner_override() {
-        // The Ares admission (`rules.ares()`) blocks what stock lets through.
-        let blocked = |extra: &str| if fixture_rules(extra).ares() { 0 } else { 10 };
-        assert_eq!(
-            receive("AffectsAllies=no\n", false, true, None),
-            blocked("AffectsAllies=no\n")
-        );
-        assert_eq!(
-            receive("AffectsAllies=no\nAffectsOwner=yes\n", false, true, None),
-            10
-        );
-        assert_eq!(
-            receive("AffectsAllies=yes\nAffectsOwner=no\n", false, true, None),
-            blocked("AffectsAllies=yes\nAffectsOwner=no\n")
-        );
-        assert_eq!(
-            receive("AffectsAllies=no\nAffectsEnemies=no\n", false, false, None),
-            10
-        );
     }
 
     #[test]

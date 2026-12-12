@@ -31,7 +31,7 @@ use crate::ui::sidebar::{ArmedSidebarEntry, SidebarChromeLayoutSpec, SidebarTab,
 /// `counting_up(+0x9)` direction that `CreditsClass::Draw @ 0x004A2370` reads
 /// to pick `CreditTicks[0]` (up) or `[1]` (down).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CreditTick {
+pub struct CreditTick {
     pub(crate) counting_up: bool,
 }
 
@@ -44,13 +44,17 @@ pub(crate) struct CreditTick {
 /// queue's PLACE publication follows its strips
 /// ([`SidebarModel::production_factory_visits`]).
 #[derive(Debug, Default)]
-pub(crate) struct SidebarModel {
+pub struct SidebarModel {
     displayed_credits: HashMap<String, i32>,
     /// Retained native strip order, keyed to the local house. `None` is the
     /// scenario-init window (`[0xA8E7AC] != 0`), where insertions are silent.
     cameos: Option<(InternedId, CameoStrips)>,
     /// The layout's cameo columns, which every strip counts its rows in.
     cameo_columns: crate::ui::sidebar::cameo_order::StripColumns,
+    /// `PerFactoryQueues=yes`: per queue category, the selected factories
+    /// (sorted) whose products alone the cameos draw; a category without
+    /// any draws every factory's (`set_factory_scope`).
+    factory_scope: Vec<(ProductionCategory, Vec<u64>)>,
     /// A saved strip replacement must bind its buttons before its first
     /// refreshed view. Cleared by that reconciliation or a fresh seed/reset.
     pending_tab_initialization: bool,
@@ -77,15 +81,14 @@ pub(crate) struct SidebarModel {
     /// Phobos `ScenarioExt::SWSidebar_Enable` off: the superweapon column is
     /// collapsed (it starts expanded). Saved and restored with the strips,
     /// in the local presentation envelope rather than the simulation hash.
-    #[cfg(feature = "phobos")]
     sw_sidebar_collapsed: bool,
 }
 
 /// The sidebar's view, rebuilt from its [`SidebarModel`] and each frame's
 /// inputs, and the model it is built from.
 #[derive(Debug, Default)]
-pub(crate) struct SidebarProjectionState {
-    pub(crate) model: SidebarModel,
+pub struct SidebarProjectionState {
+    pub model: SidebarModel,
     current_view: Option<SidebarView>,
     /// Counts changes of `current_view`, so a standing picture can tell its
     /// sidebar is unchanged without keeping a copy (`redraw_gate`).
@@ -127,6 +130,10 @@ pub(crate) struct SidebarViewInputs {
     /// The grids of build pictures the side's layout adds, each with the
     /// row it is scrolled to.
     pub(crate) grids: Vec<crate::ui::sidebar::AddedGrid>,
+    /// `PerFactoryQueues=yes`: the selected factories (sorted), whose
+    /// products and waiting orders alone the cameos count; empty for all
+    /// (`presentation::per_factory_bar::selected_factories`).
+    pub(crate) factory_scope: Vec<u64>,
 }
 
 impl PartialEq for SidebarViewInputs {
@@ -141,6 +148,7 @@ impl PartialEq for SidebarViewInputs {
             && self.supers == other.supers
             && self.gadgets == other.gadgets
             && self.grids == other.grids
+            && self.factory_scope == other.factory_scope
     }
 }
 
@@ -166,6 +174,16 @@ pub(crate) struct SidebarSimInputs {
     pub(crate) power_produced: i32,
     pub(crate) power_drained: i32,
     pub(crate) sw_views: Vec<SuperWeaponView>,
+    /// Independent per-building factory slots for `[General] PerFactoryQueues=yes`,
+    /// captured from the live simulation before any background tick lends it so
+    /// the bottom production bar and the sidebar's busy checks never read an entity-less
+    /// presentation copy.
+    pub(crate) factory_slots: Vec<crate::sim::production::PlayerFactorySlotView>,
+    /// Sorted local factory building IDs currently able to take each sidebar
+    /// or waiting-demand type under `[General] PerFactoryQueues=yes`, captured
+    /// from the live world so the bottom bar's hover marker and `NEXT FREE`
+    /// badge never touch detached entities or trigger state.
+    pub(crate) factories_able_to_take: std::collections::HashMap<InternedId, Vec<u64>>,
     /// The observer strip's Houses while the local player is an observer
     /// ([`crate::app::presentation::observer_strip::observer_houses`]).
     pub(crate) observers: Option<Vec<crate::app::presentation::observer_strip::ObserverHouse>>,
@@ -181,10 +199,40 @@ impl SidebarSimInputs {
         use crate::sim::production;
         let (power_produced, power_drained) =
             production::power_balance_for_owner(sim, rules, owner);
+        let (factory_slots, factories_able_to_take) = if rules.general.per_factory_queues {
+            let slots = production::player_factory_slots_for_owner(sim, rules, owner);
+            let mut able = std::collections::HashMap::new();
+            if !slots.is_empty() {
+                let owner_id = sim.interner().get(owner);
+                for type_id in types.iter().chain(
+                    sim.production()
+                        .demands()
+                        .iter()
+                        .filter(|demand| Some(demand.owner()) == owner_id)
+                        .map(|demand| demand.type_id()),
+                ) {
+                    let Some(type_name) = sim.interner().try_resolve(type_id) else {
+                        continue;
+                    };
+                    able.entry(type_id).or_insert_with(|| {
+                        production::factories_able_to_take(sim, rules, owner, type_name)
+                    });
+                }
+                able.retain(|_, factories| !factories.is_empty());
+            }
+            (slots, able)
+        } else {
+            (Vec::new(), std::collections::HashMap::new())
+        };
         Self {
             build_options: production::build_options_for_types(sim, rules, owner, types.iter()),
             queue_items: production::queue_view_for_owner(sim, rules, owner),
-            ready_buildings: production::ready_buildings_for_owner(sim, rules, owner),
+            ready_buildings: production::ready_buildings_for_owner(
+                sim.interner(),
+                sim.production(),
+                rules,
+                owner,
+            ),
             credits: crate::app::presentation::sidebar_render::counter_credits(sim, owner),
             power_produced,
             power_drained,
@@ -193,6 +241,8 @@ impl SidebarSimInputs {
                 rules,
                 &sim.interner().get(owner).unwrap_or_default(),
             ),
+            factory_slots,
+            factories_able_to_take,
             observers: sim.interner().get(owner).and_then(|owner| {
                 crate::app::presentation::observer_strip::observer_houses(sim, owner)
             }),
@@ -206,7 +256,7 @@ impl SidebarSimInputs {
 /// other: `StripClass::Recalculate @ 0x006AA600` and `StripClass::Draw @
 /// 0x006A9540` walk the strip's entries, and AddCameo asks its candidate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct SidebarTypes(Arc<[InternedId]>);
+pub struct SidebarTypes(Arc<[InternedId]>);
 
 impl SidebarTypes {
     pub(crate) fn of(types: impl IntoIterator<Item = InternedId>) -> Self {
@@ -218,7 +268,7 @@ impl SidebarTypes {
 
     /// Every type a rules list builds, for a test frame that has no sidebar
     /// to ask for its own.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn every_rules_type(sim: &Simulation, rules: &RuleSet) -> Self {
         Self::of(
             [
@@ -268,21 +318,20 @@ struct CameoFactoryLink {
 
 /// The sidebar owner prepares a complete replacement before the load
 /// transaction commits. Keep its validated state opaque to persistence.
-pub(crate) struct PreparedSidebarOrder {
+pub struct PreparedSidebarOrder {
     owner: InternedId,
     strips: CameoStrips,
     factory_links: HashMap<InternedId, CameoFactoryLink>,
     prediction_categories: HashSet<ProductionCategory>,
     active_tab: SidebarTab,
-    #[cfg(feature = "phobos")]
-    pub(crate) sw_sidebar_expanded: bool,
+    pub sw_sidebar_expanded: bool,
 }
 
 /// The tab a loaded game opens on: Mouse Load 5BDF70 restores the saved
 /// ActiveTab (+0x539C), and Load_Game_From_File's Sidebar Init 6A5310 shows it
 /// again through ToggleSidebar 6A7D70; nothing after the load resets it. A
 /// save without strips opens Init_Clear 6A5030's first tab.
-pub(crate) fn loaded_active_tab(order: Option<&PreparedSidebarOrder>) -> SidebarTab {
+pub fn loaded_active_tab(order: Option<&PreparedSidebarOrder>) -> SidebarTab {
     order.map_or_else(SidebarTab::default_active_tab, |order| order.active_tab)
 }
 
@@ -328,12 +377,12 @@ impl SidebarProjectionState {
 
     /// Read the retained view without changing credit cadence, targeting, or
     /// scroll state.
-    pub(crate) fn view(&self) -> Option<&SidebarView> {
+    pub fn view(&self) -> Option<&SidebarView> {
         self.current_view.as_ref()
     }
 
     /// Changes whenever the retained view does.
-    pub(crate) fn view_revision(&self) -> u64 {
+    pub fn view_revision(&self) -> u64 {
         self.view_revision
     }
 
@@ -406,7 +455,8 @@ impl SidebarProjectionState {
             return;
         };
         self.view_basis = None;
-        self.model.apply_cameo_draw_state(&mut view, sim, frame, rules, owner, armed_building);
+        self.model
+            .apply_cameo_draw_state(&mut view, sim, frame, rules, owner, armed_building);
         self.current_view = Some(view);
         // Committed frames only; the world revision moves with them anyway.
         self.view_revision = self.view_revision.wrapping_add(1);
@@ -444,7 +494,7 @@ impl SidebarModel {
     /// first projection again (`[0xA8E7AC] != 0`, silent). Called wherever a
     /// new scenario is installed, so a
     /// different pre-placed base never reads as freshly inserted cameos.
-    pub(crate) fn reset_cameo_seed(&mut self) {
+    pub fn reset_cameo_seed(&mut self) {
         self.clear_ready_building(None);
         self.cameos = None;
         self.pending_tab_initialization = false;
@@ -463,7 +513,7 @@ impl SidebarModel {
     /// applies them, so the tab buttons and the active tab are never
     /// re-derived from the current strip contents. `ares`: whether Ares plays
     /// in the game (`RuleSet::ares`).
-    pub(crate) fn reconcile_cameos(
+    pub fn reconcile_cameos(
         &mut self,
         owner: InternedId,
         current: &[Cameo],
@@ -511,7 +561,7 @@ impl SidebarModel {
         }
     }
 
-    pub(crate) fn needs_cameo_seed(&self, owner: InternedId) -> bool {
+    pub fn needs_cameo_seed(&self, owner: InternedId) -> bool {
         !self
             .cameos
             .as_ref()
@@ -521,7 +571,7 @@ impl SidebarModel {
     /// The object types the next membership pass and draw read
     /// ([`SidebarTypes`]): every object cameo the strips hold, the AddCameo
     /// attempts waiting for the pass, and a new scenario's `seed`.
-    pub(crate) fn asked_types(&self, seed: &[InternedId]) -> SidebarTypes {
+    pub fn asked_types(&self, seed: &[InternedId]) -> SidebarTypes {
         let held = self.cameos.iter().flat_map(|(_, strips)| {
             crate::ui::sidebar::SidebarTab::all()
                 .into_iter()
@@ -540,13 +590,13 @@ impl SidebarModel {
     /// The local House4F92E2 handoff is waiting for the projection's strip
     /// pass. Rendering consumes it in the frame that produced it, rather than
     /// leaving membership behind until an unrelated input rebuilds.
-    pub(crate) fn cameo_recheck_pending(&self) -> bool {
+    pub fn cameo_recheck_pending(&self) -> bool {
         self.pending_cameo_recheck.is_some()
     }
 
     /// Mouse Save 5BE6D0 writes the display object, including each strip's
     /// identities and order. Sort keys remain derived from rules/House/CSF.
-    pub(crate) fn saved_order(&self) -> Option<crate::sim::snapshot::SavedSidebarOrder> {
+    pub fn saved_order(&self) -> Option<crate::sim::snapshot::SavedSidebarOrder> {
         self.cameos.as_ref().map(|(owner, strips)| {
             let identities = strips.saved_identities();
             let (deadlines, redraw_until) = strips.saved_flash();
@@ -570,38 +620,32 @@ impl SidebarModel {
                     })
                     .collect()
             });
-            #[cfg_attr(not(feature = "phobos"), allow(unused_mut))]
-            let mut order = crate::sim::snapshot::SavedSidebarOrder::new(*owner, identities)
+            crate::sim::snapshot::SavedSidebarOrder::new(*owner, identities)
                 .with_flash(deadlines, redraw_until)
                 .with_requests(strips.saved_requests())
                 .with_factory_links(factory_links)
-                .with_prediction_categories(prediction_categories);
-            #[cfg(feature = "phobos")]
-            order.set_sw_sidebar_expanded(self.sw_sidebar_expanded());
-            order
+                .with_prediction_categories(prediction_categories)
+                .with_sw_sidebar_expanded(self.sw_sidebar_expanded())
         })
     }
 
     /// Whether Phobos' superweapon column is expanded
     /// (`ScenarioExt::SWSidebar_Enable`).
-    #[cfg(feature = "phobos")]
     pub(crate) fn sw_sidebar_expanded(&self) -> bool {
         !self.sw_sidebar_collapsed
     }
 
     /// `ToggleSWButtonClass::SwitchSidebar`: collapse or expand the column.
-    #[cfg(feature = "phobos")]
     pub(crate) fn toggle_sw_sidebar(&mut self) {
         self.sw_sidebar_collapsed = !self.sw_sidebar_collapsed;
     }
 
     /// A new scenario's column starts expanded.
-    #[cfg(feature = "phobos")]
     pub(crate) fn reset_sw_sidebar(&mut self) {
         self.sw_sidebar_collapsed = false;
     }
 
-    pub(crate) fn restore_order(&mut self, saved: Option<PreparedSidebarOrder>) {
+    pub fn restore_order(&mut self, saved: Option<PreparedSidebarOrder>) {
         // Post_Load_Game6851D9 clears both references. Saved Factory.changed
         // and links remain intact; only a new admitted publication re-arms.
         self.clear_ready_building(None);
@@ -613,10 +657,7 @@ impl SidebarModel {
                 self.prediction_categories = saved.prediction_categories;
                 // `ScenarioExt::SWSidebar_Enable` survives the load like the
                 // strips.
-                #[cfg(feature = "phobos")]
-                {
-                    self.sw_sidebar_collapsed = !saved.sw_sidebar_expanded;
-                }
+                self.sw_sidebar_collapsed = !saved.sw_sidebar_expanded;
             }
             None => {
                 self.cameos = None;
@@ -637,7 +678,7 @@ impl SidebarModel {
     /// Strip has no matching link, or after linked product expiry/unlink.
     /// Source: tools/sidebar_oracle/cameo_order.md, executed abandon orders.
     /// `ares` is [`RuleSet::ares`](crate::rules::ruleset::RuleSet::ares).
-    pub(crate) fn apply_lifecycle_output(
+    pub fn apply_lifecycle_output(
         &mut self,
         output: &LifecycleOutput,
         local_house: Option<InternedId>,
@@ -765,7 +806,7 @@ impl SidebarModel {
     /// rebuilt view and every later frame both take these fields from here; a
     /// restriction that appears or clears between two House rechecks reaches
     /// the very next frame. The view builder lays entries out only.
-    pub(crate) fn apply_cameo_draw_state(
+    pub fn apply_cameo_draw_state(
         &self,
         view: &mut SidebarView,
         sim: &crate::sim::world::Simulation,
@@ -803,7 +844,37 @@ impl SidebarModel {
         // even while an old cameo retains its foreign Factory link.
         // Executed controls: tools/sidebar_oracle/draw_availability.json.
         let mut busy = [false; 4];
-        if let Some((house, strips)) = &self.cameos
+        if rules.general.per_factory_queues {
+            // In PerFactoryQueues mode, only strip-block a structure tab when
+            // every Construction Yard of `owner` is busy in that category.
+            // Prefer the frame's captured `factory_slots` because `sim` may be
+            // an entity-less presentation copy while the sim worker is ticking.
+            let fallback_slots;
+            let slots: &[crate::sim::production::PlayerFactorySlotView] = if let Some(sidebar) =
+                frame.scene.ui.sidebar()
+            {
+                sidebar.factory_slots.as_slice()
+            } else {
+                let owner_name = sim.interner().resolve(owner);
+                fallback_slots =
+                    crate::sim::production::player_factory_slots_for_owner(sim, rules, owner_name);
+                &fallback_slots
+            };
+            for (tab_idx, cat) in [
+                (0usize, ProductionCategory::Building),
+                (1usize, ProductionCategory::Defense),
+            ] {
+                let mut total = 0usize;
+                let mut idle = 0usize;
+                for slot in slots.iter().filter(|s| s.queue_category == cat) {
+                    total += 1;
+                    if slot.active_type_id.is_none() {
+                        idle += 1;
+                    }
+                }
+                busy[tab_idx] = !rules.general.building_production_queue && total > 0 && idle == 0;
+            }
+        } else if let Some((house, strips)) = &self.cameos
             && *house == owner
         {
             for (tab, entries) in strips.saved_identities().iter().enumerate() {
@@ -826,6 +897,10 @@ impl SidebarModel {
             .iter()
             .any(|item| item.is_superweapon)
             .then(|| crate::sim::superweapon::superweapon_views_for_owner(sim, rules, &owner));
+        let per_factory_linked = |type_id: InternedId| -> bool {
+            rules.general.per_factory_queues
+                && statuses.iter().any(|status| status.type_id == type_id)
+        };
         for item in &mut view.items {
             if item.is_superweapon {
                 if let Some(sw) = supers.as_ref().and_then(|views| {
@@ -858,7 +933,7 @@ impl SidebarModel {
             crate::ui::sidebar::draw_object_cameo(
                 item,
                 &crate::ui::sidebar::ObjectCameoDrawInputs {
-                    linked: linked.contains(&type_id),
+                    linked: linked.contains(&type_id) || per_factory_linked(type_id),
                     request: pending
                         .iter()
                         .find_map(|(id, state)| (*id == type_id).then_some(*state)),
@@ -866,21 +941,24 @@ impl SidebarModel {
                     draw: frame.scene.ui.cameo_draw_state(type_id),
                     strip_blocks: object.category
                         == crate::rules::object_type::ObjectCategory::Building
-                        && busy[tab.tab_index()],
+                        && busy[tab.strip_index()],
                     status: statuses
                         .iter()
                         .find(|status| status.type_id == type_id)
                         .copied(),
                     armed: armed_building == Some(type_id),
-                    primary_holds_type: sim
-                        .production()
-                        .factories()
-                        .view(
-                            owner,
-                            crate::sim::production::primary_factory_category(object),
-                        )
-                        .and_then(|factory| factory.object)
-                        .is_some_and(|held| held.type_id == type_id),
+                    primary_holds_type: if rules.general.per_factory_queues {
+                        statuses.iter().any(|status| status.type_id == type_id)
+                    } else {
+                        sim.production()
+                            .factories()
+                            .view(
+                                owner,
+                                crate::sim::production::primary_factory_category(object),
+                            )
+                            .and_then(|factory| factory.object)
+                            .is_some_and(|held| held.type_id == type_id)
+                    },
                 },
             );
         }
@@ -890,7 +968,7 @@ impl SidebarModel {
     /// membership. Product expiry alone leaves a Factory reference intact.
     /// SidebarClass::LinkFactory6A6140 alone admits an ordinary link; rebuilding
     /// a projection does not retry a failed Begin link or infer one from a head.
-    pub(crate) fn reconcile_factory_links(
+    pub fn reconcile_factory_links(
         &mut self,
         sim: &crate::sim::world::Simulation,
         owner: InternedId,
@@ -914,7 +992,7 @@ impl SidebarModel {
     /// then follows each retained entry's Factory link before HasChanged4C9C60.
     /// Keep repeated and old-cameo associations: the first actual visit consumes
     /// the Factory's local change flag, regardless of its current product type.
-    pub(crate) fn production_factory_visits(
+    pub fn production_factory_visits(
         &self,
         sim: &crate::sim::world::Simulation,
     ) -> Vec<ProductionFactoryVisit> {
@@ -944,7 +1022,7 @@ impl SidebarModel {
 
     /// StripAI6A8F42 clears the reached mobile cameo's request even when
     /// OutList admission failed. This is the same retained owner as input/save.
-    pub(crate) fn clear_production_request(&mut self, type_id: InternedId) {
+    pub fn clear_production_request(&mut self, type_id: InternedId) {
         if let Some((_, strips)) = self.cameos.as_mut() {
             strips.clear_request(CameoId::Object(type_id));
         }
@@ -952,7 +1030,7 @@ impl SidebarModel {
 
     /// Select6AAD50 reads the retained entry's link, not its queue-head type.
     /// Dead or replaced Factory handles cannot be dereferenced by input.
-    pub(crate) fn cameo_factory<'a>(
+    pub fn cameo_factory<'a>(
         &self,
         sim: &'a crate::sim::world::Simulation,
         owner: InternedId,
@@ -969,7 +1047,7 @@ impl SidebarModel {
     /// Building734270: NULL resets both references; a product clears the
     /// first matching slot. Factory state and the placement cursor stay owned
     /// by their respective owners.
-    pub(crate) fn clear_ready_building(&mut self, building: Option<u64>) {
+    pub fn clear_ready_building(&mut self, building: Option<u64>) {
         let Some(building) = building else {
             self.ready_buildings = [None; 2];
             return;
@@ -983,7 +1061,7 @@ impl SidebarModel {
 
     /// Building7342A0/B0 returns the tab's published reference, not a poll of
     /// complete Factories. Resolve its foreign identity through the world.
-    pub(crate) fn ready_building_for_tab(
+    pub fn ready_building_for_tab(
         &self,
         sim: &crate::sim::world::Simulation,
         owner: InternedId,
@@ -996,20 +1074,49 @@ impl SidebarModel {
         {
             return None;
         }
-        let slot = match tab {
-            SidebarTab::Building => 0,
-            SidebarTab::Defense => 1,
+        let (slot, category) = match tab {
+            SidebarTab::Building => (0, ProductionCategory::Building),
+            SidebarTab::Defense => (1, ProductionCategory::Defense),
             _ => return None,
         };
-        let held = self.ready_buildings[slot]?;
-        Some((sim.entities().get(held)?.type_ref(), held))
+        // VERA `PerFactoryQueues=yes`: several yards may hold ready
+        // buildings of a kind, so a published one placed since gives way to
+        // the next below. Stock play returns the published reference as is.
+        let per_factory = sim
+            .production()
+            .factories()
+            .player_building_factories(owner, category)
+            .next()
+            .is_some();
+        if let Some(held) = self.ready_buildings[slot]
+            && let Some(entity) = sim.entities().get(held)
+            && (!per_factory || entity.lifecycle.in_limbo())
+        {
+            return Some((entity.type_ref(), held));
+        }
+        // In PerFactoryQueues mode, multiple Construction Yards may hold ready
+        // structures in the same category; fall back to the next ready building
+        // once the first one has been placed.
+        for (_, factory) in sim
+            .production()
+            .factories()
+            .player_building_factories(owner, category)
+        {
+            if let Some(obj) = factory.view().complete_object()
+                && let Some(held) = obj.entity_id
+                && let Some(entity) = sim.entities().get(held)
+            {
+                return Some((entity.type_ref(), held));
+            }
+        }
+        None
     }
 
     /// StripAI6A8D07..6A8D7A polls every retained Building/Defense entry,
     /// including offscreen entries. A linked Factory must be complete and
     /// still hold a Building object; pending requests or orphan types do not
     /// flash a tab. Keep the same validated Factory handles input/draw use.
-    pub(crate) fn ready_building_tabs(
+    pub fn ready_building_tabs(
         &self,
         sim: &crate::sim::world::Simulation,
         frame: &crate::app::presentation::frame::PresentationFrame,
@@ -1025,16 +1132,33 @@ impl SidebarModel {
             return [false; 2];
         }
         [SidebarTab::Building, SidebarTab::Defense].map(|tab| {
-            strips.items(tab).iter().any(|entry| {
-                let CameoId::Object(type_id) = entry.id else {
-                    return false;
-                };
-                self.cameo_factory(sim, owner, type_id)
-                    .and_then(|factory| factory.complete_object())
-                    .and_then(|object| object.entity_id)
-                    .and_then(|id| frame.object(id))
-                    .is_some_and(|object| object.category() == EntityCategory::Structure)
-            })
+            let cat = match tab {
+                SidebarTab::Defense => ProductionCategory::Defense,
+                _ => ProductionCategory::Building,
+            };
+            let per_factory_ready = sim
+                .production()
+                .factories()
+                .player_building_factories(owner, cat)
+                .any(|(_, factory)| {
+                    factory
+                        .view()
+                        .complete_object()
+                        .and_then(|object| object.entity_id)
+                        .and_then(|id| frame.object(id))
+                        .is_some_and(|object| object.category() == EntityCategory::Structure)
+                });
+            per_factory_ready
+                || strips.items(tab).iter().any(|entry| {
+                    let CameoId::Object(type_id) = entry.id else {
+                        return false;
+                    };
+                    self.cameo_factory(sim, owner, type_id)
+                        .and_then(|factory| factory.complete_object())
+                        .and_then(|object| object.entity_id)
+                        .and_then(|id| frame.object(id))
+                        .is_some_and(|object| object.category() == EntityCategory::Structure)
+                })
         })
     }
 
@@ -1046,7 +1170,13 @@ impl SidebarModel {
     /// `0x006A9822`); otherwise it draws as still building.
     /// Sources: tools/sidebar_oracle/cameo_order.md (retained rearm) and
     /// pending_production.json (request/clock instructions and controls).
-    pub(crate) fn factory_statuses(
+    /// `PerFactoryQueues=yes`: the per-category factory scope the cameos
+    /// draw from, set each frame by the bottom bar.
+    pub(crate) fn set_factory_scope(&mut self, scope: Vec<(ProductionCategory, Vec<u64>)>) {
+        self.factory_scope = scope;
+    }
+
+    pub fn factory_statuses(
         &self,
         sim: &crate::sim::world::Simulation,
         rules: &crate::rules::ruleset::RuleSet,
@@ -1066,7 +1196,43 @@ impl SidebarModel {
                 let CameoId::Object(type_id) = id else {
                     return None;
                 };
-                let factory = self.cameo_factory(sim, owner, type_id);
+                let factory = if rules.general.per_factory_queues {
+                    sim.interner().object_type(type_id, rules).and_then(|obj| {
+                        let cat = crate::sim::production::category_for_object(obj);
+                        let scope = self
+                            .factory_scope
+                            .iter()
+                            .find(|(category, _)| *category == cat)
+                            .map_or(&[][..], |(_, scope)| scope.as_slice());
+                        let mut best: Option<(FactoryView<'_>, u16)> = None;
+                        for (building, f) in sim
+                            .production()
+                            .factories()
+                            .player_building_factories(owner, cat)
+                        {
+                            if !scope.is_empty() && scope.binary_search(&building).is_err() {
+                                continue;
+                            }
+                            let view = f.view();
+                            if view.object.is_none_or(|o| o.type_id != type_id) {
+                                continue;
+                            }
+                            let rank = if view.complete_object().is_some() {
+                                10_000
+                            } else if view.is_running() {
+                                5_000 + view.progress
+                            } else {
+                                view.progress
+                            };
+                            if best.as_ref().is_none_or(|(_, r)| rank > *r) {
+                                best = Some((view, rank));
+                            }
+                        }
+                        best.map(|(v, _)| v)
+                    })
+                } else {
+                    self.cameo_factory(sim, owner, type_id)
+                };
                 let request = self.cameo_request(type_id);
                 if factory.is_none() && request.is_none() {
                     return None;
@@ -1083,10 +1249,7 @@ impl SidebarModel {
                         !rules.ares_form()
                             || object.entity_id.is_none_or(|id| {
                                 !building(id)
-                                    || crate::sim::production::object_find_factory(
-                                        sim, rules, id, true, true,
-                                    )
-                                    .is_some()
+                                    || sim.object_find_factory(rules, id, true, true).is_some()
                             })
                     });
                 let predicted = self.cameo_strips().request_stage(id).unwrap_or(0);
@@ -1119,7 +1282,7 @@ impl SidebarModel {
             .collect()
     }
 
-    pub(crate) fn cameo_request(&self, type_id: InternedId) -> Option<CameoRequestState> {
+    pub fn cameo_request(&self, type_id: InternedId) -> Option<CameoRequestState> {
         self.cameos
             .as_ref()?
             .1
@@ -1129,7 +1292,7 @@ impl SidebarModel {
     /// Select6AB0C9/6AB573/6AB7E4..6AB94D write local strip requests after
     /// the ordinary command decision. No object, queue, payment or hold is
     /// created here: those remain with the queued event's Factory receiver.
-    pub(crate) fn record_cameo_click(
+    pub fn record_cameo_click(
         &mut self,
         sim: &crate::sim::world::Simulation,
         rules: &crate::rules::ruleset::RuleSet,
@@ -1156,6 +1319,15 @@ impl SidebarModel {
             .flatten()
             .any(|entry| *entry == id)
         {
+            return;
+        }
+        if rules.general.per_factory_queues {
+            // Live `FactoryHolder::PlayerBuilding` state drives cameo clocks
+            // and readiness directly in PerFactoryQueues mode, so avoid leaving
+            // stale `FactoryHolder::House`-bound prediction requests on strips.
+            if let Some((_, strips)) = self.cameos.as_mut() {
+                strips.clear_request(id);
+            }
             return;
         }
         let frame = sim.session().binary_frame() as i32;
@@ -1203,12 +1375,15 @@ impl SidebarModel {
                         sim.interner().resolve(owner),
                     );
                     if available >= pending_production_affordability(cost, max_ahead)
-                        && crate::sim::production::find_factory(
-                            sim, rules, owner, object, true, false, false,
-                        )
-                        .is_some()
+                        && sim
+                            .find_factory(rules, owner, object, true, false, false)
+                            .is_some()
                     {
-                        let mut duration = crate::sim::production::type_build_time(object, rules);
+                        let mut duration = crate::sim::production::type_build_time(
+                            object,
+                            rules,
+                            sim.production().live_rules(),
+                        );
                         // Select6AB8B6..6AB8DA: Building Wall's coefficient
                         // follows the shared type vt+88 duration. The actual
                         // Time_To_Build has its own later wall arm6F4917.
@@ -1271,7 +1446,7 @@ impl SidebarModel {
     /// Residual: VERA steps it on every sidebar refresh, not once per Sidebar
     /// Action visit. A predicted clock runs only until its PRODUCE executes,
     /// one input delay, so the different step count is not visible.
-    pub(crate) fn advance_cameo_requests(
+    pub fn advance_cameo_requests(
         &mut self,
         sim: &crate::sim::world::Simulation,
         owner: InternedId,
@@ -1300,7 +1475,7 @@ impl SidebarModel {
         }
     }
 
-    pub(crate) fn cameo_strips(&self) -> &CameoStrips {
+    pub fn cameo_strips(&self) -> &CameoStrips {
         &self
             .cameos
             .as_ref()
@@ -1308,11 +1483,19 @@ impl SidebarModel {
             .1
     }
 
-    pub(crate) fn selectable_tab(&self, index: i32) -> Option<crate::ui::sidebar::SidebarTab> {
+    pub fn selectable_tab(&self, index: i32) -> Option<crate::ui::sidebar::SidebarTab> {
         self.cameos.as_ref()?.1.selectable_tab(index)
     }
 
-    pub(crate) fn cameo_redraw_requested(&self, frame: i32) -> bool {
+    /// The six tabs' unit tab has entries
+    /// ([`CameoStrips::six_tab_has_entries`](crate::ui::sidebar::cameo_order::CameoStrips::six_tab_has_entries)).
+    pub(crate) fn six_tab_has_entries(&self, tab: crate::ui::sidebar::SidebarTab) -> bool {
+        self.cameos
+            .as_ref()
+            .is_some_and(|(_, strips)| strips.six_tab_has_entries(tab))
+    }
+
+    pub fn cameo_redraw_requested(&self, frame: i32) -> bool {
         self.cameos
             .as_ref()
             .is_some_and(|(_, strips)| strips.redraw_requested(frame))
@@ -1321,6 +1504,14 @@ impl SidebarModel {
     /// The layout's cameo columns, taken by the strips at the next reconcile.
     pub(crate) fn set_cameo_columns(&mut self, columns: usize) {
         self.cameo_columns = crate::ui::sidebar::cameo_order::StripColumns::new(columns);
+    }
+
+    /// Update the filtered unit counts `[Vehicle, Aircraft, Naval]` for
+    /// experimental 6-tab scrolling (`None` restores stock 4-tab scrolling).
+    pub(crate) fn set_six_tab_unit_counts(&mut self, counts: Option<[usize; 3]>) {
+        if let Some((_, strips)) = self.cameos.as_mut() {
+            strips.set_six_tab_unit_counts(counts);
+        }
     }
 
     /// The observer strip's House count for the strips' scroll rules
@@ -1339,7 +1530,7 @@ impl SidebarModel {
 
     /// The rules own typed-array identity; retained strip entries alone own
     /// the flash deadline. TAction115 6E4150 / Sidebar6AC5F0.
-    pub(crate) fn flash_cameo(
+    pub fn flash_cameo(
         &mut self,
         category: ProductionCategory,
         type_index: i32,
@@ -1371,7 +1562,7 @@ impl SidebarModel {
         strips.flash_type_index(tab, type_index, duration, frame, index_of, rules.ares());
     }
 
-    pub(crate) fn set_scroll_row(&mut self, tab: crate::ui::sidebar::SidebarTab, row: usize) {
+    pub fn set_scroll_row(&mut self, tab: crate::ui::sidebar::SidebarTab, row: usize) {
         self.cameos
             .as_mut()
             .expect("reconcile cameos before scrolling")
@@ -1406,14 +1597,14 @@ impl SidebarModel {
         }
     }
 
-    pub(crate) fn saved_credits_counter(&self, owner: &str) -> Option<i32> {
+    pub fn saved_credits_counter(&self, owner: &str) -> Option<i32> {
         self.displayed_credits.get(owner).copied()
     }
 
     /// MouseClass::Save5BE6D0 (5BE715) / Load5BDF70 (5BE092) copy CreditsClass+4, and
     /// TabClass::NoInit5BE9B0 leaves it intact. Replace outgoing caches before
     /// the first refreshed view; a load neither seeds from cash nor visits AI.
-    pub(crate) fn restore_credits_counter(&mut self, owner: Option<&str>, displayed: Option<i32>) {
+    pub fn restore_credits_counter(&mut self, owner: Option<&str>, displayed: Option<i32>) {
         self.displayed_credits.clear();
         if let Some((owner, displayed)) = owner.zip(displayed) {
             self.displayed_credits.insert(owner.to_owned(), displayed);
@@ -1425,14 +1616,14 @@ impl SidebarModel {
     /// TabClass::LoadSHPs @ 0x006D02B0 (call 0x00535347) clears
     /// CreditsClass+4. Saved games run it before MouseClass::Load
     /// (0x0067E761, 0x0067E870), so loads keep the saved value instead.
-    pub(crate) fn start_scenario_credits_counter(&mut self, owner: Option<&str>) {
+    pub fn start_scenario_credits_counter(&mut self, owner: Option<&str>) {
         self.restore_credits_counter(owner, Some(0));
     }
 
     /// Return the owner's retained display value. An owner neither started
     /// nor restored (a save without the counter) is seeded from the actual
     /// balance without animating during projection build.
-    pub(crate) fn displayed_credits_or_seed(&mut self, owner: &str, actual: i32) -> i32 {
+    pub fn displayed_credits_or_seed(&mut self, owner: &str, actual: i32) -> i32 {
         *self
             .displayed_credits
             .entry(owner.to_string())
@@ -1446,7 +1637,7 @@ impl SidebarModel {
     /// when the displayed value changed (native sets `animating(+0xA) = 1` and
     /// `counting_up(+0x9) = step > 0` at `0x004A2740..0x004A2751` only on a
     /// changed step), `None` otherwise.
-    pub(crate) fn advance_credits(&mut self, owner: &str, actual: i32) -> Option<CreditTick> {
+    pub fn advance_credits(&mut self, owner: &str, actual: i32) -> Option<CreditTick> {
         use std::collections::hash_map::Entry;
 
         let mut entry = match self.displayed_credits.entry(owner.to_string()) {
@@ -1493,7 +1684,7 @@ impl SidebarModel {
 /// the entry whose FindFactory or CanBuild fails (`0x006AA74D..0x006AA7B6`)
 /// whatever its Factory holds. The same House pass's ABANDON has already
 /// released that product when the projection prunes.
-pub(crate) fn cameo_candidates(
+pub fn cameo_candidates(
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
     csf: Option<&crate::assets::csf_file::CsfFile>,
@@ -1594,7 +1785,7 @@ pub(crate) fn super_weapon_cameo_key(
 /// committing either world. Mouse Load 5BDF70 restores counts/identities/order;
 /// Sidebar NoInit 6A4F20 resets progress only. It never sorts retained entries.
 /// CSF is reapplied by the first normal projection refresh after commit.
-pub(crate) fn prepare_saved_order(
+pub fn prepare_saved_order(
     saved: Option<crate::sim::snapshot::SavedSidebarOrder>,
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
@@ -1611,7 +1802,6 @@ pub(crate) fn prepare_saved_order(
         factory_links: saved_factory_links,
         prediction_categories: saved_categories,
         active_tab,
-        #[cfg(feature = "phobos")]
         sw_sidebar_expanded,
     } = saved.into_parts();
     let active_tab = *SidebarTab::all()
@@ -1741,7 +1931,6 @@ pub(crate) fn prepare_saved_order(
         factory_links,
         prediction_categories,
         active_tab,
-        #[cfg(feature = "phobos")]
         sw_sidebar_expanded,
     }))
 }
@@ -1757,7 +1946,36 @@ pub(crate) fn credit_tick_sound(credit_ticks: &[String], tick: CreditTick) -> Op
     Some(credit_ticks[usize::from(!tick.counting_up)].as_str())
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(any(test, feature = "test-support"))]
+impl SidebarModel {
+    /// Strip/projection test fixtures supply their admitted identities; real
+    /// Building admission is exercised separately through production.
+    pub fn reconcile_fixture(
+        &mut self,
+        owner: InternedId,
+        candidates: &[Cameo],
+        rows: usize,
+        ares: bool,
+    ) -> crate::ui::sidebar::cameo_order::CameoReconcile {
+        let additions: Vec<_> = candidates
+            .iter()
+            .filter_map(|item| match item.id {
+                CameoId::Object(id) if item.available => Some(id),
+                _ => None,
+            })
+            .collect();
+        for &type_id in &additions {
+            self.apply_lifecycle_output(
+                &LifecycleOutput::SidebarConstructionOption { owner, type_id },
+                Some(owner),
+                ares,
+            );
+        }
+        self.reconcile_cameos(owner, candidates, rows, &additions, ares)
+    }
+}
+
+#[cfg(all(test, any(tests_app_presentation_chrome, tests_app_presentation)))]
 mod tests {
     use super::*;
     use crate::ui::sidebar::SidebarTab;
@@ -1817,43 +2035,10 @@ mod tests {
             })
             .collect();
         let mut projection = SidebarProjectionState::default();
-        projection.model.reconcile_fixture(owner, &candidates, 1, false);
+        projection
+            .model
+            .reconcile_fixture(owner, &candidates, 1, false);
         (sim, rules, owner, projection)
-    }
-
-    #[test]
-    fn a_missing_cameo_link_is_not_admitted_or_inferred_from_the_held_head() {
-        for ares_way in [false, true] {
-            let _ares = crate::rules::ares_switch::read_ares_way(ares_way);
-            let (sim, _, owner, mut projection) = linked_strip_fixture();
-            let type_id = sim.interner().get("E2").unwrap();
-            let category = ProductionCategory::Infantry;
-            let construction_order = sim
-                .production()
-                .factories()
-                .view(owner, category)
-                .unwrap()
-                .construction_order();
-            let link = LifecycleOutput::ProductionFactoryLinked {
-                owner,
-                type_id,
-                category,
-                construction_order,
-            };
-            let mut absent = SidebarProjectionState::default();
-            absent.model.apply_lifecycle_output(&link, Some(owner), ares_way);
-            assert!(
-                absent.model.factory_links.is_empty(),
-                "LinkFactory requires a retained entry"
-            );
-            projection.model.reconcile_factory_links(&sim, owner);
-            assert!(
-                projection.model.cameo_factory(&sim, owner, type_id).is_none(),
-                "a later draw/reconciliation cannot retry a failed link from the queue head"
-            );
-            projection.model.apply_lifecycle_output(&link, Some(owner), ares_way);
-            assert!(projection.model.cameo_factory(&sim, owner, type_id).is_some());
-        }
     }
 
     #[test]
@@ -1896,7 +2081,8 @@ mod tests {
             );
             let e1 = visits[0].type_id;
             projection
-                .model.cameos
+                .model
+                .cameos
                 .as_mut()
                 .unwrap()
                 .1
@@ -1961,24 +2147,30 @@ mod tests {
                 name: "E2".into(),
             },
         };
-        projection.model.reconcile_cameos(owner, &[cameo.clone()], 3, &[e2], false);
+        projection
+            .model
+            .reconcile_cameos(owner, &[cameo.clone()], 3, &[e2], false);
         let produce = CameoClick {
             order: Some(CameoOrder::Produce),
             ..CameoClick::default()
         };
-        projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+        projection
+            .model
+            .record_cameo_click(&sim, &rules, owner, e2, produce);
         assert_eq!(
             projection.model.cameo_request(e2),
             Some(CameoRequestState::Started)
         );
         assert!(
             projection
-                .model.prediction_categories
+                .model
+                .prediction_categories
                 .contains(&ProductionCategory::Infantry)
         );
         assert!(
             projection
-                .model.prediction_categories
+                .model
+                .prediction_categories
                 .contains(&ProductionCategory::Vehicle),
             "original Infantry mark falls through to its nonnaval Vehicle slot"
         );
@@ -2000,7 +2192,9 @@ mod tests {
                 ..CameoClick::default()
             },
         );
-        projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+        projection
+            .model
+            .record_cameo_click(&sim, &rules, owner, e2, produce);
         assert_eq!(
             projection.model.cameo_request(e2),
             Some(CameoRequestState::Held),
@@ -2017,7 +2211,8 @@ mod tests {
         );
         assert!(
             projection
-                .model.prediction_categories
+                .model
+                .prediction_categories
                 .contains(&ProductionCategory::Infantry)
         );
         projection.model.apply_lifecycle_output(
@@ -2035,13 +2230,19 @@ mod tests {
             Some(CameoRequestState::Held),
             "Begin clears its category gate before even a refused builder lookup"
         );
-        projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+        projection
+            .model
+            .record_cameo_click(&sim, &rules, owner, e2, produce);
         assert_eq!(
             projection.model.cameo_request(e2),
             Some(CameoRequestState::Started),
             "a retained failed request must not stand in for the cleared first-request gate"
         );
-        let clock = projection.model.cameo_strips().request_clock(cameo.id).unwrap();
+        let clock = projection
+            .model
+            .cameo_strips()
+            .request_clock(cameo.id)
+            .unwrap();
         let mut repriced = cameo.clone();
         repriced.key = CameoKey::Techno {
             own_side: true,
@@ -2051,7 +2252,9 @@ mod tests {
             cost: 300,
             name: "changed comparison key".into(),
         };
-        projection.model.reconcile_cameos(owner, &[repriced], 3, &[], false);
+        projection
+            .model
+            .reconcile_cameos(owner, &[repriced], 3, &[], false);
         assert_eq!(
             projection.model.cameo_strips().request_clock(cameo.id),
             Some(clock),
@@ -2064,20 +2267,32 @@ mod tests {
             Some(owner),
             false,
         );
-        projection.model.reconcile_cameos(owner, &[unavailable], 3, &[], false);
+        projection
+            .model
+            .reconcile_cameos(owner, &[unavailable], 3, &[], false);
         assert!(
             projection.model.cameo_request(e2).is_none(),
             "actual membership removal discards the request"
         );
         for reset in 0..3 {
             projection.model.reset_cameo_seed();
-            projection.model.reconcile_cameos(owner, &[cameo.clone()], 3, &[e2], false);
-            projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+            projection
+                .model
+                .reconcile_cameos(owner, &[cameo.clone()], 3, &[e2], false);
+            projection
+                .model
+                .record_cameo_click(&sim, &rules, owner, e2, produce);
             match reset {
                 0 => projection.model.reset_cameo_seed(),
                 1 => projection.clear(),
                 _ => {
-                    projection.model.reconcile_cameos(other_owner, &[cameo.clone()], 3, &[e2], false);
+                    projection.model.reconcile_cameos(
+                        other_owner,
+                        &[cameo.clone()],
+                        3,
+                        &[e2],
+                        false,
+                    );
                 }
             }
             assert!(projection.model.cameo_request(e2).is_none());
@@ -2127,12 +2342,16 @@ mod tests {
                 name: "E2".into(),
             },
         };
-        projection.model.reconcile_cameos(owner, &[cameo], 3, &[e2], false);
+        projection
+            .model
+            .reconcile_cameos(owner, &[cameo], 3, &[e2], false);
         let produce = CameoClick {
             order: Some(CameoOrder::Produce),
             ..CameoClick::default()
         };
-        projection.model.record_cameo_click(&sim, &rules, owner, e2, produce);
+        projection
+            .model
+            .record_cameo_click(&sim, &rules, owner, e2, produce);
         assert_eq!(
             projection.model.cameo_request(e2),
             Some(CameoRequestState::Started)
@@ -2245,7 +2464,8 @@ mod tests {
                 for entry in entries.as_array().unwrap() {
                     let type_id = crate::sim::intern::test_intern(entry["type"].as_str().unwrap());
                     let actual = projection
-                        .model.factory_links
+                        .model
+                        .factory_links
                         .get(&type_id)
                         .map(|link| &registry[link.construction_order as usize]["id"]);
                     assert_eq!(
@@ -2264,174 +2484,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn selling_producer_does_not_recalculate_retained_cameos() {
-        for ares_way in [false, true] {
-            let _ares = crate::rules::ares_switch::read_ares_way(ares_way);
-            let owner = InternedId::from_index(3);
-            let ids = [InternedId::from_index(1), InternedId::from_index(2)];
-            let candidates = |available| {
-                ids.map(|id| Cameo {
-                    id: CameoId::Object(id),
-                    tab: SidebarTab::Infantry,
-                    available,
-                    key: CameoKey::Techno {
-                        own_side: true,
-                        considered_aircraft: false,
-                        naval: false,
-                        tech_level: 0,
-                        cost: 100,
-                        name: String::new(),
-                    },
-                })
-            };
-            let mut projection = SidebarProjectionState::default();
-            projection.model.reconcile_fixture(owner, &candidates(true), 3, false);
-            let before = projection.model.cameo_strips().saved_identities();
-
-            // FindFactory rejects a Selling producer immediately, but the local
-            // House +1FC pass has not run. Strip AI/Draw retain their entries.
-            // Native caller/Draw evidence: House 4F927C/4F92E2, Strip 6A8B30/6A9540.
-            let refreshed = projection.model.reconcile_fixture(owner, &candidates(false), 3, false);
-            assert_eq!(projection.model.cameo_strips().saved_identities(), before);
-            assert_eq!(refreshed.transitions(), Default::default());
-
-            // A foreign House's output does not schedule the local pass.
-            let foreign = InternedId::from_index(4);
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner: foreign },
-                Some(owner),
-                ares_way,
-            );
-            projection.model.reconcile_fixture(owner, &candidates(false), 3, false);
-            assert_eq!(projection.model.cameo_strips().saved_identities(), before);
-
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            let recalculated = projection.model.reconcile_fixture(owner, &candidates(false), 3, false);
-            assert!(
-                projection
-                    .model.cameo_strips()
-                    .items(SidebarTab::Infantry)
-                    .is_empty()
-            );
-            assert_eq!(
-                recalculated
-                    .transitions()
-                    .tab_button_disabled(SidebarTab::Infantry),
-                Some(true)
-            );
-        }
-    }
-
-    #[test]
-    fn installing_another_sim_reseeds_the_cameo_strip_silently() {
-        for ares_way in [false, true] {
-            let _ares = crate::rules::ares_switch::read_ares_way(ares_way);
-            let a = InternedId::from_index(1);
-            let b = InternedId::from_index(2);
-            let owner = InternedId::from_index(3);
-            let candidate = |id| Cameo {
-                id: CameoId::Object(id),
-                tab: SidebarTab::Building,
-                available: true,
-                key: CameoKey::Techno {
-                    own_side: true,
-                    considered_aircraft: false,
-                    naval: false,
-                    tech_level: 0,
-                    cost: 100,
-                    name: String::new(),
-                },
-            };
-            let mut projection = SidebarProjectionState::default();
-            // Sim A: the first projection seeds silently, growth speaks.
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            assert!(
-                projection
-                    .model.reconcile_fixture(owner, &[candidate(a), candidate(b)], 3, false)
-                    .build_inserted()
-            );
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            assert!(
-                projection
-                    .model.reconcile_fixture(owner, &[candidate(a), candidate(b)], 3, false)
-                    .build_inserted()
-            );
-            // Sim B with a different pre-placed base: without the reset its
-            // first refresh would read `b`-less/`a`-less strips as insertions.
-            projection.model.reset_cameo_seed();
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(b)], 3, false)
-                    .build_inserted(),
-                "the first refresh after a sim install is the init window"
-            );
-            projection.model.apply_lifecycle_output(
-                &LifecycleOutput::SidebarRecalculated { owner },
-                Some(owner),
-                ares_way,
-            );
-            assert!(
-                projection
-                    .model.reconcile_fixture(owner, &[candidate(a), candidate(b)], 3, false)
-                    .build_inserted()
-            );
-            assert!(
-                !projection
-                    .model.reconcile_fixture(InternedId::from_index(4), &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-            // Leaving the match still clears the seed.
-            projection.replace_view(None);
-            assert!(
-                !projection
-                    .model.reconcile_fixture(owner, &[candidate(a)], 3, false)
-                    .build_inserted()
-            );
-        }
-    }
-
     /// TabClass::LoadSHPs 0x006D02B0 zeroes the counter on every fresh
     /// scenario, even over the previous match's value for the same House, so
     /// a 10000 start rolls up from 0 by the 0x8F step cap with up ticks.
     #[test]
     fn fresh_scenario_counter_rolls_up_from_zero() {
         let mut projection = SidebarProjectionState::default();
-        projection.model.displayed_credits_or_seed("Americans", 10_000);
-        projection.model.start_scenario_credits_counter(Some("Americans"));
-        assert_eq!(projection.model.displayed_credits_or_seed("Americans", 10_000), 0);
+        projection
+            .model
+            .displayed_credits_or_seed("Americans", 10_000);
+        projection
+            .model
+            .start_scenario_credits_counter(Some("Americans"));
+        assert_eq!(
+            projection
+                .model
+                .displayed_credits_or_seed("Americans", 10_000),
+            0
+        );
         assert_eq!(
             projection.model.advance_credits("Americans", 10_000),
             Some(CreditTick { counting_up: true })

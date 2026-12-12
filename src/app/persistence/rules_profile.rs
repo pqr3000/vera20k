@@ -1,6 +1,6 @@
 //! VERARULES.INI, retired. The game read the player's own rule keys from it
 //! beside VERA.INI until New Mod gave players the whole rules files to change
-//! (docs/modding.md). It is no longer read: a start takes away the commented
+//! (docs/en/modding.md). It is no longer read: a start takes away the commented
 //! starter the game itself wrote, and tells a player whose file still holds
 //! changes where they go now. Nothing else of the player's is touched.
 
@@ -32,7 +32,7 @@ const STARTER: &[u8] = b"; Personal gameplay changes. Original game files are ne
 /// starter goes, and a file with settings that are not commented out gives
 /// the notice that says it is no longer read. A file of comments stays,
 /// unmentioned.
-pub(crate) fn retire(directory: &Path) -> Option<String> {
+pub fn retire(directory: &Path) -> Option<String> {
     let path = find(directory, FILENAME)?;
     let bytes = match crate::util::file_system::read(&path) {
         Ok(bytes) => bytes,
@@ -67,7 +67,7 @@ pub(crate) fn retire(directory: &Path) -> Option<String> {
     ))
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 

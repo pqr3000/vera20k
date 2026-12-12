@@ -4,7 +4,15 @@
 
 use super::{FrameEffects, LifecycleTestEvent, Simulation};
 use crate::rules::{ini_parser::IniFile, ruleset::RuleSet, terrain_rules::LandType};
+use crate::sim::movement::foot_mark::foot_mark_put;
+use crate::sim::movement::infantry_action::DO_TREAD;
 use crate::sim::world::bridge_orchestrator::blow_up_bridge_cell_fallout;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::lifecycle::clear_lifecycle_test_events_for_test;
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::sim_navigation_rebuild::path_grid_snapshot;
+use crate::sim::world::sim_state_access::rng_state;
 use crate::sim::{
     command::Command,
     components::DriveCoord,
@@ -24,6 +32,19 @@ const EXTRA: &str = "[General]\nWake=DROPWAKE\nAlliedCrew=ENGINEER\nAlliedSurviv
     [FORCEDC4]\nVerses=0%,0%,0%,0%,0%,0%,0%,0%,0%,0%,0%\nInfDeath=3\n";
 const ART: &str = "[DROPWAKE]\nEnd=40\n[DROPSMALL]\nEnd=40\n\
     [DROPLARGE]\nEnd=40\n[DROPBOOM]\nEnd=40\n";
+const CUSTOM_EXTRA: &str = "[General]\nWake=DROPWAKE\nAlliedCrew=ENGINEER\nAlliedSurvivorDivisor=1\n\
+    [VehicleTypes]\n0=TRANSPORT\n1=TESTCAR\n\
+    [TESTCAR]\nStrength=200\nSpeed=6\nSize=2\nCost=1000\n\
+    Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+    [TRANSPORT]\nStrength=200\nSpeed=6\nPassengers=5\nSizeLimit=2\nCrewed=yes\n\
+    Cost=1000\nExplosion=DROPBOOM\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+    FallingDownDamage.AllowEMP=no\n\
+    FallingDownDamage.Water=-25%\n\
+    [CombatDamage]\nC4Warhead=FORCEDC4\nSplashList=DROPSMALL,DROPLARGE\n\
+    FallingDownDamage=10%\nFallingDownDamage.Water=-70%\n\
+    [Animations]\n0=DROPSMALL\n1=DROPLARGE\n\
+    [Warheads]\n2=FORCEDC4\n\
+    [FORCEDC4]\nVerses=0%,0%,0%,0%,0%,0%,0%,0%,0%,0%,0%\nInfDeath=3\n";
 
 fn houses(sim: &mut Simulation) {
     for (name, side) in [("Americans", 0), ("Russians", 1)] {
@@ -65,9 +86,22 @@ fn boarded_transport(sim: &mut Simulation, rules: &RuleSet, kind: &str) -> (u64,
             e.position.ry(),
             e.lifecycle.in_limbo()
         )),
-        crate::sim::passenger::can_enter_transport(sim, rules, passenger, carrier)
+        crate::sim::passenger::can_enter_transport(
+            sim.playfield_bounds(),
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.house_alliances,
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            &sim.ares_tunnels,
+            rules,
+            passenger,
+            carrier
+        )
     );
-    let grid = sim.path_grid_snapshot().unwrap();
+    let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
     for _ in 0..240 {
         sim.advance_tick(&[], Some(rules), Some(&grid), None, 33);
         if sim
@@ -115,8 +149,8 @@ fn boarded_transport(sim: &mut Simulation, rules: &RuleSet, kind: &str) -> (u64,
 /// Supplied intact-deck scene; the ordinary Mark owner relayers the transport
 /// around its initial Location. Collapse below will use the real producer.
 fn put_on_deck(sim: &mut Simulation, rules: &RuleSet, id: u64, water: bool) {
-    sim.foot_mark_remove(id, rules, None, &mut FrameEffects::default());
-    let terrain = sim.resolved_terrain.as_mut().unwrap();
+    sim.foot_mark_remove_for_test(id, rules, None);
+    let terrain = sim.map.resolved_terrain.as_mut().unwrap();
     if water {
         // A Water tile under the deck: the Recalc(-1) the landing's
         // Place_Down runs reads the cell's land back from it.
@@ -141,7 +175,26 @@ fn put_on_deck(sim: &mut Simulation, rules: &RuleSet, id: u64, water: bool) {
         z: BRIDGE_DECK_HEIGHT_LEPTONS,
         ..at
     });
-    assert!(sim.foot_mark_put(id, rules, None, &mut FrameEffects::default()));
+    assert!(foot_mark_put(
+        sim.playfield_bounds(),
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.session,
+        &sim.fog,
+        &mut sim.lifecycle_test_events,
+        &mut sim.houses,
+        &mut sim.map.zone_grid,
+        &mut sim.map.path_grid,
+        &sim.map.structure_navigation_cells,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.overlay_grid,
+        &mut sim.power_states,
+        &sim.trigger_runtime,
+        id,
+        rules,
+        None
+    ));
     assert_eq!(
         sim.substrate.occupancy.listed_layer(CELL.0, CELL.1, id),
         Some(MovementLayer::Bridge)
@@ -150,6 +203,7 @@ fn put_on_deck(sim: &mut Simulation, rules: &RuleSet, id: u64, water: bool) {
 
 fn remove_deck(sim: &mut Simulation) {
     let cell = sim
+        .map
         .resolved_terrain
         .as_mut()
         .unwrap()
@@ -193,7 +247,7 @@ fn a_bridge_drop_plays_voice_falling_once_through_foot_ai() {
         // The app consumes this retained channel between frames; observe
         // only the new turn's emissions here.
         sim.sound_events.clear_for_test();
-        let grid = sim.path_grid_snapshot().unwrap();
+        let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
         assert!(
             sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33)
                 .frame_committed
@@ -237,16 +291,19 @@ fn a_tank_killed_by_its_bridge_fall_still_scans_on_that_visit() {
         sim.sound_events.clear_for_test();
         sim.substrate
             .entities
-            .get_mut(tank)
+            .passive_scan_mut_for_test(tank)
             .unwrap()
-            .passive_scan
             .arm_timer(frame, 0);
         sim.advance_live_object_turn(tank, &rules, &mut super::techno_ai::ObjectAiCtx::default())
             .unwrap();
         let entity = sim.substrate.entities.get(tank).unwrap();
         if !entity.is_object_alive() {
             assert_eq!(
-                entity.passive_scan.last_scan_frame(),
+                sim.substrate
+                    .entities
+                    .passive_scan(tank)
+                    .unwrap()
+                    .last_scan_frame(),
                 frame,
                 "the dead faller's visit still runs the passive scan"
             );
@@ -265,6 +322,19 @@ fn a_tank_killed_by_its_bridge_fall_still_scans_on_that_visit() {
 }
 
 fn run_drop(sim: &mut Simulation, rules: &RuleSet, carrier: u64, passenger: u64, water: bool) {
+    run_drop_case(sim, rules, carrier, passenger, water, None, None, false);
+}
+
+fn run_drop_case(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    carrier: u64,
+    passenger: u64,
+    water: bool,
+    expected_health: Option<i32>,
+    emp_remaining: Option<i32>,
+    on_parachuted: bool,
+) {
     let explosion_anims = rules
         .object(
             sim.interner
@@ -280,12 +350,19 @@ fn run_drop(sim: &mut Simulation, rules: &RuleSet, carrier: u64, passenger: u64,
         .unwrap()
         .health
         .set_for_test(37);
+    if let Some(remaining) = emp_remaining {
+        sim.substrate
+            .entities
+            .get_mut(carrier)
+            .unwrap()
+            .set_emp_remaining_for_test(remaining);
+    }
     let owner = sim.substrate.entities.get(carrier).unwrap().owner();
     let landing_xy =
         ground_pose::position_world_xy(&sim.substrate.entities.get(carrier).unwrap().position);
     let losses = sim.houses[&owner].stats().units_lost();
     let existing = sim.substrate.entities.keys_sorted();
-    sim.clear_lifecycle_test_events_for_test();
+    clear_lifecycle_test_events_for_test(&mut sim.lifecycle_test_events);
     remove_deck(sim);
     blow_up_bridge_cell_fallout(
         sim,
@@ -313,6 +390,13 @@ fn run_drop(sim: &mut Simulation, rules: &RuleSet, carrier: u64, passenger: u64,
             .listed_layer(CELL.0, CELL.1, carrier),
         Some(MovementLayer::Ground)
     );
+    if on_parachuted {
+        sim.substrate
+            .entities
+            .get_mut(carrier)
+            .unwrap()
+            .mark_on_parachuted();
+    }
 
     let mut saw_descent = false;
     let mut anims_before_landing = Vec::new();
@@ -322,7 +406,7 @@ fn run_drop(sim: &mut Simulation, rules: &RuleSet, carrier: u64, passenger: u64,
             .entities
             .get(carrier)
             .map(|e| ground_pose::position_world_coord(&e.position).z);
-        let grid = sim.path_grid_snapshot().unwrap();
+        let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
         let before_anims = sim
             .substrate
             .anims
@@ -337,6 +421,29 @@ fn run_drop(sim: &mut Simulation, rules: &RuleSet, carrier: u64, passenger: u64,
         };
         let z = ground_pose::position_world_coord(&entity.position).z;
         saw_descent |= before_z.is_some_and(|old| z < old);
+        if !entity.is_falling_down()
+            && let Some(expected) = expected_health
+        {
+            assert!(saw_descent, "normal ObjectAI advances the bridge fall");
+            assert_eq!(entity.health.current(), expected);
+            assert!(
+                !entity.was_dropped_as_bomb(),
+                "a surviving landing clears IsABomb"
+            );
+            assert!(
+                !entity.on_parachuted(),
+                "the landing hook consumes OnParachuted"
+            );
+            assert!(
+                sim.substrate
+                    .entities
+                    .get(passenger)
+                    .unwrap()
+                    .lifecycle
+                    .in_limbo()
+            );
+            return;
+        }
         assert!(entity.is_falling_down());
         assert_eq!(entity.health.current(), 37, "damage waits for grounding");
         assert!(
@@ -358,14 +465,16 @@ fn run_drop(sim: &mut Simulation, rules: &RuleSet, carrier: u64, passenger: u64,
         "bomb cargo dies without escape"
     );
     assert_eq!(sim.houses[&owner].stats().units_lost(), losses + 2);
-    assert!(
-        sim.substrate
-            .entities
-            .keys_sorted()
-            .iter()
-            .all(|id| existing.contains(id)),
-        "arg6 suppresses vehicle crew"
-    );
+    if !rules.phobos() {
+        assert!(
+            sim.substrate
+                .entities
+                .keys_sorted()
+                .iter()
+                .all(|id| existing.contains(id)),
+            "arg6 suppresses vehicle crew"
+        );
+    }
     assert!(
         !sim.substrate
             .occupancy
@@ -446,7 +555,7 @@ fn vanished_structural_deck_per_cell_arms_the_same_object_fall() {
         .spawn_object("TRANSPORT", "Americans", CELL.0, CELL.1, 0, &rules)
         .unwrap();
     put_on_deck(&mut sim, &rules, id, false);
-    let before = sim.rng_state();
+    let before = rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng);
     remove_deck(&mut sim);
     sim.per_cell_process(
         id,
@@ -471,7 +580,10 @@ fn vanished_structural_deck_per_cell_arms_the_same_object_fall() {
         BRIDGE_DECK_HEIGHT_LEPTONS
     );
     assert_eq!(entity.health.current(), 200);
-    assert_eq!(sim.rng_state(), before);
+    assert_eq!(
+        rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng),
+        before
+    );
     assert_eq!(
         sim.substrate.occupancy.listed_layer(CELL.0, CELL.1, id),
         Some(MovementLayer::Ground)
@@ -511,7 +623,7 @@ fn a_transport_shot_mid_fall_kills_its_passenger_without_the_landing_force_flags
             .unwrap()
             .is_falling_down()
     );
-    sim.clear_lifecycle_test_events_for_test();
+    clear_lifecycle_test_events_for_test(&mut sim.lifecycle_test_events);
     // Fixture SA has full Verses: this is a normal hit, unlike the zero-
     // Verses FORCEDC4 landing control. The byte itself selects KillPassengers.
     let warhead = sim.interner.intern("SA");
@@ -569,8 +681,8 @@ fn retail_ifv_bridge_fall_uses_retail_c4_and_water_splash_rules() {
     retail.rules.bind_anim_frame_count_for_test(&wake, 100);
     retail.rules.bind_anim_frame_count_for_test(&splash, 100);
     let (mut sim, _, _) = super::entry_test_fixture::fixture();
-    sim.intern_rule_type_ids(&retail.rules);
-    sim.resolve_type_handles(&retail.rules);
+    intern_rule_type_ids(&mut sim.interner, &retail.rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &retail.rules);
     let (carrier, passenger) = boarded_transport(&mut sim, &retail.rules, "FV");
     run_drop(&mut sim, &retail.rules, carrier, passenger, true);
 }
@@ -612,7 +724,7 @@ fn attached_animation_retirement_releases_a_landed_paratrooper() {
         .parachute_animation()
         .expect("retail canopy is bound");
     for _ in 0..512 {
-        let grid = sim.path_grid_snapshot().unwrap();
+        let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
         assert!(
             sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33)
                 .frame_committed
@@ -647,12 +759,373 @@ fn attached_animation_retirement_releases_a_landed_paratrooper() {
         None,
         &mut FrameEffects::default(),
     );
-    let grid = sim.path_grid_snapshot().unwrap();
+    let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
     sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33);
     let entity = sim.substrate.entities.get(infantry).unwrap();
     assert!(entity.is_falling_down());
     assert!(
         entity.fall_rate() < landing_rate,
         "bridge fall is no longer canopy-capped"
+    );
+}
+
+#[test]
+fn in_air_type_conversion_starts_a_phobos_free_fall() {
+    let (mut sim, mut rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+        CUSTOM_EXTRA,
+        &IniFile::from_str(ART),
+    );
+    for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+        rules.bind_anim_frame_count_for_test(name, 40);
+    }
+    houses(&mut sim);
+    let transport = sim
+        .spawn_object("TRANSPORT", "Americans", CELL.0, CELL.1, 0, &rules)
+        .unwrap();
+    sim.substrate
+        .entities
+        .get_mut(transport)
+        .unwrap()
+        .position
+        .set_exact_z_leptons_for_test(Some(100));
+    let target = crate::rules::superweapon_type::DeliveryType {
+        category: crate::rules::object_type::ObjectCategory::Vehicle,
+        id: "TESTCAR".to_owned(),
+    };
+    assert!(sim.convert_techno_type(transport, &target, &rules, &mut FrameEffects::default()));
+    let entity = sim.substrate.entities.get(transport).unwrap();
+    assert!(entity.is_falling_down(), "Foot/Body.cpp:770");
+    assert!(
+        entity.on_parachuted(),
+        "Foot/Body.cpp:783-784 suppresses the custom landing hit"
+    );
+    assert!(!entity.on_bridge(), "landing cell has no deck");
+}
+
+/// Phobos tests the live locomotor, which the conversion has already bound
+/// to the destination type: an airborne jumpjet turned into a ground type
+/// falls, and a ground type turned into a jumpjet in the air does not.
+#[test]
+fn in_air_type_conversion_tests_the_destination_locomotor() {
+    let extra = format!(
+        "{}[TESTJET]\nStrength=200\nSpeed=6\nSize=2\nCost=1000\nJumpJet=yes\n\
+         JumpjetHeight=500\nSpeedType=Hover\nMovementZone=Fly\n\
+         Locomotor={{92612C46-F71F-11d1-AC9F-006008055BB5}}\n",
+        CUSTOM_EXTRA.replace("1=TESTCAR\n", "1=TESTCAR\n2=TESTJET\n")
+    );
+    for (from, to, falls) in [
+        ("TESTJET", "TESTCAR", true),
+        ("TRANSPORT", "TESTJET", false),
+    ] {
+        let (mut sim, rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+            &extra,
+            &IniFile::from_str(ART),
+        );
+        assert!(rules.phobos());
+        houses(&mut sim);
+        let unit = sim
+            .spawn_object(from, "Americans", CELL.0, CELL.1, 0, &rules)
+            .unwrap();
+        sim.substrate
+            .entities
+            .get_mut(unit)
+            .unwrap()
+            .position
+            .set_exact_z_leptons_for_test(Some(100));
+        let target = crate::rules::superweapon_type::DeliveryType {
+            category: crate::rules::object_type::ObjectCategory::Vehicle,
+            id: to.to_owned(),
+        };
+        assert!(sim.convert_techno_type(unit, &target, &rules, &mut FrameEffects::default()));
+        let entity = sim.substrate.entities.get(unit).unwrap();
+        assert_eq!(entity.is_falling_down(), falls, "{from} -> {to}");
+        assert_eq!(entity.on_parachuted(), falls, "{from} -> {to}");
+    }
+}
+
+/// The landing hook is Phobos': with `Phobos=no` the custom ratios are not
+/// played and the bomb dies to its whole current Health, as in gamemd.
+#[test]
+fn custom_falling_damage_keys_are_not_played_with_phobos_off() {
+    let extra = CUSTOM_EXTRA.replacen("[General]\n", "[General]\nPhobos=no\n", 1);
+    for water in [false, true] {
+        let (mut sim, mut rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+            &extra,
+            &IniFile::from_str(ART),
+        );
+        for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+            rules.bind_anim_frame_count_for_test(name, 40);
+        }
+        assert!(!rules.phobos(), "the switch is forced off");
+        let (carrier, passenger) = boarded_transport(&mut sim, &rules, "TRANSPORT");
+        run_drop(&mut sim, &rules, carrier, passenger, water);
+    }
+}
+
+#[test]
+fn in_air_type_conversion_to_an_impassable_cell_arms_a_bomb() {
+    let (mut sim, mut rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+        CUSTOM_EXTRA,
+        &IniFile::from_str(ART),
+    );
+    for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+        rules.bind_anim_frame_count_for_test(name, 40);
+    }
+    houses(&mut sim);
+    let transport = sim
+        .spawn_object("TRANSPORT", "Americans", CELL.0, CELL.1, 0, &rules)
+        .unwrap();
+    sim.map
+        .resolved_terrain
+        .as_mut()
+        .unwrap()
+        .cell_mut_for_test(CELL.0, CELL.1)
+        .unwrap()
+        .speed_costs = crate::rules::terrain_rules::SpeedCostProfile::ZERO;
+    {
+        let entity = sim.substrate.entities.get_mut(transport).unwrap();
+        entity.position.set_exact_z_leptons_for_test(Some(100));
+    }
+    let target = crate::rules::superweapon_type::DeliveryType {
+        category: crate::rules::object_type::ObjectCategory::Vehicle,
+        id: "TESTCAR".to_owned(),
+    };
+    let destination = rules.object("TESTCAR").unwrap();
+    assert!(
+        crate::sim::movement::parachute_descent::falling_landing_cell_state(
+            &sim.map,
+            &sim.substrate.raw_cell_occupation,
+            CELL.0,
+            CELL.1,
+            destination.speed_type,
+            destination.movement_zone,
+        )
+        .blocked,
+        "the zero-speed cell is impassable"
+    );
+    assert!(sim.convert_techno_type(transport, &target, &rules, &mut FrameEffects::default()));
+    let entity = sim.substrate.entities.get(transport).unwrap();
+    assert!(
+        entity.is_falling_down(),
+        "landing fall started; bomb={} parachuted={}",
+        entity.was_dropped_as_bomb(),
+        entity.on_parachuted()
+    );
+    assert!(
+        entity.was_dropped_as_bomb(),
+        "Foot/Body.cpp:774-779 grants the crash death"
+    );
+    assert!(
+        !entity.on_parachuted(),
+        "a blocked landing is a bomb, not a parachuted fall"
+    );
+}
+
+#[test]
+fn custom_falling_damage_uses_strength_on_land_and_the_water_ratio() {
+    for (water, expected_health) in [(false, 18), (true, 28)] {
+        let (mut sim, mut rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+            CUSTOM_EXTRA,
+            &IniFile::from_str(ART),
+        );
+        for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+            rules.bind_anim_frame_count_for_test(name, 40);
+        }
+        assert!(rules.phobos(), "the custom keys open the Phobos switch");
+        assert_eq!(rules.object("TRANSPORT").unwrap().strength, 200);
+        let (carrier, passenger) = boarded_transport(&mut sim, &rules, "TRANSPORT");
+        run_drop_case(
+            &mut sim,
+            &rules,
+            carrier,
+            passenger,
+            water,
+            Some(expected_health),
+            None,
+            false,
+        );
+    }
+}
+
+#[test]
+fn surviving_infantry_landing_clears_should_deploy() {
+    let (mut sim, mut rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+        CUSTOM_EXTRA,
+        &IniFile::from_str(ART),
+    );
+    for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+        rules.bind_anim_frame_count_for_test(name, 40);
+    }
+    houses(&mut sim);
+    let infantry = sim
+        .spawn_object("ENGINEER", "Americans", CELL.0, CELL.1, 0, &rules)
+        .unwrap();
+    put_on_deck(&mut sim, &rules, infantry, false);
+    {
+        let entity = sim.substrate.entities.get_mut(infantry).unwrap();
+        entity.health.set_for_test(37);
+        entity.mission_leaf.set_infantry_pending_deploy(42);
+        entity
+            .mission_leaf
+            .set_infantry_doing_verified(DO_TREAD)
+            .unwrap();
+    }
+    remove_deck(&mut sim);
+    blow_up_bridge_cell_fallout(
+        &mut sim,
+        &rules,
+        CELL.0,
+        CELL.1,
+        None,
+        &mut FrameEffects::default(),
+    );
+    assert!(
+        sim.substrate
+            .entities
+            .get(infantry)
+            .unwrap()
+            .is_falling_down()
+    );
+    for _ in 0..100 {
+        let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
+        assert!(
+            sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33)
+                .frame_committed
+        );
+        let entity = sim.substrate.entities.get(infantry).unwrap();
+        if !entity.is_falling_down() {
+            assert_eq!(entity.health.current(), 30);
+            assert!(!entity.was_dropped_as_bomb());
+            assert!(!entity.on_parachuted());
+            assert_eq!(
+                entity.mission_leaf.as_infantry().unwrap().pending_deploy(),
+                0,
+                "Phobos clears ShouldDeploy before playing Ready"
+            );
+            return;
+        }
+    }
+    panic!("the infantry never landed");
+}
+
+#[test]
+fn custom_falling_damage_skips_the_hit_for_an_on_parachuted_landing() {
+    let (mut sim, mut rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+        CUSTOM_EXTRA,
+        &IniFile::from_str(ART),
+    );
+    for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+        rules.bind_anim_frame_count_for_test(name, 40);
+    }
+    let (carrier, passenger) = boarded_transport(&mut sim, &rules, "TRANSPORT");
+    run_drop_case(
+        &mut sim,
+        &rules,
+        carrier,
+        passenger,
+        false,
+        Some(37),
+        None,
+        true,
+    );
+}
+
+#[test]
+fn custom_falling_damage_zero_ratio_survives_without_a_hit() {
+    let zero = CUSTOM_EXTRA
+        .replace("FallingDownDamage=10%", "FallingDownDamage=0")
+        .replace("FallingDownDamage.Water=-70%", "FallingDownDamage.Water=0")
+        .replace("FallingDownDamage.AllowEMP=no", "")
+        .replace("FallingDownDamage.Water=-25%", "");
+    let (mut sim, mut rules, _) =
+        super::entry_test_fixture::fixture_with_rules_and_fixed_art(&zero, &IniFile::from_str(ART));
+    for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+        rules.bind_anim_frame_count_for_test(name, 40);
+    }
+    let (carrier, passenger) = boarded_transport(&mut sim, &rules, "TRANSPORT");
+    for water in [false, true] {
+        run_drop_case(
+            &mut sim,
+            &rules,
+            carrier,
+            passenger,
+            water,
+            Some(37),
+            None,
+            false,
+        );
+    }
+}
+
+#[test]
+fn custom_falling_damage_type_land_ratio_overrides_the_global_one() {
+    let type_land = CUSTOM_EXTRA
+        .replace("FallingDownDamage.AllowEMP=no", "FallingDownDamage=-50%")
+        .replace("FallingDownDamage.Water=-70%", "")
+        .replace("FallingDownDamage.Water=-25%", "");
+    let (mut sim, mut rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+        &type_land,
+        &IniFile::from_str(ART),
+    );
+    for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+        rules.bind_anim_frame_count_for_test(name, 40);
+    }
+    let (carrier, passenger) = boarded_transport(&mut sim, &rules, "TRANSPORT");
+    for water in [false, true] {
+        // Type Land=-50% overrides the global Land=10% on land and in water
+        // because the global Water key is absent and the type Water key is
+        // absent; both arms fall back to the type Land ratio.
+        run_drop_case(
+            &mut sim,
+            &rules,
+            carrier,
+            passenger,
+            water,
+            Some(19),
+            None,
+            false,
+        );
+    }
+}
+
+#[test]
+fn custom_falling_damage_absolute_ratio_kills_the_fall() {
+    let absolute = CUSTOM_EXTRA
+        .replace("FallingDownDamage=10%", "FallingDownDamage=250")
+        .replace("FallingDownDamage.Water=-70%", "")
+        .replace("FallingDownDamage.AllowEMP=no", "")
+        .replace("FallingDownDamage.Water=-25%", "");
+    let (mut sim, mut rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+        &absolute,
+        &IniFile::from_str(ART),
+    );
+    for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+        rules.bind_anim_frame_count_for_test(name, 40);
+    }
+    let (carrier, passenger) = boarded_transport(&mut sim, &rules, "TRANSPORT");
+    run_drop_case(
+        &mut sim, &rules, carrier, passenger, false, None, None, false,
+    );
+}
+
+#[test]
+fn custom_falling_damage_allow_emp_no_keeps_the_stock_death() {
+    let (mut sim, mut rules, _) = super::entry_test_fixture::fixture_with_rules_and_fixed_art(
+        CUSTOM_EXTRA,
+        &IniFile::from_str(ART),
+    );
+    for name in ["DROPWAKE", "DROPSMALL", "DROPLARGE", "DROPBOOM"] {
+        rules.bind_anim_frame_count_for_test(name, 40);
+    }
+    let (carrier, passenger) = boarded_transport(&mut sim, &rules, "TRANSPORT");
+    run_drop_case(
+        &mut sim,
+        &rules,
+        carrier,
+        passenger,
+        false,
+        None,
+        Some(1000),
+        false,
     );
 }

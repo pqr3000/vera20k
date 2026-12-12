@@ -7,6 +7,7 @@ use crate::rules::ini_parser::IniFile;
 use crate::rules::native_processing::RulesLayerStack;
 use crate::rules::superweapon_type::SuperWeaponKind;
 use crate::sim::command::Command;
+use crate::sim::world::intern_rule_type_ids;
 
 fn rules() -> RuleSet {
     let ini = crate::sim::arena_fixture::clear_ground_ini(
@@ -63,12 +64,20 @@ fn a_firestorm_super_powers_the_walls_while_it_drains_and_hits_shorten_the_drain
             .radar_event()
     );
     let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x100715C0);
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     let owner = sim.interner.get("Americans").unwrap();
     for house in ["Americans", "Russians"] {
         let house = sim.interner.get(house).unwrap();
-        construct_house_supers(&mut sim, &rules, house, false);
+        construct_house_supers(
+            &mut sim.interner,
+            &mut sim.native_unique_ids,
+            &mut sim.super_weapons,
+            sim.session.binary_frame(),
+            &rules,
+            house,
+            false,
+        );
     }
     let sw = sim.interner.get("Fire").unwrap();
     sim.session.set_binary_frame_for_test(100);
@@ -132,4 +141,33 @@ fn a_firestorm_super_powers_the_walls_while_it_drains_and_hits_shorten_the_drain
     assert_eq!(sim.super_weapons[&owner][&sw].charge_drain_state(), 1);
     assert!(!sim.ares_firestorm.is_active(owner));
     assert_eq!(wall_frame(&sim), 0);
+}
+
+#[test]
+fn a_transferred_firewall_follows_the_new_houses_power_on_foot_mark() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = rules();
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x10013280);
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    sim.resolve_type_handles(&rules);
+    let owner = sim.interner.get("Americans").unwrap();
+    let other = sim.interner.get("Russians").unwrap();
+    let wall = sim
+        .spawn_object("FSWALL", "Americans", 8, 8, 0, &rules)
+        .unwrap();
+    let powered = |sim: &Simulation| {
+        crate::sim::ares_firestorm::marked_firestorm_wall_powered(
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            (8, 8),
+        )
+    };
+    let mut effects = FrameEffects::default();
+    sim.ares_set_firestorm_state(owner, true, &rules, None, &mut effects);
+    assert!(powered(&sim));
+    sim.change_owner_with_rules(wall, other, &rules, None, &mut effects);
+    assert_eq!(sim.substrate.entities.get(wall).unwrap().owner(), other);
+    assert!(!powered(&sim));
+    sim.change_owner_with_rules(wall, owner, &rules, None, &mut effects);
+    assert!(powered(&sim));
 }
