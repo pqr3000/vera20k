@@ -346,15 +346,20 @@ impl ResolvedTerrainGrid {
     /// 58137B/581A7A: the old footprint's Recalc follows 56C510. Each cell
     /// starts from its replacement's pristine land before testing the now
     /// final neighbour heights, even if the stamp itself had selected Rock.
+    /// Publish only cells recalculated here. A sparse replacement can
+    /// leave a hole over an old subtile with a retained Map+68 class.
     pub fn recalc_collapsed_cliff_footprint(
         &mut self,
         mutation: &DestroyableCliffMutation,
         cliff_back_rock: Option<&LandTypeSemantics>,
-    ) {
-        let Some(rock) = cliff_back_rock else { return };
+    ) -> Vec<(u16, u16)> {
+        let Some(rock) = cliff_back_rock else {
+            return Vec::new();
+        };
+        let mut recalculated = Vec::with_capacity(mutation.original_footprint.len());
         for &coord in &mutation.original_footprint {
             let index = self.index(coord.0, coord.1).expect("validated real cell");
-            if let Some((_, template, sub)) = mutation
+            let stamped = if let Some((_, template, sub)) = mutation
                 .replacement_stamps
                 .iter()
                 .rev()
@@ -363,9 +368,16 @@ impl ResolvedTerrainGrid {
                 && let Some(prototype) = &catalog.replacements[*template].entries[*sub]
             {
                 recalc_dynamic_tile_attributes(&mut self.cells[index], prototype);
+                true
+            } else {
+                false
+            };
+            let reclassified = self.reclass_cell_behind_cliff(index, rock);
+            if stamped || reclassified {
+                recalculated.push(coord);
             }
-            self.reclass_cell_behind_cliff(index, rock);
         }
+        recalculated
     }
 
     /// One cell's runtime LAT and slope fixup

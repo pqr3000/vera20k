@@ -1510,6 +1510,8 @@ impl Simulation {
         {
             entity.building.has_been_captured.mark();
             entity.building.repairing.stop_on_capture();
+            self.ares_firestorm
+                .refresh_transferred_section(entity, &self.interner, rules);
         }
         // `0x00448C6E..0x00448C94`, after the owner swap: the old house
         // records the building it lost (House+54E0), and the new house

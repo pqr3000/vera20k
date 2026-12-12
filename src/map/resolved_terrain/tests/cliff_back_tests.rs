@@ -379,10 +379,15 @@ fn destroyable_cliff_collapse_turns_land_under_a_higher_neighbour_to_rock() {
         speed_costs: SpeedCostProfile::ZERO,
     };
 
-    let mutation = grid
+    let mut mutation = grid
         .stamp_destroyable_cliff_terrain(4, 2, Some(&rock), |_, _| {})
         .expect("family-A destroyable cliff");
-    grid.recalc_collapsed_cliff_footprint(&mutation, Some(&rock));
+    // A mod's old TMP can have an image at the replacement's hole.
+    // The old cell still gets detached, but its saved class must survive.
+    mutation.original_footprint.push((1, 1));
+    let recalculated = grid.recalc_collapsed_cliff_footprint(&mutation, Some(&rock));
+    assert!(!recalculated.contains(&(1, 1)));
+    assert!(recalculated.contains(&(3, 1)));
 
     let behind = grid.cell(3, 1).unwrap();
     assert_eq!(behind.land_type, LandType::Rock.as_index());

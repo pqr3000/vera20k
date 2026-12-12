@@ -117,6 +117,27 @@ impl FirestormHouses {
         self.active.contains(&house)
     }
 
+    /// A narrow Foot Mark reads the active bit cached by UpdateFirewall
+    /// (10013280). TechnoClass::ChangeOwner (0x007014A0) re-marks
+    /// with the old House. Refresh the bit on transfer
+    /// without running a second UpdateFirewall and burning victims again.
+    pub(crate) fn refresh_transferred_section(
+        &self,
+        section: &mut GameEntity,
+        interner: &StringInterner,
+        rules: &RuleSet,
+    ) {
+        if rules.ares()
+            && interner
+                .object_type(section.type_ref(), rules)
+                .is_some_and(is_firewall_type)
+        {
+            let active = self.is_active(section.owner());
+            let frame = &mut section.seldom.ares.ares_firestorm_wall;
+            frame.store(frame.connections(), active);
+        }
+    }
+
     /// SetFirestormState's head (`10022590`): false when `house` already is
     /// `active`, else it becomes so (the inlined UpdateAnyFirestormActive
     /// follows from the set).
@@ -140,8 +161,8 @@ impl FirestormHouses {
 /// BuildingClass::FirestormWallFrame (`+0x61C`, constructor 0) of an Ares
 /// firestorm wall section: its four connections (bit `direction / 2` for a
 /// same-House section north, east, south or west) plus 32 while powered.
-/// Only [`Simulation::ares_update_firewall`] writes it; the body draw reads
-/// it ([`ares_static_image_frame`]).
+/// UpdateFirewall writes the links and power. A transfer also refreshes
+/// the power bit for Foot Mark and the body draw.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -166,7 +187,8 @@ impl FirestormWallFrame {
     }
 
     /// UpdateFirewall's frame store (`10013280`): true when it changed.
-    fn store(&mut self, frame: u32) -> bool {
+    fn store(&mut self, connections: u32, active: bool) -> bool {
+        let frame = connections + if active { ACTIVE_FRAME_OFFSET } else { 0 };
         let changed = self.0 != frame;
         self.0 = frame;
         changed
@@ -613,11 +635,11 @@ impl Simulation {
                 id,
                 owner,
                 rules,
-            ) + if active { ACTIVE_FRAME_OFFSET } else { 0 };
+            );
             let Some(entity) = self.substrate.entities.get_mut(id) else {
                 return;
             };
-            entity.seldom.ares.ares_firestorm_wall.store(flags);
+            entity.seldom.ares.ares_firestorm_wall.store(flags, active);
             let straight = entity.seldom.ares.ares_firestorm_wall.is_straight();
             let has_anim =
                 entity.building_art.anim_slots()[usize::from(ACTIVE_ANIM_SLOT)].is_some();

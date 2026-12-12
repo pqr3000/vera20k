@@ -1208,12 +1208,13 @@ impl Simulation {
 
                 // 58137B/581A7A: publish the final attributes without
                 // reassigning zone IDs or touching LAT-only neighbours.
-                self.map
+                let recalculated = self
+                    .map
                     .resolved_terrain
                     .as_mut()
                     .expect("cliff stamped on this terrain")
                     .recalc_collapsed_cliff_footprint(&mutation, cliff_back_rock);
-                self.publish_recalculated_cells(rules, &mutation.original_footprint);
+                self.publish_recalculated_cells(rules, &recalculated);
 
                 // Pass three's externally represented effects remain
                 // strictly interleaved: detach this CellClass target,
