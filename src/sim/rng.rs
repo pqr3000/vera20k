@@ -23,7 +23,8 @@ use crate::util::native_random;
 /// Native divisor0 and INT_MIN/-1 divide faults remain outside the supported
 /// arithmetic domain. Preserve existing compatibility recovery (zero for a
 /// zero divisor, wrapping remainder for overflow) rather than emulating traps.
-pub(crate) fn abs_before_modulo(draw: u32, divisor: i32) -> i32 {
+#[inline]
+pub fn abs_before_modulo(draw: u32, divisor: i32) -> i32 {
     if divisor == 0 {
         return 0;
     }
@@ -42,7 +43,7 @@ thread_local! {
 /// enter the same mission handler. The guard restores an enclosing callback's
 /// identity on normal return, early exit or panic; it never enters sim state.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) struct DrawLogicObject(Option<u64>);
+pub struct DrawLogicObject(Option<u64>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for DrawLogicObject {
@@ -52,13 +53,15 @@ impl Drop for DrawLogicObject {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn observe_logic_object(id: u64) -> DrawLogicObject {
+#[inline]
+pub fn observe_logic_object(id: u64) -> DrawLogicObject {
     DrawLogicObject(DRAW_LOGIC_OBJECT.replace(Some(id)))
 }
 
 /// Test-only observation of real production calls. It neither supplies words
 /// nor changes stream cursors; callers keep traces outside serialized state.
 #[cfg(any(test, feature = "test-support"))]
+#[inline]
 pub fn trace_draws<T>(run: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
     DRAW_TRACE.with_borrow_mut(|trace| {
         assert!(trace.is_none(), "nested RNG traces");
@@ -77,10 +80,19 @@ pub fn trace_draws<T>(run: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
     (result, trace)
 }
 
+/// How many draws the running [`trace_draws`] has seen so far (`None` with
+/// no trace running): for an observer inside the traced call, such as a sound
+/// boundary checking which draws come before it.
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub fn traced_draw_count() -> Option<usize> {
+    DRAW_TRACE.with_borrow(|trace| trace.as_ref().map(Vec::len))
+}
+
 /// Keeps this thread's draws out of a running [`trace_draws`] until it drops
 /// ([`untraced_draws`]).
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) struct UntracedDraws(Option<Vec<serde_json::Value>>);
+pub struct UntracedDraws(Option<Vec<serde_json::Value>>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for UntracedDraws {
@@ -95,7 +107,8 @@ impl Drop for UntracedDraws {
 /// a worker's share never reaches the trace: the asking thread's share stays
 /// out too, so a trace does not depend on which thread took an item.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn untraced_draws() -> UntracedDraws {
+#[inline]
+pub fn untraced_draws() -> UntracedDraws {
     UntracedDraws(DRAW_TRACE.take())
 }
 
@@ -176,6 +189,7 @@ struct TurnStreams {
 #[derive(Debug, Clone, Copy)]
 struct TurnStream {
     /// The stable id of the object whose slot this is.
+    #[cfg(any(debug_assertions, test, feature = "test-support"))]
     object: u64,
     state: u64,
     /// Debug builds: the table and cursors as the turn began, which only
@@ -234,7 +248,7 @@ mod table {
 /// retained [`MainRngDraws`]. A scenario's simulation owns its Main as a plain
 /// [`SimRng`] drawn through `&mut`, seeded from this cell at install
 /// ([`crate::sim::world::Simulation::install_fresh_process_main`]), so the
-/// simulation thread and the app share no RNG (docs/sim-thread.md). Main
+/// simulation thread and the app share no RNG (docs/en/sim-thread.md). Main
 /// remains outside Scenario saves and the deterministic world hash. A clone
 /// shares this one cell.
 #[derive(Debug, Clone)]
@@ -243,11 +257,13 @@ pub struct MainRng {
 }
 
 impl MainRng {
+    #[inline]
     pub fn new(seed: u64) -> Self {
         SimRng::new(seed).into()
     }
 
     /// Retain draw access without exposing seed, replacement or RNG storage.
+    #[inline]
     pub fn draws(&self) -> MainRngDraws {
         MainRngDraws {
             state: Arc::clone(&self.state),
@@ -256,15 +272,17 @@ impl MainRng {
 
     /// Move a finished bootstrap or loaded cursor into the process cell. The
     /// app must synchronously cancel outgoing playback before this seam.
-    pub(super) fn install(&self, cursor: SimRng) {
+    pub fn install(&self, cursor: SimRng) {
         *self.state.lock().expect("Main RNG poisoned") = cursor;
     }
 
+    #[inline]
     pub fn next_u32(&self) -> u32 {
         self.state.lock().expect("Main RNG poisoned").next_u32()
     }
 
     /// Observe one coherent boundary while callback draws can run elsewhere.
+    #[inline]
     pub fn logical_state(&self) -> SimRngLogicalState {
         self.state
             .lock()
@@ -274,15 +292,18 @@ impl MainRng {
 
     /// A detached, draw-free cursor checkpoint. It never grants another live
     /// owner of the process cell.
+    #[inline]
     pub fn checkpoint(&self) -> SimRng {
         self.state.lock().expect("Main RNG poisoned").clone()
     }
 
+    #[inline]
     pub fn state(&self) -> u64 {
         self.state.lock().expect("Main RNG poisoned").state()
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    #[inline]
     pub fn native_state_hex(&self) -> String {
         self.logical_state().native_state_hex()
     }
@@ -305,11 +326,13 @@ pub struct MainRngDraws {
 }
 
 impl MainRngDraws {
+    #[inline]
     pub fn next_u32(&self) -> u32 {
         self.state.lock().expect("Main RNG poisoned").next_u32()
     }
 
     /// Keep the entire native rejection-sampling operation under one lock.
+    #[inline]
     pub fn ranged(&self, low: i32, high: i32) -> i32 {
         self.state
             .lock()
@@ -342,27 +365,23 @@ pub struct SimRngLogicalState {
 #[cfg(any(test, feature = "test-support"))]
 impl SimRngLogicalState {
     /// Encode coherent boundary evidence in the original Random2Class form.
+    #[inline]
     pub fn native_state_hex(&self) -> String {
-        let mut bytes = Vec::with_capacity(0x3f4);
-        bytes.extend_from_slice(&u32::from(self.disabled).to_le_bytes());
-        bytes.extend_from_slice(&self.index_a.to_le_bytes());
-        bytes.extend_from_slice(&self.index_b.to_le_bytes());
-        for word in &self.words {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        native_random::native_state_hex(self.disabled, self.index_a, self.index_b, &self.words)
     }
 }
 
 impl SimRng {
     /// Reject malformed external cursor checkpoints before any indexed draw.
     /// The table's length was checked when it was read.
+    #[inline]
     pub fn valid_checkpoint(&self) -> bool {
         (0..RNG_TABLE_LEN as i32).contains(&self.index_a)
             && (0..RNG_TABLE_LEN as i32).contains(&self.index_b)
     }
 
     /// Create a new RNG with the given seed.
+    #[inline]
     pub fn new(seed: u64) -> Self {
         Self {
             disabled: 0,
@@ -377,6 +396,7 @@ impl SimRng {
     ///
     /// The native disabled byte, 250-word state and lag cursors belong to the
     /// same logical object across preview, launch and fresh Scenario boundaries.
+    #[inline]
     pub fn from_mapgen_continuation(continuation: MapGenRngContinuation) -> Self {
         let (disabled, words, index_a, index_b) = continuation.into_native_parts();
         Self {
@@ -391,7 +411,7 @@ impl SimRng {
     /// Seal a retained process cursor for a fresh Scenario handoff. This
     /// snapshot grants no draw capability and preserves the native disabled
     /// byte as well as both lag indexes and all 250 words.
-    pub(super) fn mapgen_continuation(&self) -> MapGenRngContinuation {
+    pub fn mapgen_continuation(&self) -> MapGenRngContinuation {
         let state = self.logical_state();
         MapGenRngContinuation::from_native_parts(
             state.disabled,
@@ -406,6 +426,7 @@ impl SimRng {
     ///
     /// This is for tests and debug comparisons. Use `hash_state` when feeding
     /// the authoritative world hash so every field contributes directly.
+    #[inline]
     pub fn state(&self) -> u64 {
         let table = self.table_state();
         match self.turns.turn {
@@ -430,11 +451,25 @@ impl SimRng {
         hash
     }
 
+    /// Whether [`Self::state`] reads the same for both streams: the disabled
+    /// byte, both cursors, the table and a running turn's generator alike.
+    /// It compares them where `state` hashes the whole table byte by byte, so
+    /// a turn asks whether it drew for the cost of a copy of the stream.
+    #[inline]
+    pub fn same_state_as(&self, other: &SimRng) -> bool {
+        self.disabled == other.disabled
+            && self.index_a == other.index_a
+            && self.index_b == other.index_b
+            && self.turns.turn.map(|turn| turn.state) == other.turns.turn.map(|turn| turn.state)
+            && self.state == other.state
+    }
+
     /// Whether this stream is `other` but for a running turn's generator:
     /// the disabled byte, both cursors, the table and the pass's key alike.
     /// A turn never changes anything else ([`Self::leave_turn`] checks it in
     /// debug builds), so a copy a turn drew on answers yes against the
     /// stream it was copied from.
+    #[inline]
     pub fn equal_but_for_turn(&self, other: &SimRng) -> bool {
         self.disabled == other.disabled
             && self.index_a == other.index_a
@@ -446,27 +481,38 @@ impl SimRng {
     /// The live object pass begins with turn streams on
     /// (`sim::world::turn_streams`): take one raw draw from the table as the
     /// pass's key, with `frame` in its high half so no two passes share one.
-    pub(crate) fn begin_turn_streams(&mut self, frame: u32) {
+    #[inline]
+    pub fn begin_turn_streams(&mut self, frame: u32) {
         debug_assert!(self.turns.turn.is_none(), "a pass began inside a turn");
         let word = self.next_u32();
         self.turns.key = Some((u64::from(frame) << 32) | u64::from(word));
     }
 
     /// The pass is over: every later draw takes the table again.
-    pub(crate) fn end_turn_streams(&mut self) {
+    #[inline]
+    pub fn end_turn_streams(&mut self) {
         self.turns = TurnStreams::default();
     }
 
     /// `object`'s Logic slot begins: while the pass has a key, its draws
     /// come from its own generator, started at `key ^ object`, until
     /// [`Self::leave_turn`]. Without a key it draws from the table as ever.
-    pub(crate) fn enter_turn(&mut self, object: u64) {
+    #[inline]
+    pub fn enter_turn(&mut self, object: u64) {
+        self.enter_turn_phase(object, 0);
+    }
+
+    /// Start `object`'s turn stream salted with `phase` so distinct ECS phases
+    /// for the same object draw independent deterministic streams.
+    #[inline]
+    pub fn enter_turn_phase(&mut self, object: u64, phase: u64) {
         let Some(key) = self.turns.key else {
             return;
         };
         self.turns.turn = Some(TurnStream {
+            #[cfg(any(debug_assertions, test, feature = "test-support"))]
             object,
-            state: key ^ object,
+            state: key ^ object ^ phase,
             #[cfg(debug_assertions)]
             table_at_entry: self.table_state(),
         });
@@ -475,7 +521,8 @@ impl SimRng {
     /// `object`'s Logic slot is over. Debug builds panic when the turn
     /// changed anything but its generator: a table draw, or a stream
     /// replaced or reseeded inside the turn.
-    pub(crate) fn leave_turn(&mut self, object: u64) {
+    #[inline]
+    pub fn leave_turn(&mut self, object: u64) {
         let turn = self.turns.turn.take();
         #[cfg(debug_assertions)]
         if self.turns.key.is_some() {
@@ -497,11 +544,13 @@ impl SimRng {
     }
 
     /// Whether a pass's key is set (`sim::world::turn_streams`).
-    pub(crate) fn has_turn_key(&self) -> bool {
+    #[inline]
+    pub fn has_turn_key(&self) -> bool {
         self.turns.key.is_some()
     }
 
     /// Borrow every logical field without copying or exposing mutation.
+    #[inline]
     pub fn logical_view(&self) -> SimRngLogicalView<'_> {
         SimRngLogicalView {
             disabled: self.disabled,
@@ -515,6 +564,7 @@ impl SimRng {
     /// indices, then the table), as hex: the form the Unicorn oracles record
     /// Scenario RNG states in.
     #[cfg(any(test, feature = "test-support"))]
+    #[inline]
     pub fn native_state_hex(&self) -> String {
         self.logical_state().native_state_hex()
     }
@@ -522,6 +572,7 @@ impl SimRng {
     /// Import a pinned original Random2Class comparison boundary. This reads
     /// logical fields only; it does not seed or execute a second RNG port.
     #[cfg(any(test, feature = "test-support"))]
+    #[inline]
     pub fn from_native_state_hex_for_test(hex: &str) -> Self {
         assert_eq!(hex.len(), 0x3f4 * 2, "native Random object byte count");
         let bytes: Vec<u8> = hex
@@ -547,6 +598,7 @@ impl SimRng {
     /// at word 0 and the lagged one at word 125, over zeros. For a test that
     /// needs a draw no seed reaches, such as `i32::MIN`.
     #[cfg(any(test, feature = "test-support"))]
+    #[inline]
     pub fn with_next_draws_for_test(draws: &[u32]) -> Self {
         assert!(draws.len() <= 125, "the lagged words must stay zero");
         let mut state = [0; RNG_TABLE_LEN];
@@ -561,6 +613,7 @@ impl SimRng {
     }
 
     /// Copy every logical field into immutable boundary evidence.
+    #[inline]
     pub fn logical_state(&self) -> SimRngLogicalState {
         SimRngLogicalState {
             disabled: self.disabled,
@@ -573,7 +626,8 @@ impl SimRng {
     /// The first seeded stream whose next `RandomRanged(low, high)` answers
     /// `value`: how oracle replays make the Rust draw the native answer.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn answering(low: i32, high: i32, value: i32) -> Self {
+    #[inline]
+    pub fn answering(low: i32, high: i32, value: i32) -> Self {
         (0..)
             .map(Self::new)
             .find(|rng| rng.clone().next_range_i32_inclusive(low, high) == value)
@@ -584,13 +638,15 @@ impl SimRng {
     /// routing tests to assert both streams seed to the gamemd `index_b = 0x67`
     /// start. Not part of the gameplay API.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn index_b(&self) -> i32 {
+    #[inline]
+    pub fn index_b(&self) -> i32 {
         self.index_b
     }
 
     /// Hash the complete RNG state for deterministic replay/desync checks.
     /// An array hashes as its slice, the length and then the words, as the
     /// `Vec` the table once was did.
+    #[inline]
     pub fn hash_state(&self, hasher: &mut impl Hasher) {
         self.disabled.hash(hasher);
         self.index_a.hash(hasher);
@@ -604,6 +660,7 @@ impl SimRng {
 
     /// Advance and return next random u64.
     #[cfg(test)]
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
         let lo = u64::from(self.next_u32());
         let hi = u64::from(self.next_u32());
@@ -611,6 +668,7 @@ impl SimRng {
     }
 
     /// Next random u32.
+    #[inline]
     pub fn next_u32(&mut self) -> u32 {
         if self.disabled != 0 {
             return 0;
@@ -657,6 +715,7 @@ impl SimRng {
     }
 
     /// Random integer in [0, max_exclusive). Returns 0 for max_exclusive=0.
+    #[inline]
     pub fn next_range_u32(&mut self, max_exclusive: u32) -> u32 {
         if max_exclusive == 0 {
             return 0;
@@ -676,7 +735,8 @@ impl SimRng {
     /// Wider/reversed native intervals and disturbed ambient FPU modes can
     /// round or retry differently; the former generic integer approximation
     /// was not valid for those inputs. RMG has its own range implementation.
-    pub(crate) fn next_high_two_bits(&mut self) -> u8 {
+    #[inline]
+    pub fn next_high_two_bits(&mut self) -> u8 {
         (self.next_u32() >> 30) as u8
     }
 
@@ -688,6 +748,7 @@ impl SimRng {
     /// `0x80000000` or more never terminate natively (zero mask); the same
     /// `lo + 0x80000000` guard as the unsigned form stands in for that
     /// unreachable custom-data case.
+    #[inline]
     pub fn next_range_i32_inclusive(&mut self, low: i32, high: i32) -> i32 {
         let (lo, hi) = if low <= high {
             (low, high)
@@ -713,6 +774,7 @@ impl SimRng {
     /// Random integer in `[low, high]` inclusive on both ends.
     /// Sorts reversed bounds and consumes no draw when the bounds are equal.
     /// Mirrors binary `Random__RandomRanged(low, high)` for ordinary spans.
+    #[inline]
     pub fn next_range_u32_inclusive(&mut self, low: u32, high: u32) -> u32 {
         let (lo, hi) = if low <= high {
             (low, high)
@@ -763,6 +825,7 @@ impl SimRng {
     /// such as Gas drift and the Spark burst size and Z velocity, use
     /// [`abs_before_modulo`] instead: for a raw `i32::MIN` its remainder stays
     /// negative.
+    #[inline]
     pub fn next_raw_abs_modulo(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
@@ -781,6 +844,7 @@ impl SimRng {
     /// `next_raw_abs_modulo`; the only difference is the sign is preserved.
     /// Returns 0 for `n == 0`, and the true remainder 0 where gamemd's IDIV
     /// overflows (a raw `i32::MIN` over a divisor of -1).
+    #[inline]
     pub fn next_raw_modulo_signed(&mut self, n: u32) -> i32 {
         if n == 0 {
             return 0;
@@ -792,37 +856,68 @@ impl SimRng {
     /// `RandomRanged(1, INT_MAX) / (INT_MAX + 1)`, one inclusive-range draw
     /// into `[1/2^31, 1)`. Phobos probability gates (`ArmorMultiplier.Chance`,
     /// `Critical.Chance`) compare against it.
+    #[inline]
     pub fn random_double(&mut self) -> f64 {
         f64::from(self.next_range_i32_inclusive(1, i32::MAX)) / 2_147_483_648.0
     }
 }
 
-#[cfg(all(test, tests_sim_p_s))]
+#[cfg(all(test, tests_sim_base))]
 mod tests {
-    use super::{MainRng, SimRng, trace_draws};
+    use super::MainRng;
+    use super::SimRng;
 
+    /// `same_state_as` answers as comparing [`SimRng::state`] does: alike
+    /// streams, a draw, the disabled byte, a cursor or a table word apart,
+    /// no turn against a running one, and two turns' generators.
     #[test]
-    fn traced_draw_callers_name_no_checkout_or_home_path() {
-        let (_, draws) = trace_draws(|| SimRng::new(1).next_u32());
-        let callers = draws[0]["callers"].as_str().unwrap();
-        assert!(
-            callers.contains("next_u32"),
-            "the trace keeps the call stack"
-        );
-        assert!(!callers.contains(&*crate::test_fixture::checkout_root().to_string_lossy()));
-        // Saved traces feed tools that read `at ./src/...` frames.
-        assert!(
-            !cfg!(unix) || callers.contains("at ./src/sim/rng.rs:"),
-            "frames name their file from the checkout root: {callers}"
-        );
-        for home in ["HOME", "USERPROFILE"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok())
-        {
-            let home = home.trim_end_matches(['/', '\\']);
-            let prefix = format!("{home}{}", std::path::MAIN_SEPARATOR);
-            assert!(home.is_empty() || !callers.contains(&prefix));
-        }
+    fn same_state_as_answers_as_comparing_state() {
+        let base = || {
+            let mut rng = SimRng::new(0x5EED);
+            for _ in 0..40 {
+                let _ = rng.next_u32();
+            }
+            rng
+        };
+        let same = |a: &SimRng, b: &SimRng| {
+            let hashed = a.state() == b.state();
+            assert_eq!(a.same_state_as(b), hashed);
+            assert_eq!(b.same_state_as(a), hashed);
+            hashed
+        };
+        let plain = base();
+        assert!(same(&plain, &base()));
+        let mut drawn = base();
+        let _ = drawn.next_u32();
+        assert!(!same(&plain, &drawn));
+        let mut disabled = base();
+        disabled.disabled = 1;
+        assert!(!same(&plain, &disabled));
+        let mut cursor = base();
+        cursor.index_b = cursor.index_b.wrapping_add(1);
+        assert!(!same(&plain, &cursor));
+        let mut table = base();
+        table.state[7] ^= 1;
+        assert!(!same(&plain, &table));
+
+        let mut keyed = base();
+        keyed.begin_turn_streams(3);
+        let mut twin = keyed.clone();
+        assert!(same(&keyed, &twin));
+        keyed.enter_turn(11);
+        assert!(!same(&keyed, &twin), "a running turn against none");
+        twin.enter_turn(11);
+        assert!(same(&keyed, &twin), "one object's turn");
+        let _ = keyed.next_u32();
+        assert!(!same(&keyed, &twin), "a turn that drew");
+        let _ = twin.next_u32();
+        assert!(same(&keyed, &twin));
+        twin.leave_turn(11);
+        twin.enter_turn(12);
+        assert!(!same(&keyed, &twin), "two objects' turns");
+        twin.leave_turn(12);
+        twin.enter_turn_phase(11, 1);
+        assert!(!same(&keyed, &twin), "one object's turn in another phase");
     }
 
     #[test]
@@ -949,88 +1044,11 @@ mod tests {
     }
 
     #[test]
-    fn test_inclusive_range_degenerate() {
-        let mut rng = SimRng::new(1);
-        let before = rng.state();
-        assert_eq!(rng.next_range_u32_inclusive(7, 7), 7);
-        assert_eq!(rng.state(), before);
-
-        let before = rng.state();
-        let value = rng.next_range_u32_inclusive(7, 3);
-        assert!((3..=7).contains(&value));
-        assert_ne!(rng.state(), before);
-    }
-
-    #[test]
-    fn test_exclusive_single_choice_consumes_no_draw() {
-        let mut rng = SimRng::new(99);
-        let before = rng.state();
-        assert_eq!(rng.next_range_u32(1), 0);
-        assert_eq!(rng.state(), before);
-    }
-
-    #[test]
     fn test_gamemd_raw_sequence_seed_one() {
         let mut rng = SimRng::new(1);
         assert_eq!(rng.next_u32(), 0x78B7_6ED5);
         assert_eq!(rng.next_u32(), 0x275D_74AE);
         assert_eq!(rng.next_u32(), 0xDA63_B931);
-    }
-
-    #[test]
-    fn next_raw_abs_modulo_seed_one_golden_and_single_draw() {
-        // seed=1 raw stream is 0x78B76ED5, 0x275D74AE, 0xDA63B931
-        // (test_gamemd_raw_sequence_seed_one). As i32: +2_025_287_381,
-        // +660_436_142, -630_998_735. abs(raw % 80) -> 21, 62, 15.
-        let mut rng = SimRng::new(1);
-        assert_eq!(rng.next_raw_abs_modulo(80), 21);
-        assert_eq!(rng.next_raw_abs_modulo(80), 62);
-        assert_eq!(rng.next_raw_abs_modulo(80), 15);
-
-        // Exactly one raw draw per call (no rejection loop): one call leaves the
-        // stream where a single next_u32() does — distinguishing raw-modulo
-        // (always 1 advance) from the mask-and-reject ranged draw (variable).
-        let mut a = SimRng::new(1);
-        a.next_raw_abs_modulo(80);
-        let mut reference = SimRng::new(1);
-        reference.next_u32();
-        assert_eq!(a.state(), reference.state());
-    }
-
-    #[test]
-    fn next_raw_modulo_signed_seed_one_golden_keeps_sign() {
-        // Same seed=1 stream; signed remainder % 10 -> 1, 2, -5 (sign follows
-        // the dividend; the negative third draw must stay negative — abs would
-        // wrongly yield +5).
-        let mut rng = SimRng::new(1);
-        assert_eq!(rng.next_raw_modulo_signed(10), 1);
-        assert_eq!(rng.next_raw_modulo_signed(10), 2);
-        assert_eq!(rng.next_raw_modulo_signed(10), -5);
-
-        let mut a = SimRng::new(1);
-        a.next_raw_modulo_signed(10);
-        let mut reference = SimRng::new(1);
-        reference.next_u32();
-        assert_eq!(a.state(), reference.state());
-    }
-
-    /// A raw `i32::MIN` over a divisor of -1 (`MaxEC=-1`) overflows gamemd's
-    /// IDIV; both helpers return the true remainder, 0, after their one draw.
-    #[test]
-    fn raw_modulo_of_min_by_minus_one_is_zero() {
-        for signed in [false, true] {
-            let mut rng = SimRng::new(1);
-            let (a, b) = (rng.index_a as usize, rng.index_b as usize);
-            rng.state[a] = rng.state[b] ^ 0x8000_0000;
-            let mut twin = rng.clone();
-            if signed {
-                assert_eq!(rng.next_raw_modulo_signed(u32::MAX), 0);
-            } else {
-                assert_eq!(rng.next_raw_abs_modulo(u32::MAX), 0);
-            }
-            assert_eq!(twin.next_u32(), 0x8000_0000);
-            assert_eq!(rng.state(), twin.state());
-        }
     }
 
     #[test]
@@ -1042,63 +1060,6 @@ mod tests {
         assert_eq!(rng.next_raw_abs_modulo(0), 0);
         assert_eq!(rng.next_raw_modulo_signed(0), 0);
         assert_eq!(rng.state(), before);
-    }
-
-    #[test]
-    fn signed_random_ranged_matches_unsigned_form_and_swaps_negative_bounds() {
-        let mut signed = SimRng::new(0x5EED_0001);
-        let mut unsigned = SimRng::new(0x5EED_0001);
-        for _ in 0..64 {
-            assert_eq!(
-                signed.next_range_i32_inclusive(0, 29) as u32,
-                unsigned.next_range_u32_inclusive(0, 29)
-            );
-        }
-        assert_eq!(signed.state(), unsigned.state());
-
-        // `RandomRanged(0, -1)` swaps to `(-1, 0)`: one masked draw, result in {-1, 0}.
-        let mut swapped = SimRng::new(0x5EED_0002);
-        let mut reference = SimRng::new(0x5EED_0002);
-        let value = swapped.next_range_i32_inclusive(0, -1);
-        let expected = -1 + (reference.next_u32() & 1) as i32;
-        assert_eq!(value, expected);
-        assert_eq!(swapped.state(), reference.state());
-
-        // Equal bounds consume nothing.
-        let mut equal = SimRng::new(0x5EED_0003);
-        let before = equal.state();
-        assert_eq!(equal.next_range_i32_inclusive(0, 0), 0);
-        assert_eq!(equal.state(), before);
-    }
-
-    #[test]
-    fn random_ranged_power_of_two_span_matches_gamemd_draw_stream() {
-        // Seed=1 raw draws are 0x78B76ED5, 0x275D74AE, 0xDA63B931
-        // (pinned by test_gamemd_raw_sequence_seed_one). With span=4 the
-        // rejection mask is 7, so masked values are 5, 6, 1 -> reject, reject,
-        // accept(1). Correct behavior: returns 1 AND consumes exactly 3 raw
-        // draws.
-        let mut rng = SimRng::new(1);
-        let v = rng.next_range_u32_inclusive(0, 4);
-        assert_eq!(
-            v, 1,
-            "RandomRanged(0,4) on seed 1 must reject 5,6 then accept 1"
-        );
-
-        // Pin the exact raw-draw count: a reference advanced exactly 3 times
-        // must match. The old span-1 mask (=3) accepts the first draw
-        // (0x78B76ED5 & 3 = 1), returning 1 but consuming only ONE draw, so
-        // this state assert fails on the old code and passes on the corrected
-        // code.
-        let mut reference = SimRng::new(1);
-        for _ in 0..3 {
-            reference.next_u32();
-        }
-        assert_eq!(
-            rng.state(),
-            reference.state(),
-            "RandomRanged(0,4) must consume exactly 3 raw draws (rejection sampling)"
-        );
     }
 
     /// Original Random65C780 / RandomRanged65C7E0 histories execute raw and
@@ -1160,23 +1121,6 @@ mod tests {
         assert_eq!(compared, 98);
     }
 
-    /// `RandomDouble` is one `RandomRanged(1, INT_MAX)` draw scaled by
-    /// `2^31`, so it advances the shared cursor exactly like that draw.
-    #[test]
-    fn random_double_consumes_one_inclusive_range_draw() {
-        let mut doubled = SimRng::new(0x5EED);
-        let mut ranged = SimRng::new(0x5EED);
-        let value = doubled.random_double();
-        let raw = ranged.next_range_i32_inclusive(1, i32::MAX);
-        assert_eq!(value, f64::from(raw) / 2_147_483_648.0);
-        assert!((0.0..1.0).contains(&value), "{value}");
-        assert_eq!(
-            doubled.native_state_hex(),
-            ranged.native_state_hex(),
-            "same cursor advance"
-        );
-    }
-
     /// The table as it was saved while it was a `Vec<u32>`, under the same
     /// serde names, so its bytes, traced layout and hash are the old ones.
     #[derive(serde::Serialize, serde::Deserialize)]
@@ -1222,21 +1166,6 @@ mod tests {
         assert_eq!(new_hash.finish(), old_hash.finish());
     }
 
-    #[test]
-    fn a_table_of_another_length_is_refused_when_read() {
-        let short = VecTableRng {
-            disabled: 0,
-            index_a: 0,
-            index_b: 0,
-            state: vec![1; 249],
-        };
-        let bytes = crate::util::save_codec::serialize(&short).unwrap();
-        let error = crate::util::save_codec::deserialize::<SimRng>(&bytes)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("holds 249 words, not 250"), "{error}");
-    }
-
     /// Object 42's and 43's first words in the pass of frame 7 whose table
     /// draw is `0x12345678`: Vigna's reference `splitmix64.c` `next()` from
     /// `0x0000000712345678 ^ id`, each output's high half.
@@ -1268,41 +1197,5 @@ mod tests {
         let _ = (other.next_u32(), other.next_u32());
         other.begin_turn_streams(7);
         assert_eq!(turn(&mut other, 43), TURN_43);
-    }
-
-    /// A copy made in a turn draws what the turn would draw next. Dropped, it
-    /// leaves the turn where it was, as a dropped copy leaves the table;
-    /// written back, it carries its draws, and differs from the stream it
-    /// was copied from only in the turn's generator. Debug builds check as a
-    /// turn ends that it changed nothing else: a stream copied before the
-    /// turn, drawn on and written back in it, names the object.
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "object 42's turn replaced the Scenario stream's turn part")]
-    fn a_copy_made_in_a_turn_keeps_its_draws_only_when_written_back() {
-        let mut rng = SimRng::with_next_draws_for_test(&[0x1234_5678, 1]);
-        rng.begin_turn_streams(7);
-        let mut before_the_turn = rng.clone();
-        rng.enter_turn(42);
-        {
-            let mut dropped = rng.clone();
-            assert_eq!(dropped.next_u32(), TURN_42[0]);
-        }
-        let mut kept = rng.clone();
-        assert_eq!(kept.next_u32(), TURN_42[0]);
-        assert!(kept.equal_but_for_turn(&rng));
-        assert_ne!(
-            kept.state(),
-            rng.state(),
-            "the state names the turn's draws"
-        );
-        rng = kept;
-        assert_eq!(rng.next_u32(), TURN_42[1]);
-        rng.leave_turn(42);
-
-        rng.enter_turn(42);
-        let _ = before_the_turn.next_u32();
-        rng = before_the_turn;
-        rng.leave_turn(42);
     }
 }

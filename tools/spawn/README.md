@@ -1,7 +1,7 @@
 # Local multiplayer spawn runs
 
 Two desktop clients on loopback, launched with `vera20k -SPAWN` from per-player
-directories (docs/spawn.md). Nothing here is used by ordinary play.
+directories (docs/en/spawn.md). Nothing here is used by ordinary play.
 
 * `spawn-e2e.mjs direct` writes `OUT/p0`, `OUT/p1`: `spawn.ini` (ports 1300,
   1301 on 127.0.0.1), the map as `spawnmap.ini` (default `tests/maps/match.map`)
@@ -9,11 +9,11 @@ directories (docs/spawn.md). Nothing here is used by ordinary play.
   whose settings stay in that player directory. Machine paths never enter the
   repository.
 * `spawn-e2e.mjs relay` writes the same with a `[Relay]` section and then
-  serves the match API subset of docs/spawn.md on `127.0.0.1:8787` (events
+  serves the match API subset of docs/en/spawn.md on `127.0.0.1:8787` (events
   cursor, `relay_ready`/`latency_ready`/`renew_relay`/`finish`/`leave`,
   `match/resume`; `start_confirmed`, `timing_confirmed`, `relay_renewed`).
   Grants and ordering certificates are signed by `relay_grant.mjs` in the
-  lobby's format (docs/lobby-protocol.md): `VO1C`, or `VO2C` with
+  lobby's format (docs/en/lobby-protocol.md): `VO1C`, or `VO2C` with
   `--pacing on|off|continuous` (`run.sh`: `PACING=on|off|continuous`). Results go to `OUT/results.json`.
 * `SLOW=K` makes source K a slow PC. The spawn-only switches
   `VERA20K_SPAWN_SLOW_DRAW_MS` and `VERA20K_SPAWN_SLOW_TICK_MS` (`run.sh`:
@@ -33,7 +33,7 @@ directories (docs/spawn.md). Nothing here is used by ordinary play.
   line carries its `network_quality` (catch-up seconds, largest backlog,
   slowdowns).
   `run.sh` takes `RELAY_PORT` and `SERVICE_PORT` when 5000 or 8787 is in use.
-* `run.sh relay` with `WATCHERS=N` also writes `OUT/w0..` (docs/spawn.md "Watching"): source 0's
+* `run.sh relay` with `WATCHERS=N` also writes `OUT/w0..` (docs/en/spawn.md "Watching"): source 0's
   file with a watch ticket and a watch token, which the mock answers on `/v1/events` with
   `watch_renewed` and refuses everywhere else. The watchers start `WATCH_AFTER` seconds (default
   0) after p0's match is on screen, and `run.sh` waits for them and prints their results too.
@@ -42,9 +42,12 @@ directories (docs/spawn.md). Nothing here is used by ordinary play.
 * `AI=N` adds N computer houses after the humans; in relay mode `PLAYERS=1 AI=N` is one person
   against AI, and `ALONE=on` signs its certificate as a `VO2C` the relay orders alone, so the
   match runs through the relay and can be watched (`WATCHERS=1`).
+* `BOTS=A,B` copies those bot module files into every player's `Bots` folder and seats them on the
+  first computers in order (`[HouseBots]` with each file's digest, docs/en/spawn.md "Bot seats").
+  With `SPECTATORS` naming every source, the people watch the bots play each other.
 * `run.sh` builds nothing; it starts the relay (relay mode) and the mock, then
   both clients, waits for both processes to exit, and prints each client's
-  exit status and `spawn_result.json` (docs/spawn.md "Results"; exit status 0
+  exit status and `spawn_result.json` (docs/en/spawn.md "Results"; exit status 0
   `quit`, 1 `failed`, 10 `won`, 11 `lost`, 12 `draw`, 13 `disconnected`).
   The mock records `finish.result` and `finish.opponents_left`.
 
@@ -58,10 +61,11 @@ directories (docs/spawn.md). Nothing here is used by ordinary play.
   ACT seconds into the match (source 1; the others ACT+BOUND). Logs:
   `OUT/pN/browser.log` (console), `OUT/pN/events.jsonl` (lifecycle events,
   whose `match-ended` carries `network_quality`), `OUT/gateway.log`. Exit
-  status 0 means every page ended its match and exited. A `--threads`
-  package is served cross-origin isolated and starts its worker pool;
+  status 0 means every page ended its match and exited. Pages are served
+  cross-origin isolated, since the engine reads the retail files through
+  shared memory; a `--threads` package also starts its worker pool;
   `SIM_THREAD=1|always`, or one value per source (`always,0`), turns on its
-  pages' simulation worker (`set_simulation_thread`, docs/sim-thread.md
+  pages' simulation worker (`set_simulation_thread`, docs/en/sim-thread.md
   "The browser"); it is off by default.
 * `BROWSERS=1` (browser mode) makes only those sources pages and starts the
   others as desktop clients: a mixed room. The desktop build must match the
@@ -83,7 +87,7 @@ PIDs and prints any visible window.
 Two more test hooks time a match instead of testing its network, and are read
 by every `-SPAWN` launch, one human against computer houses included
 (`python -m tools.scale_bench client` uses both,
-[the scale benchmark](../../docs/scale-benchmark.md)):
+[the scale benchmark](../../docs/en/scale-benchmark.md)):
 
 * `VERA20K_SPAWN_LEAVE_AT_FRAME=N` presses Leave once the match has reached
   simulation frame N, then Continue on the score page, so the game ends by
@@ -143,17 +147,20 @@ BIN=$(ls -t target/owned-worktrees/*/fast/vera20k | head -n 1)
 "$BIN" --probe --ra2-dir "$RA2" --map tests/maps/match.map
 ```
 
-A launcher can copy `version`, `rules_digest` and `map.source_sha256` into
-`[Settings] ExpectedVersion`, `ExpectedRulesDigest`, `ExpectedMapDigest`.
+A launcher can copy `version` and `map.source_sha256` into `[Settings] ExpectedVersion`
+and `ExpectedMapDigest`. For `ExpectedRulesDigest`, use the selected `game_modes` row.
+Offline Skirmish (one human, no relay) uses `offline_rules_digest` to include the
+player's own settings such as per-factory queues and Original AI. Omit the
+offline check when an older engine lacks that field. Network launches use
+`rules_digest` from the row or, with a room file, from `room`.
 `countries` lists the `Side=` values with what the skirmish menu shows for each:
 `name` (the `[Countries]` ID), `label` (its `UIName=` text), `side` (its `[Sides]`
 index) and `selectable` (the menu offers it), so a launcher can offer a mod's
 countries as the game does.
-`rules_digest` is Battle's. A network launch plays each player's own Terrain Deformation
-and Superweapon Limit, which the digest covers, and never the Building Production Queue. Without these keys, players whose
-builds or rules differ still never play together: a relay launch ends at its start
-with `agreement_mismatch`, a direct one as the launcher notes below say.
-`[Settings] Ares=Auto|On|Off` replaces the player's [Ares setting](../../docs/ares.md#the-ares-setting)
+Even without these keys, players whose builds or rules differ cannot play together.
+A relay launch ends at its start with `agreement_mismatch`. The launcher notes
+below cover direct launches.
+`[Settings] Ares=Auto|On|Off` replaces the player's [Ares setting](../../docs/en/ares.md#the-ares-setting)
 for that launch (an unknown value plays Auto); the probe does not read spawn.ini, so
 pass the same with `--ares <Auto|On|Off>`, or it reports VERA.INI's.
 `[Settings] GameMode` selects an `MPModesMD.ini` row by id (default 1): a network
@@ -162,7 +169,7 @@ game loaded, or row 1 when the id has none, so a
 mod's own modes start too. The digest covers that row's
 INI, so another mode takes its digest from the report's `game_modes`, which lists
 the stock rows. A mod chosen in `config.toml`
-(`[paths] mod`, [modding guide](../../docs/modding.md)) is read by the probe as by
+(`[paths] mod`, [modding guide](../../docs/en/modding.md)) is read by the probe as by
 the launch, so its rules and its other files are in the digest; `--mod <folder>` and
 `--no-mod` choose for both. A launch whose mod cannot be used fails, with the reason in its result.
 Cooperative plays one mission: the launcher

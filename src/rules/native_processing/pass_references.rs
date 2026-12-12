@@ -195,6 +195,49 @@ impl RulesPassProcessor {
         if let Some(delays) = section.read_int_list("AIHateDelays") {
             self.rules_ai_hate_delays = delays;
         }
+        // NPatch `[General] OverlayWalls=`: entries map the Side wall
+        // overlays; later entries extend that mapping to later Sides and all
+        // entries answer ordinary wall queries. Values outside the overlay
+        // index domain are refused instead of wrapping an u8.
+        if let Some(walls) =
+            crate::rules::npatch_switch::npatch_read(|| section.read_int_list("OverlayWalls"))
+        {
+            if let Ok(walls) = walls
+                .into_iter()
+                .map(u8::try_from)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                self.rules_building_types.overlay_walls = walls;
+            }
+        }
+        // NPatch `SideGateOne=`/`SideGateTwo=`: side-indexed gate lists.
+        // Empty comma slots keep the index, so a later side does not shift.
+        if crate::rules::npatch_switch::npatch_read(|| section.raw_value("SideGateOne").is_some()) {
+            let value = crate::rules::npatch_switch::npatch_read(|| {
+                section.read_string("SideGateOne", "", 0x800)
+            });
+            self.rules_building_types.side_gate_one = comma_side_gates(&value);
+        }
+        if crate::rules::npatch_switch::npatch_read(|| section.raw_value("SideGateTwo").is_some()) {
+            let value = crate::rules::npatch_switch::npatch_read(|| {
+                section.read_string("SideGateTwo", "", 0x800)
+            });
+            self.rules_building_types.side_gate_two = comma_side_gates(&value);
+        }
+        // NPatch `[General] PlayableCountries=`: the highest Country index a
+        // Random draw may reach. A negative value keeps the stock answer.
+        let current_playable = self
+            .rules_building_types
+            .playable_countries
+            .map_or(9, |value| i32::try_from(value).unwrap_or(9));
+        if crate::rules::npatch_switch::npatch_read(|| {
+            section.raw_value("PlayableCountries").is_some()
+        }) {
+            let value = crate::rules::npatch_switch::npatch_read(|| {
+                section.read_int("PlayableCountries", current_playable)
+            });
+            self.rules_building_types.playable_countries = u32::try_from(value).ok();
+        }
         // ReadGeneral66EBD4..66EBEE: exact-case signed ReadInt5276D0,
         // current Rules+580 as default, no clamp. Ctor665D92 stores1.
         self.rules_maximum_cheer_rate =
@@ -631,7 +674,6 @@ impl RulesPassProcessor {
     /// Phobos `RadTypeClass::LoadFromINIList` + each type's `LoadFromINI`,
     /// reached on every Rules pass: the pass's `[RadiationTypes]` list
     /// appends entries and every retained type re-reads its own section.
-    #[cfg(feature = "phobos")]
     pub(super) fn allocate_radiation_types(&mut self, pass: &IniFile) {
         if let Some(catalog) = self.phobos_radiation_types.as_mut() {
             catalog.apply_pass(pass);
@@ -639,16 +681,18 @@ impl RulesPassProcessor {
     }
 
     /// Phobos `ShieldTypeClass::LoadFromINIList` + each type's `LoadFromINI`.
-    #[cfg(feature = "phobos")]
     pub(super) fn allocate_shield_types(&mut self, pass: &IniFile) {
+        if pass.section("ShieldTypes").is_some() && self.phobos_shield_types.is_none() {
+            self.phobos_shield_types = Some(Default::default());
+        }
         if let Some(catalog) = self.phobos_shield_types.as_mut() {
             catalog.apply_pass(pass);
         }
     }
 
     /// Phobos `InsigniaTypeClass::LoadFromINIList` + each type's
-    /// `LoadFromINI`, reached on every Rules pass.
-    #[cfg(feature = "phobos")]
+    /// `LoadFromINI`, reached on every Rules pass. The readers open the
+    /// per-game switch; a retail pass adds no entry.
     pub(super) fn allocate_insignia_types(&mut self, pass: &IniFile) {
         if let Some(catalog) = self.phobos_insignia_types.as_mut() {
             catalog.apply_pass(pass);
@@ -657,8 +701,12 @@ impl RulesPassProcessor {
 
     /// Phobos `DigitalDisplayTypeClass::LoadFromINIList` + each type's
     /// `LoadFromINI`, reached on every Rules pass.
-    #[cfg(feature = "phobos")]
     pub(super) fn allocate_digital_display_types(&mut self, pass: &IniFile) {
+        if pass.section("DigitalDisplayTypes").is_some()
+            && self.phobos_digital_display_types.is_none()
+        {
+            self.phobos_digital_display_types = Some(Default::default());
+        }
         if let Some(catalog) = self.phobos_digital_display_types.as_mut() {
             catalog.apply_pass(pass);
         }
@@ -667,7 +715,6 @@ impl RulesPassProcessor {
     /// The `Read<true>` type factories of `AttachEffectTypeClass::LoadFromINI`
     /// (`ExpireWeapon`, `RevengeWeapon`, `ReflectDamage.Warhead`), run ahead of
     /// the type-body pass so those types are constructed and read this pass.
-    #[cfg(feature = "phobos")]
     pub(super) fn allocate_attach_effect_references(&mut self, pass: &IniFile) {
         let Some(list) = pass.section("AttachEffectTypes") else {
             return;
@@ -698,7 +745,6 @@ impl RulesPassProcessor {
 
     /// Phobos `AttachEffectTypeClass::LoadFromINIList` + each type's
     /// `LoadFromINI`, reached on every Rules pass.
-    #[cfg(feature = "phobos")]
     pub(super) fn allocate_attach_effect_types(&mut self, pass: &IniFile) {
         let Some(mut catalog) = self.phobos_attach_effect_types.take() else {
             return;
@@ -818,7 +864,7 @@ impl RulesPassProcessor {
         for key in ["SmallFire", "LargeFire"] {
             let _ = self.resolve_scalar_from(section, key, RulesTypeFamily::Animation, 0x80);
         }
-        // Firestorm 2.0's WebbedInfantry (`docs/ts-webs.md`): ReadString into
+        // Firestorm 2.0's WebbedInfantry (`docs/en/ts-webs.md`): ReadString into
         // 0x80 bytes and AnimType FindOrMake (`0x005D39A0`), an empty value
         // keeping the pointer. gamemd has no such read, so VERA reads it after
         // every AudioVisual key gamemd reads: an INI without the key
@@ -851,4 +897,20 @@ impl RulesPassProcessor {
         }
         self.process_warhead_family(pass);
     }
+}
+
+/// Split a side-indexed gate list. Empty tokens keep their slot; at most
+/// `u8::MAX + 1` sides fit the native Side index.
+fn comma_side_gates(value: &str) -> Vec<Option<String>> {
+    if value.trim().is_empty() {
+        return Vec::new();
+    }
+    value
+        .split(',')
+        .take(usize::from(u8::MAX) + 1)
+        .map(|name| {
+            let name = name.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+        .collect()
 }

@@ -27,7 +27,7 @@ use crate::ui::main_menu_dialogs::options::{DisplayChoice, DisplayTarget};
 ///
 /// A screen the backend cannot name is skipped: the choice is persisted by
 /// name, so an entry with no name could never be picked again.
-pub(crate) fn attached_displays(
+pub fn attached_displays(
     monitors: impl Iterator<Item = MonitorHandle>,
 ) -> Vec<MonitorChoice> {
     monitors
@@ -50,14 +50,14 @@ pub(crate) fn attached_displays(
 
 /// A screen as the Options list shows it (`choice`) plus the live handle that
 /// places the window on it.
-pub(crate) struct MonitorChoice {
-    pub(crate) handle: MonitorHandle,
-    pub(crate) choice: DisplayChoice,
+pub struct MonitorChoice {
+    pub handle: MonitorHandle,
+    pub choice: DisplayChoice,
 }
 
 impl MonitorChoice {
     /// What the Options list needs, without the platform handle.
-    pub(crate) fn choice(&self) -> &DisplayChoice {
+    pub fn choice(&self) -> &DisplayChoice {
         &self.choice
     }
 }
@@ -67,12 +67,12 @@ impl MonitorChoice {
 /// `Window::available_monitors` is `ActiveEventLoop::available_monitors`
 /// (`winit` 0.30's own note), so the window alone is enough and the list can be
 /// rebuilt without threading the event loop through the shell.
-pub(crate) fn current_displays(window: &Window) -> Vec<MonitorChoice> {
+pub fn current_displays(window: &crate::app::state::PlatformWindow) -> Vec<MonitorChoice> {
     attached_displays(window.available_monitors())
 }
 
 /// The same list before a window exists, for the launch attributes.
-pub(crate) fn current_displays_for(
+pub fn current_displays_for(
     event_loop: &winit::event_loop::ActiveEventLoop,
 ) -> Vec<MonitorChoice> {
     attached_displays(event_loop.available_monitors())
@@ -98,7 +98,7 @@ fn target_index<'a>(
 /// The screen a target names while that screen is attached; `None` for
 /// [`DisplayTarget::Auto`] or a name the desktop no longer lists, which leaves
 /// the window where the system puts it.
-pub(crate) fn screen_for(
+pub fn screen_for(
     displays: &[MonitorChoice],
     target: &DisplayTarget,
 ) -> Option<MonitorHandle> {
@@ -127,7 +127,10 @@ fn centered_corner(
 /// Where the window sits on `monitor` when it is not full screen: centred. The
 /// centring happens against the monitor's own rectangle, so a mixed-DPI desktop
 /// keeps the window on the screen it was moved to.
-fn centered_outer_position(window: &Window, monitor: &MonitorHandle) -> PhysicalPosition<i32> {
+fn centered_outer_position(
+    window: &crate::app::state::PlatformWindow,
+    monitor: &MonitorHandle,
+) -> PhysicalPosition<i32> {
     centered_corner(monitor.position(), monitor.size(), window.outer_size())
 }
 
@@ -135,7 +138,7 @@ fn centered_outer_position(window: &Window, monitor: &MonitorHandle) -> Physical
 /// the window is on when the list names none or that screen is gone. A browser
 /// tab has no screens, so its canvas stays where the page put it.
 fn home_screen(
-    window: &Window,
+    window: &crate::app::state::PlatformWindow,
     displays: &[MonitorChoice],
     target: &DisplayTarget,
 ) -> Option<MonitorHandle> {
@@ -145,11 +148,13 @@ fn home_screen(
 }
 
 /// A windowed launch opens in the middle of its screen.
-pub(crate) fn center_at_launch(
-    window: &Window,
+pub fn center_at_launch(
+    window: &std::sync::Arc<Window>,
     displays: &[MonitorChoice],
     target: &DisplayTarget,
 ) {
+    let window = crate::app::state::PlatformWindow::from_winit(std::sync::Arc::clone(window));
+    let window = &window;
     if let Some(monitor) = home_screen(window, displays, target) {
         window.set_outer_position(centered_outer_position(window, &monitor));
     }
@@ -161,8 +166,8 @@ pub(crate) fn center_at_launch(
 /// The corner comes from the size the window is about to have rather than the
 /// one it reports, because a resize can land after the request returns
 /// (`SWP_ASYNCWINDOWPOS` in winit's Windows backend).
-pub(crate) fn restore_launch_placement(
-    window: &Window,
+pub fn restore_launch_placement(
+    window: &crate::app::state::PlatformWindow,
     displays: &[MonitorChoice],
     target: &DisplayTarget,
     size: LogicalSize<u32>,
@@ -186,7 +191,11 @@ pub(crate) fn restore_launch_placement(
 /// The windowed half of [`apply`], for callers that already know the window is
 /// not full screen and must not ask it: `winit`'s full-screen change is applied
 /// on its own thread, so the window's own answer is stale for a while after one.
-pub(crate) fn center_windowed(window: &Window, displays: &[MonitorChoice], target: &DisplayTarget) {
+pub fn center_windowed(
+    window: &crate::app::state::PlatformWindow,
+    displays: &[MonitorChoice],
+    target: &DisplayTarget,
+) {
     let Some(monitor) = screen_for(displays, target) else {
         return;
     };
@@ -197,8 +206,8 @@ pub(crate) fn center_windowed(window: &Window, displays: &[MonitorChoice], targe
 ///
 /// True when the target answers no screen at all: there is nothing to move it
 /// to, which is always the case for Auto.
-pub(crate) fn window_is_on(
-    window: &Window,
+pub fn window_is_on(
+    window: &crate::app::state::PlatformWindow,
     displays: &[MonitorChoice],
     target: &DisplayTarget,
 ) -> bool {
@@ -228,7 +237,11 @@ pub(crate) fn window_is_on(
 /// that placement: leaving full screen later would then put a screen-sized
 /// window back, on the screen the player left. Leaving first restores the real
 /// windowed placement, and the entry that follows saves that one.
-pub(crate) fn apply(window: &Window, displays: &[MonitorChoice], target: &DisplayTarget) {
+pub fn apply(
+    window: &crate::app::state::PlatformWindow,
+    displays: &[MonitorChoice],
+    target: &DisplayTarget,
+) {
     if window.fullscreen().is_none() {
         center_windowed(window, displays, target);
         return;
@@ -242,11 +255,11 @@ pub(crate) fn apply(window: &Window, displays: &[MonitorChoice], target: &Displa
 
 /// The full-screen request for `target`: the screen the target means, or the
 /// system's own choice when a saved name is gone.
-pub(crate) fn fullscreen_for(displays: &[MonitorChoice], target: &DisplayTarget) -> Fullscreen {
+pub fn fullscreen_for(displays: &[MonitorChoice], target: &DisplayTarget) -> Fullscreen {
     Fullscreen::Borderless(screen_for(displays, target))
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 

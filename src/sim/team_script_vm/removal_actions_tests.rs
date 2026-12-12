@@ -2,12 +2,14 @@
 //! corpus excludes virtual lifecycle bodies; these regressions exercise their
 //! existing world owners through the actual script consumer and late drain.
 
+use crate::sim::team_script_vm::passes::TeamRosterVm;
 use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::rules::rule_policy::RulePolicy;
 use crate::rules::team_ai_ini::TeamAiDefinitionSource;
 use crate::sim::house_state::HouseState;
 use crate::sim::team_script_vm::TeamScriptDefinition;
+use crate::sim::world::intern_rule_type_ids;
 use crate::sim::world::{LifecycleTestEvent, SimSoundEvent, UninitContext};
 
 fn self_destruct_scene() -> Option<(Simulation, RuleSet, InternedId)> {
@@ -35,8 +37,9 @@ fn self_destruct_scene() -> Option<(Simulation, RuleSet, InternedId)> {
         .into_parts();
     assert_eq!(rules.bridge_warheads.c4_name, "ScriptKill");
     let mut sim = Simulation::with_seed(31);
+    crate::sim::team_script_vm::attach(&mut sim);
     crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(sim.interner_mut_for_test(), &rules);
     sim.resolve_type_handles(&rules);
     let registry = crate::rules::team_ai_ini::TeamAiIniRegistry::from_sources(
         &IniFile::from_str(""),
@@ -44,17 +47,19 @@ fn self_destruct_scene() -> Option<(Simulation, RuleSet, InternedId)> {
         RulePolicy::stock_campaign(),
     );
     sim.install_team_ai_registry(&registry, &rules);
-    let owner = sim.interner.intern("Russians");
-    sim.houses
+    let owner = sim.interner_mut_for_test().intern("Russians");
+    sim.houses_mut_for_test()
         .register(HouseState::new(owner, 1, None, false, 0, 10));
     Some((sim, rules, owner))
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn script31_uses_fatal_damage_and_finishes_the_death_weapon_chain() {
     let Some((mut sim, rules, owner)) = self_destruct_scene() else {
         return;
     };
+    crate::sim::team_script_vm::attach(&mut sim);
     let members: Vec<_> = [10, 14]
         .into_iter()
         .map(|x| {
@@ -65,49 +70,44 @@ fn script31_uses_fatal_damage_and_finishes_the_death_weapon_chain() {
     let neighbor = sim
         .spawn_object_at_height("SCRIPTNEIGHBOR", "Russians", 10, 11, 0, 0, &rules)
         .unwrap();
-    let script = sim.interner.get("SUICIDE-SCRIPT").unwrap();
+    let script = sim.interner().get("SUICIDE-SCRIPT").unwrap();
     let team = sim
-        .team_script_vm
+        .team_script_vm_mut()
+        .vm_mut()
         .create_team(owner, script, members.clone(), 0);
 
     sim.team_step_script(team, &rules, None, &mut Default::default());
 
     for member in members {
         assert!(
-            sim.substrate
-                .entities
+            sim.entities()
                 .get(member)
                 .is_none_or(|e| e.health.current() <= 0)
         );
     }
     assert!(
-        sim.substrate
-            .entities
-            .get(neighbor)
-            .unwrap()
-            .health
-            .current()
-            < 500,
+        sim.entities().get(neighbor).unwrap().health.current() < 500,
         "the script must run DeathWeapon, rather than dispose of the unit"
     );
-    let state = sim.team_script_vm.team(team).unwrap();
+    let state = sim.team_script_vm().vm().team(team).unwrap();
     assert!(state.advance_pending());
     assert!(state.refusal().is_none());
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn script31_skips_unmarked_and_limbo_members_and_still_advances() {
     let Some((mut sim, rules, owner)) = self_destruct_scene() else {
         return;
     };
+    crate::sim::team_script_vm::attach(&mut sim);
     let live = sim
         .spawn_object_at_height("SCRIPTNEIGHBOR", "Russians", 10, 10, 0, 0, &rules)
         .unwrap();
     let unmarked = sim
         .spawn_object_at_height("SCRIPTBOMB", "Russians", 13, 10, 0, 0, &rules)
         .unwrap();
-    sim.substrate
-        .entities
+    sim.entities_mut_for_test()
         .get_mut(unmarked)
         .unwrap()
         .lifecycle
@@ -124,33 +124,30 @@ fn script31_skips_unmarked_and_limbo_members_and_still_advances() {
             &mut Default::default(),
         )
         .unwrap();
-    let script = sim.interner.get("SUICIDE-SCRIPT").unwrap();
-    let team = sim
-        .team_script_vm
-        .create_team(owner, script, vec![unmarked, live, limbo], 0);
+    let script = sim.interner().get("SUICIDE-SCRIPT").unwrap();
+    let team = sim.team_script_vm_mut().vm_mut().create_team(
+        owner,
+        script,
+        vec![unmarked, live, limbo],
+        0,
+    );
 
     sim.team_step_script(team, &rules, None, &mut Default::default());
 
     assert!(
-        sim.substrate
-            .entities
+        sim.entities()
             .get(live)
             .is_none_or(|e| e.health.current() <= 0)
     );
-    assert_eq!(
-        sim.substrate
-            .entities
-            .get(unmarked)
+    assert_eq!(sim.entities().get(unmarked).unwrap().health.current(), 200);
+    assert_eq!(sim.entities().get(limbo).unwrap().health.current(), 200);
+    assert!(
+        sim.team_script_vm()
+            .vm()
+            .team(team)
             .unwrap()
-            .health
-            .current(),
-        200
+            .advance_pending()
     );
-    assert_eq!(
-        sim.substrate.entities.get(limbo).unwrap().health.current(),
-        200
-    );
-    assert!(sim.team_script_vm.team(team).unwrap().advance_pending());
 }
 
 fn removal_rules() -> RuleSet {
@@ -168,8 +165,9 @@ fn script37_caches_native_next_and_uses_ordered_limbo_uninit_before_drain() {
     let rules = removal_rules();
     for row in rows.as_array().unwrap() {
         let mut sim = Simulation::with_seed(37);
-        let owner = sim.interner.intern("Owner");
-        sim.houses
+        crate::sim::team_script_vm::attach(&mut sim);
+        let owner = sim.interner_mut_for_test().intern("Owner");
+        sim.houses_mut_for_test()
             .register(HouseState::new(owner, 0, None, true, 0, 10));
         crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
         let order = row["order"].as_array().unwrap();
@@ -188,22 +186,25 @@ fn script37_caches_native_next_and_uses_ordered_limbo_uninit_before_drain() {
                 .unwrap()
             })
             .collect();
-        let script = sim.interner.intern("DELETE MEMBERS");
-        sim.team_script_vm.register_script(TeamScriptDefinition {
-            id: script,
-            source: TeamAiDefinitionSource::Scenario,
-            actions: vec![TeamScriptAction {
-                action_id: 37,
-                argument: 0,
-            }],
-        });
+        let script = sim.interner_mut_for_test().intern("DELETE MEMBERS");
+        sim.team_script_vm_mut()
+            .vm_mut()
+            .register_script(TeamScriptDefinition {
+                id: script,
+                source: TeamAiDefinitionSource::Scenario,
+                actions: vec![TeamScriptAction {
+                    action_id: 37,
+                    argument: 0,
+                }],
+            });
         let team = sim
-            .team_script_vm
+            .team_script_vm_mut()
+            .vm_mut()
             .create_team(owner, script, members.clone(), 0);
         sim.clear_lifecycle_test_events_for_test();
-        sim.sound_events.clear_for_test();
+        sim.take_sound_events_for_test();
         sim.team_step_script(team, &rules, None, &mut Default::default());
-        let state = sim.team_script_vm.team(team).unwrap();
+        let state = sim.team_script_vm().vm().team(team).unwrap();
         assert_eq!(state.advance_pending(), row["advance"] == 1);
         assert_eq!(
             state.member_count(),
@@ -250,8 +251,7 @@ fn script37_caches_native_next_and_uses_ordered_limbo_uninit_before_drain() {
         assert_eq!(limbos, members.len());
         for &member in &members {
             let entity = sim
-                .substrate
-                .entities
+                .entities()
                 .get(member)
                 .expect("physical removal is deferred");
             assert!(entity.lifecycle.in_limbo() && !entity.lifecycle.object_alive());
@@ -261,20 +261,20 @@ fn script37_caches_native_next_and_uses_ordered_limbo_uninit_before_drain() {
                 "Script37 is not a damage/RecordKill caller"
             );
             assert!(!entity.lifecycle.cell_marked());
-            assert!(!sim.team_script_vm.member_team.contains_key(&member));
-            assert_eq!(sim.sound_events.iter().filter(|event|
+            assert!(!sim.team_script_vm().vm().member_team.contains_key(&member));
+            assert_eq!(sim.sound_events().iter().filter(|event|
                 matches!(event, SimSoundEvent::ObjectSoundDetached { owner } if *owner == member)
             ).count(), 1, "FootLimbo detaches its sound once; UnInit's repeated Limbo does not");
         }
-        assert_eq!(sim.houses[&owner].stats().units_lost(), 0);
+        assert_eq!(sim.houses()[&owner].stats().units_lost(), 0);
         sim.process_pending_delete_with(&rules, &mut Default::default(), 1, true);
         assert!(
             members
                 .iter()
-                .all(|member| !sim.substrate.entities.contains(*member))
+                .all(|member| !sim.entities().contains(*member))
         );
         assert_eq!(
-            sim.houses[&owner].stats().units_lost(),
+            sim.houses()[&owner].stats().units_lost(),
             0,
             "healthy scripted disposal creates no loss"
         );
@@ -287,8 +287,9 @@ fn first_unit_limbo_uses_shared_stop_driver_before_hiding_the_actor() {
     use crate::sim::movement::track_process::TrackFamily;
     let rules = removal_rules();
     let mut sim = Simulation::new();
-    let owner = sim.interner.intern("Owner");
-    sim.houses
+    crate::sim::team_script_vm::attach(&mut sim);
+    let owner = sim.interner_mut_for_test().intern("Owner");
+    sim.houses_mut_for_test()
         .register(HouseState::new(owner, 0, None, true, 0, 10));
     crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
     let member = sim
@@ -298,8 +299,7 @@ fn first_unit_limbo_uses_shared_stop_driver_before_hiding_the_actor() {
     // This fixture supplies a moving Drive prior. A fresh constructed Drive
     // retains no track payload until its normal movement owner installs one.
     assert!(
-        sim.substrate
-            .entities
+        sim.entities_mut_for_test()
             .get_mut(member)
             .unwrap()
             .locomotor
@@ -308,8 +308,7 @@ fn first_unit_limbo_uses_shared_stop_driver_before_hiding_the_actor() {
             .ensure_installed_track_state()
     );
     assert!(
-        sim.substrate
-            .entities
+        sim.entities_mut_for_test()
             .get_mut(member)
             .unwrap()
             .locomotor
@@ -318,8 +317,7 @@ fn first_unit_limbo_uses_shared_stop_driver_before_hiding_the_actor() {
             .store_track_destination(TrackFamily::Drive, Some(target))
     );
     assert_eq!(
-        sim.substrate
-            .entities
+        sim.entities()
             .get(member)
             .unwrap()
             .locomotor
@@ -329,7 +327,7 @@ fn first_unit_limbo_uses_shared_stop_driver_before_hiding_the_actor() {
         Some(target)
     );
     sim.techno_limbo_with_context(member, UninitContext::new(&rules));
-    let entity = sim.substrate.entities.get(member).unwrap();
+    let entity = sim.entities().get(member).unwrap();
     assert!(entity.lifecycle.in_limbo());
     assert_eq!(
         entity
@@ -343,6 +341,7 @@ fn first_unit_limbo_uses_shared_stop_driver_before_hiding_the_actor() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_all01_return_programs_bind_script37_and_their_locomotor_types() {
     use crate::rules::locomotor_type::LocomotorKind;
     use crate::rules::process_owner::NativeScenarioRulesPrefix;

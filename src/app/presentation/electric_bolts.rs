@@ -4,20 +4,22 @@
 //! they age on each tactical composite, even without Logic; a draw between
 //! composites shows the last one's lines ([`ElectricBolts::shown`]).
 
+use crate::app::match_runtime::sim_host::SimHost;
 use crate::render::electric_bolt::{ElectricBoltDraw, ElectricBoltPalette};
 use crate::render::surface_line::{SurfaceLine, SurfaceLineViewport};
-use crate::sim::combat::electric_bolt::{ElectricBoltBirth, ElectricBoltOwner};
+use crate::sim::combat::electric_bolt::{ElectricBoltBirth, owner_source};
 use crate::sim::projectile::ProjectileCoord;
 use crate::sim::rng::MainRngDraws;
 
 struct Bolt {
     birth: ElectricBoltBirth,
+    owner_source: Option<ProjectileCoord>,
     phase: i32,
     decay: i32,
 }
 
 #[derive(Debug, serde::Serialize)]
-pub(crate) struct ElectricBoltObservation {
+pub struct ElectricBoltObservation {
     birth_frame: i32,
     from: [i32; 3],
     to: [i32; 3],
@@ -28,7 +30,7 @@ pub(crate) struct ElectricBoltObservation {
 }
 
 #[derive(Default)]
-pub(crate) struct ElectricBolts {
+pub struct ElectricBolts {
     live: Vec<Bolt>,
     lines: Vec<SurfaceLine>,
     /// The camera `lines` are projected through.
@@ -36,7 +38,7 @@ pub(crate) struct ElectricBolts {
 }
 
 impl ElectricBolts {
-    pub(crate) fn create(&mut self, mut birth: ElectricBoltBirth) {
+    pub fn create(&mut self, mut birth: ElectricBoltBirth) {
         // SpawnElectricBoltEffect (`0x006FD5F2..0x006FD606`) links a bolt
         // only into an empty Unit `+0x6DC`; the slot holds the Unit's live
         // owned bolt until that bolt's last pass (`0x004C29A9`).
@@ -50,25 +52,45 @@ impl ElectricBolts {
         }
         self.live.push(Bolt {
             phase: birth.phase,
+            owner_source: birth.owner.map(|_| birth.from),
             birth,
             decay: 0x10000,
         });
     }
 
-    /// Manager4C2830's owner arm, ahead of each bolt's draw: an owned bolt's
+    /// Publish the active bolts' muzzle positions before lending the world.
+    /// Draws beside that tick use the same coordinates until it comes back.
+    pub fn capture_owner_sources(&mut self, host: &SimHost) {
+        let Some(runtime) = host.home_runtime() else {
+            return;
+        };
+        let sim = &runtime.simulation;
+        for bolt in &mut self.live {
+            if let Some(owner) = bolt.birth.owner {
+                bolt.owner_source = owner_source(
+                    sim.entities(),
+                    sim.interner(),
+                    sim.terrain_objects(),
+                    sim.resolved_terrain(),
+                    sim.session().binary_frame(),
+                    &runtime.resources.rules,
+                    owner,
+                );
+            }
+        }
+    }
+
+    /// `EBoltMgr::UpdateAndDrawAll @ 0x004C2830`'s owner arm before drawing: an owned bolt's
     /// source becomes its owner's current FLH, unless that answers the static
-    /// zero coordinate (`0x008A0E50`). `resolve` answers `None` once the Unit
-    /// is gone; its destructor's ClearOwner (`0x00735789`) leaves the bolt at
-    /// its last source.
-    pub(crate) fn follow_owners(
-        &mut self,
-        mut resolve: impl FnMut(ElectricBoltOwner) -> Option<ProjectileCoord>,
-    ) {
+    /// zero coordinate (`0x008A0E50`). When the Unit is gone, its destructor's
+    /// ClearOwner (`0x00735789`) leaves the bolt at its last source.
+    pub(crate) fn follow_owners(&mut self, host: &SimHost) {
+        self.capture_owner_sources(host);
         for bolt in self.live.iter_mut().rev() {
-            let Some(owner) = bolt.birth.owner else {
+            if bolt.birth.owner.is_none() {
                 continue;
-            };
-            match resolve(owner) {
+            }
+            match bolt.owner_source {
                 Some(source) if source != ProjectileCoord::new(0, 0, 0) => {
                     bolt.birth.from = source;
                 }
@@ -94,6 +116,13 @@ impl ElectricBolts {
     ) -> &[SurfaceLine] {
         self.lines.clear();
         self.camera = viewport.camera;
+        // `viewport.camera` is the battlefield top-left corner, so bolt
+        // projection is client-relative; clip against `[0, 0, w, h]` here and
+        // let the shared line rasterizer apply the docked frame offset once.
+        let client_viewport = SurfaceLineViewport {
+            clip: [0, 0, viewport.clip[2], viewport.clip[3]],
+            ..viewport
+        };
         for bolt in self.live.iter_mut().rev() {
             if bolt.decay != 0 {
                 let draw = ElectricBoltDraw {
@@ -110,7 +139,7 @@ impl ElectricBolts {
                 // must not skip geometry's shared Main draws or either update.
                 let emit = visible(&bolt.birth);
                 draw.lines(
-                    viewport,
+                    client_viewport,
                     palette.expect("loaded tactical PALETTE.PAL"),
                     main,
                     |line| {
@@ -138,7 +167,7 @@ impl ElectricBolts {
         &self.lines
     }
 
-    pub(crate) fn observations(&self) -> impl Iterator<Item = ElectricBoltObservation> + '_ {
+    pub fn observations(&self) -> impl Iterator<Item = ElectricBoltObservation> + '_ {
         self.live.iter().map(|bolt| ElectricBoltObservation {
             birth_frame: bolt.birth.frame,
             from: [bolt.birth.from.x, bolt.birth.from.y, bolt.birth.from.z],

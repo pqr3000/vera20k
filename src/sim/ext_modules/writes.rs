@@ -37,7 +37,14 @@ impl Host<'_, '_> {
         let Some(entity) = self.sim.entities().get(id) else {
             return Ok(Status::Gone);
         };
-        let owner = self.sim.interner.resolve(entity.owner()).to_owned();
+        // RFC 0001 6j: a bot's units take missions from that bot alone.
+        let house = self.sim.houses().index_of(entity.owner());
+        if house.is_some_and(|index| self.sim.ext_modules().claims().is_bot_house(index))
+            && self.seat_house() != house
+        {
+            return Ok(Status::Refused);
+        }
+        let owner = self.sim.interner().resolve(entity.owner()).to_owned();
         let (target, destination) = match mission {
             MissionType::Attack | MissionType::AreaGuard => (token, None),
             _ => (None, token),
@@ -67,25 +74,7 @@ impl Host<'_, '_> {
     /// type's `Ammo=`, then StartReloading (`0x006FB080`). An object without
     /// ammo or a positive `Ammo=` answers `Refused`.
     pub(super) fn write_ammo(&mut self, id: u64, count: i64) -> Status {
-        let sim = &mut *self.sim;
-        let Some(entity) = sim.substrate.entities.get(id) else {
-            return Status::Gone;
-        };
-        let Some(object) = sim.entity_object_type(entity, self.rules) else {
-            return Status::Refused;
-        };
-        let now = sim.session.binary_frame() as i32;
-        let Some(entity) = sim.substrate.entities.get_mut(id) else {
-            return Status::Gone;
-        };
-        let written = entity
-            .ammo_mut()
-            .is_some_and(|ammo| ammo.set_clamped(count, object.ammo));
-        if !written {
-            return Status::Refused;
-        }
-        entity.start_reloading_ammo(object, now);
-        Status::Ok
+        self.sim.set_ammo(id, count, self.rules)
     }
 
     /// `Online`: a building goes offline or online as stock actions 61 and
@@ -109,6 +98,10 @@ impl Host<'_, '_> {
             self.sim
                 .go_building_offline(id, self.rules, self.frame_effects)
         };
-        if turned { Status::Ok } else { Status::Refused }
+        if turned {
+            Status::Ok
+        } else {
+            Status::Refused
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! CanBuild owner ([`super::can_build`]), and factory matching.
 
 use crate::map::entities::EntityCategory;
-use crate::rules::object_type::{BuildCategory, FactoryType, ObjectCategory, ObjectType};
+use crate::rules::object_type::{FactoryType, ObjectType};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::intern::InternedId;
@@ -12,6 +12,15 @@ use super::can_build::{
     CanBuild, FactoryRoster, can_build, check_build_limit, find_factory, find_factory_among,
 };
 use super::production_types::*;
+use crate::sim::ext_modules::ExtModules;
+use crate::sim::houses::Houses;
+use crate::sim::production::ProductionState;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::trigger_runtime::TriggerRuntime;
+use crate::sim::world::TypeTechLevels;
+use crate::sim::world::cost_of;
+use crate::sim::world::entity_object_type;
+use crate::sim::world::gated::DebugTools;
 
 #[cfg(all(test, tests_sim_production))]
 #[path = "construction_options_tests.rs"]
@@ -41,7 +50,20 @@ pub fn construction_options_for_owner(
             && building.mission.queued() != selling
             && building.owner() == owner
         {
-            append_construction_options(sim, rules, id, &mut additions);
+            append_construction_options(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.production,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                &sim.trigger_runtime,
+                &sim.ext_modules,
+                rules,
+                id,
+                &mut additions,
+            );
         }
     }
     additions
@@ -54,7 +76,20 @@ pub fn initial_construction_options(sim: &Simulation, rules: &RuleSet) -> Vec<In
     let mut additions = Vec::new();
     for (id, building) in sim.entities().iter_sorted() {
         if building.category() == EntityCategory::Structure {
-            append_construction_options(sim, rules, id, &mut additions);
+            append_construction_options(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.production,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                &sim.trigger_runtime,
+                &sim.ext_modules,
+                rules,
+                id,
+                &mut additions,
+            );
         }
     }
     additions
@@ -66,19 +101,27 @@ pub fn initial_construction_options(sim: &Simulation, rules: &RuleSet) -> Vec<In
 /// CanBuild(false,true), including AtLimit, attempts AddCameo in type order.
 /// The retained strip subsequently decides duplicates, capacity and removal.
 fn append_construction_options(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
     rules: &RuleSet,
     building_id: u64,
     additions: &mut Vec<InternedId>,
 ) {
-    let Some(building) = sim.entities().get(building_id) else {
+    let Some(building) = entities.get(building_id) else {
         return;
     };
     // Ares 3.0 BuildingClass_UpdateConstructionOptions_ExcludeDisabled
     // (10053D80, hook 0x4456E5) adds IsUnderEMP (vt+0x37C, Building's is
     // Techno 0x0070EFD0: +0x504 > 0) to the limbo test.
     let disabled = rules.ares_form() && building.emp_remaining() > 0;
-    if sim.session.current_house() != Some(building.owner())
+    if session.current_house() != Some(building.owner())
         || building.lifecycle.in_limbo()
         || disabled
         || !building.seldom.discovery.discovered_by_current_house()
@@ -86,7 +129,7 @@ fn append_construction_options(
     {
         return;
     }
-    let Some(factory) = sim.entity_object_type(building, rules) else {
+    let Some(factory) = entity_object_type(interner, building, rules) else {
         return;
     };
     let ids = match factory.factory_type() {
@@ -98,8 +141,23 @@ fn append_construction_options(
     };
     for id in ids {
         if let Some(object) = rules.object(id)
-            && can_build(sim, rules, building.owner(), object, false, true) != CanBuild::No
-            && let Some(id) = sim.interner.get(id)
+            && can_build(
+                entities,
+                interner,
+                type_tech_levels,
+                production,
+                session,
+                debug_tools,
+                houses,
+                triggers,
+                ext_modules,
+                rules,
+                building.owner(),
+                object,
+                false,
+                true,
+            ) != CanBuild::No
+            && let Some(id) = interner.get(id)
         {
             additions.push(id);
         }
@@ -113,7 +171,15 @@ fn append_construction_options(
 /// `owner` is the house's interned name; `None` for a name nothing interned.
 /// `factories` is that house's roster ([`FactoryRoster::of`]).
 fn build_option_among(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
     rules: &RuleSet,
     owner: Option<InternedId>,
     factories: Option<&FactoryRoster<'_>>,
@@ -121,12 +187,26 @@ fn build_option_among(
 ) -> Option<BuildOption> {
     let obj = rules.object(type_id)?;
     let reason = match owner {
-        Some(owner_id) => sidebar_state(sim, rules, owner_id, factories, obj),
+        Some(owner_id) => sidebar_state(
+            entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            triggers,
+            ext_modules,
+            rules,
+            owner_id,
+            factories,
+            obj,
+        ),
         None => Some(BuildDisabledReason::NoFactory),
     };
-    let type_interned = sim.interner.get(type_id).unwrap_or_default();
+    let type_interned = interner.get(type_id).unwrap_or_default();
     let cost = match owner {
-        Some(owner_id) => sim.cost_of(owner_id, obj, rules),
+        Some(owner_id) => cost_of(interner, houses, owner_id, obj, rules),
         None => rules.cost_of(obj, None),
     };
     Some(BuildOption {
@@ -135,7 +215,22 @@ fn build_option_among(
         object_category: obj.category,
         queue_category: production_category_for_object(obj),
         enabled: reason.is_none(),
-        at_build_limit: owner.is_some_and(|owner| check_build_limit(sim, rules, owner, obj)),
+        at_build_limit: owner.is_some_and(|owner| {
+            check_build_limit(
+                entities,
+                interner,
+                type_tech_levels,
+                production,
+                session,
+                debug_tools,
+                houses,
+                triggers,
+                ext_modules,
+                rules,
+                owner,
+                obj,
+            )
+        }),
         reason,
     })
 }
@@ -143,13 +238,55 @@ fn build_option_among(
 /// [`build_option_among`] for one type alone.
 #[cfg(test)]
 pub(super) fn build_option_for_owner(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
     rules: &RuleSet,
     owner: Option<InternedId>,
     type_id: &str,
 ) -> Option<BuildOption> {
-    let factories = owner.and_then(|owner| FactoryRoster::of(sim, rules, owner));
-    build_option_among(sim, rules, owner, factories.as_ref(), type_id)
+    let factories =
+        owner.and_then(|owner| FactoryRoster::of(entities, interner, houses, rules, owner));
+    build_option_among(
+        entities,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        triggers,
+        ext_modules,
+        rules,
+        owner,
+        factories.as_ref(),
+        type_id,
+    )
+}
+
+impl Simulation {
+    pub(super) fn strip_keeps(&self, rules: &RuleSet, owner: InternedId, obj: &ObjectType) -> bool {
+        strip_keeps(
+            &self.substrate.entities,
+            &self.interner,
+            &self.type_tech_levels,
+            &self.production,
+            &self.session,
+            &self.debug_tools,
+            &self.houses,
+            &self.trigger_runtime,
+            &self.ext_modules,
+            rules,
+            owner,
+            obj,
+        )
+    }
 }
 
 /// Whether the player's strip keeps a cameo of `obj` (`StripClass::Recalculate
@@ -158,41 +295,127 @@ pub(super) fn build_option_for_owner(
 /// (`HouseClass::CanBuild(type, 0, 1)` is not 0). `BuildingClass::
 /// UpdateConstructionOptions @ 0x004456D0` adds the cameos with the same
 /// CanBuild call.
-pub(super) fn strip_keeps(
-    sim: &Simulation,
+fn strip_keeps(
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
     rules: &RuleSet,
     owner: InternedId,
     obj: &ObjectType,
 ) -> bool {
-    strip_refusal(sim, rules, owner, obj).is_none()
+    strip_refusal(
+        entities,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        triggers,
+        ext_modules,
+        rules,
+        owner,
+        obj,
+    )
+    .is_none()
 }
 
 /// Which of [`strip_keeps`]'s two tests drops `obj` from the strip.
 fn strip_refusal(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
     rules: &RuleSet,
     owner: InternedId,
     obj: &ObjectType,
 ) -> Option<BuildDisabledReason> {
-    let factories = FactoryRoster::of(sim, rules, owner);
-    strip_refusal_among(sim, rules, owner, factories.as_ref(), obj)
+    let factories = FactoryRoster::of(entities, interner, houses, rules, owner);
+    strip_refusal_among(
+        entities,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        triggers,
+        ext_modules,
+        rules,
+        owner,
+        factories.as_ref(),
+        obj,
+    )
 }
 
 /// [`strip_refusal`] with `owner`'s roster in hand; a house-less owner has
 /// none, and so no factory.
 fn strip_refusal_among(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
     rules: &RuleSet,
     owner: InternedId,
     factories: Option<&FactoryRoster<'_>>,
     obj: &ObjectType,
 ) -> Option<BuildDisabledReason> {
     let could_build = factories.is_some_and(|factories| {
-        find_factory_among(sim, rules, owner, factories, obj, true, false, false).is_some()
+        find_factory_among(
+            entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            triggers,
+            ext_modules,
+            rules,
+            owner,
+            factories,
+            obj,
+            true,
+            false,
+            false,
+        )
+        .is_some()
     });
     if !could_build {
         Some(BuildDisabledReason::NoFactory)
-    } else if can_build(sim, rules, owner, obj, false, true) == CanBuild::No {
+    } else if can_build(
+        entities,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        triggers,
+        ext_modules,
+        rules,
+        owner,
+        obj,
+        false,
+        true,
+    ) == CanBuild::No
+    {
         Some(BuildDisabledReason::CannotBuild)
     } else {
         None
@@ -212,35 +435,78 @@ fn strip_refusal_among(
 /// Drawing itself asks [`cameo_draw_state`], which leaves the retention test
 /// to `Recalculate`.
 fn sidebar_state(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
     rules: &RuleSet,
     owner: InternedId,
     factories: Option<&FactoryRoster<'_>>,
     obj: &ObjectType,
 ) -> Option<BuildDisabledReason> {
-    if let Some(refusal) = strip_refusal_among(sim, rules, owner, factories, obj) {
+    if let Some(refusal) = strip_refusal_among(
+        entities,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        triggers,
+        ext_modules,
+        rules,
+        owner,
+        factories,
+        obj,
+    ) {
         return Some(refusal);
     }
     let ready = factories.is_some_and(|factories| {
-        find_factory_among(sim, rules, owner, factories, obj, true, true, true).is_some()
+        find_factory_among(
+            entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            triggers,
+            ext_modules,
+            rules,
+            owner,
+            factories,
+            obj,
+            true,
+            true,
+            true,
+        )
+        .is_some()
     });
     if !ready {
         return Some(BuildDisabledReason::NoReadyFactory);
     }
-    if draw_at_build_limit(sim, rules, owner, obj) {
+    if draw_at_build_limit(
+        entities,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        triggers,
+        ext_modules,
+        rules,
+        owner,
+        obj,
+    ) {
         return Some(BuildDisabledReason::AtBuildLimit);
     }
     None
-}
-
-/// What `StripClass::Draw` reads for one retained cameo: the unavailable
-/// overlay and the build-limit gate a press reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CameoDrawState {
-    /// The unlinked cameo keeps its normal brightness.
-    pub enabled: bool,
-    /// `check_build_limit`, the independent gate `Select6AB656` reads.
-    pub at_build_limit: bool,
 }
 
 /// `StripClass::Draw`'s per-entry unavailability (`0x006A97A8..0x006A97F9`)
@@ -261,22 +527,101 @@ pub fn cameo_draw_state(
     obj: &ObjectType,
 ) -> CameoDrawState {
     CameoDrawState {
-        enabled: find_factory(sim, rules, owner, obj, true, true, true).is_some()
-            && !draw_at_build_limit(sim, rules, owner, obj),
-        at_build_limit: check_build_limit(sim, rules, owner, obj),
+        enabled: find_factory(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            rules,
+            owner,
+            obj,
+            true,
+            true,
+            true,
+        )
+        .is_some()
+            && !draw_at_build_limit(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.production,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                &sim.trigger_runtime,
+                &sim.ext_modules,
+                rules,
+                owner,
+                obj,
+            ),
+        at_build_limit: check_build_limit(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            rules,
+            owner,
+            obj,
+        ),
     }
 }
 
 /// Draw's at-limit arm inside `0x006A97A8..0x006A97F9`: `CanBuild(type, 0, 0)`
 /// answers -1, or [`check_build_limit`].
 fn draw_at_build_limit(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
     rules: &RuleSet,
     owner: InternedId,
     obj: &ObjectType,
 ) -> bool {
-    can_build(sim, rules, owner, obj, false, false) == CanBuild::AtLimit
-        || check_build_limit(sim, rules, owner, obj)
+    can_build(
+        entities,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        triggers,
+        ext_modules,
+        rules,
+        owner,
+        obj,
+        false,
+        false,
+    ) == CanBuild::AtLimit
+        || check_build_limit(
+            entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            triggers,
+            ext_modules,
+            rules,
+            owner,
+            obj,
+        )
 }
 
 /// Every rules type's build option for `owner`, by category, including rejected
@@ -290,7 +635,15 @@ pub fn all_build_options_for_owner(
     let owner = sim.interner.get(owner);
     // Every type asks FindFactory of the same house: list its factories once
     // instead of walking all its buildings for each type.
-    let factories = owner.and_then(|owner| FactoryRoster::of(sim, rules, owner));
+    let factories = owner.and_then(|owner| {
+        FactoryRoster::of(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.houses,
+            rules,
+            owner,
+        )
+    });
     let mut out: Vec<BuildOption> = [
         &rules.building_ids,
         &rules.infantry_ids,
@@ -299,7 +652,23 @@ pub fn all_build_options_for_owner(
     ]
     .into_iter()
     .flatten()
-    .filter_map(|id| build_option_among(sim, rules, owner, factories.as_ref(), id))
+    .filter_map(|id| {
+        build_option_among(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            rules,
+            owner,
+            factories.as_ref(),
+            id,
+        )
+    })
     .collect();
     out.sort_by_key(|opt| opt.queue_category);
     out
@@ -316,67 +685,43 @@ pub fn build_options_for_types(
     types: impl IntoIterator<Item = InternedId>,
 ) -> Vec<BuildOption> {
     let owner = sim.interner.get(owner);
-    let factories = owner.and_then(|owner| FactoryRoster::of(sim, rules, owner));
+    let factories = owner.and_then(|owner| {
+        FactoryRoster::of(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.houses,
+            rules,
+            owner,
+        )
+    });
     let mut out: Vec<BuildOption> = types
         .into_iter()
         .filter_map(|id| {
             let name = sim.interner.try_resolve(id)?;
-            build_option_among(sim, rules, owner, factories.as_ref(), name)
+            build_option_among(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.production,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                &sim.trigger_runtime,
+                &sim.ext_modules,
+                rules,
+                owner,
+                factories.as_ref(),
+                name,
+            )
         })
         .collect();
     out.sort_by_key(|opt| opt.queue_category);
     out
 }
 
-pub(super) fn production_category_for_object(
-    obj: &crate::rules::object_type::ObjectType,
-) -> ProductionCategory {
-    match obj.category {
-        ObjectCategory::Infantry => ProductionCategory::Infantry,
-        ObjectCategory::Vehicle if obj.naval => ProductionCategory::Ship,
-        ObjectCategory::Vehicle => ProductionCategory::Vehicle,
-        ObjectCategory::Aircraft => ProductionCategory::Aircraft,
-        ObjectCategory::Building => match obj.build_cat {
-            Some(BuildCategory::Combat) => ProductionCategory::Defense,
-            _ => ProductionCategory::Building,
-        },
-    }
-}
-
-/// House GetPrimaryFactory500510 category projection for a building's
-/// Factory RTTI/Naval and the lifecycle callbacks' literal BuildCat=0.
-/// Defense is a separate House slot selected only by an explicit Combat
-/// category; a yard's ordinary state callback therefore selects Building.
-pub(crate) fn factory_category_for_building(object: &ObjectType) -> Option<ProductionCategory> {
-    Some(match object.factory_type()? {
-        FactoryType::BuildingType => ProductionCategory::Building,
-        FactoryType::InfantryType => ProductionCategory::Infantry,
-        FactoryType::UnitType if object.naval => ProductionCategory::Ship,
-        FactoryType::UnitType => ProductionCategory::Vehicle,
-        FactoryType::AircraftType => ProductionCategory::Aircraft,
-    })
-}
-
-/// Check if a structure is a production factory for the given category.
-///
-/// Uses the BuildingType's `Factory=` (`ObjectType::factory_type`).
-/// A building with `Factory=InfantryType` produces infantry, `Factory=UnitType`
-/// produces vehicles, etc. Buildings without Factory= are never factories.
-pub(super) fn is_production_factory(
-    rules: &RuleSet,
-    structure_id: &str,
-    category: ProductionCategory,
-) -> bool {
-    let Some(factory_category) = rules
-        .object(structure_id)
-        .and_then(factory_category_for_building)
-    else {
-        return false;
-    };
-    factory_category == category
-        || (category == ProductionCategory::Defense
-            && factory_category == ProductionCategory::Building)
-}
+pub(crate) use super::routing::{
+    factory_category_for_building, is_production_factory, production_category_for_object,
+};
 
 /// VERA-only: the producer-focus list (`CycleProducerFocus`): the owner's
 /// structures that build `category`, less dying, limboed and constructing ones, from the store.
@@ -464,26 +809,7 @@ pub fn building_base_foundation_cells(
 /// contact, `0x0073F74B..774` UnitRepair/Bunker through `0x00458A00`), which
 /// the Unit Find_Path search reaches through `Simulation::foot_can_enter`; it
 /// is not static terrain data.
-pub fn building_movement_blocking_cells(
-    origin: (u16, u16),
-    foundation: &crate::rules::foundation::Foundation,
-    has_bib: bool,
-) -> impl Iterator<Item = (u16, u16)> + '_ {
-    let (origin_rx, origin_ry) = origin;
-    crate::sim::crew_survival::foundation_cells(origin_rx, origin_ry, foundation).filter(
-        move |&(x, y)| {
-            !has_bib
-                || x.checked_add(1).is_some_and(|east| {
-                    let dx = i32::from(east) - i32::from(origin_rx);
-                    let dy = i32::from(y) - i32::from(origin_ry);
-                    i16::try_from(dx)
-                        .ok()
-                        .zip(i16::try_from(dy).ok())
-                        .is_some_and(|offset| foundation.contains_cell_offset(offset))
-                })
-        },
-    )
-}
+pub use crate::sim::sim_geo::building_movement_blocking_cells;
 
 #[cfg(all(test, tests_sim_production))]
 mod footprint_tests {

@@ -68,6 +68,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::TargetKind;
+use crate::sim::mission::authority::mission_queue_exact;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::timer::CdTimer;
@@ -83,7 +84,7 @@ const CLEAR_RESTART_FRAMES: i32 = 1;
 
 /// The tracker at `0x00ABC5F8`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct KamikazeTracker {
+pub struct KamikazeTracker {
     /// `+0x00..+0x08`. Not saved: a load restarts it ([`Self::restart_after_load`]).
     #[serde(skip)]
     timer: CdTimer,
@@ -302,7 +303,14 @@ impl KamikazeHost for WorldHost<'_> {
 
     fn queue_attack(&mut self, child: u64) {
         let now = self.sim.session.binary_frame();
-        let _ = self.sim.mission_queue_exact(
+        let _ = mission_queue_exact(
+            &self.sim.substrate.occupancy,
+            &mut self.sim.substrate.entities,
+            &mut self.sim.substrate.miners,
+            &self.sim.interner,
+            &self.sim.houses,
+            self.sim.map.resolved_terrain.as_ref(),
+            self.sim.session.binary_frame(),
             child,
             MissionId::from_known(MissionType::Attack),
             0,
@@ -325,11 +333,18 @@ impl Simulation {
     ) {
         let target_xy = target.and_then(|target| {
             let cells = self
+                .map
                 .resolved_terrain
                 .as_ref()
                 .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-            crate::sim::movement::ground_pose::target_get_coords(target, self, cells.as_ref())
-                .map(|coord| [coord.x, coord.y])
+            crate::sim::movement::ground_pose::target_get_coords(
+                target,
+                &self.substrate.entities,
+                &self.substrate.voxel_anims,
+                &self.terrain_objects,
+                cells.as_ref(),
+            )
+            .map(|coord| [coord.x, coord.y])
         });
         push(
             &mut WorldHost {

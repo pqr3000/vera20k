@@ -169,6 +169,7 @@ fn retail_parachute_canopy_uses_each_attached_house_remap_in_gpu_pixels() {
         &gpu.queue,
         &batch,
         sim.entities(),
+        false,
         &assets,
         &palette,
         "tem",
@@ -207,7 +208,12 @@ fn retail_parachute_canopy_uses_each_attached_house_remap_in_gpu_pixels() {
 
     let anchors: Vec<_> = body_ids
         .iter()
-        .map(|&id| screen_position(sim.entities().get(id).unwrap()))
+        .map(|&id| {
+            screen_position(
+                sim.entities().get(id).unwrap(),
+                crate::render::locomotor_visual::HighTerrainLift::Native,
+            )
+        })
         .collect();
     let size = [512, 256];
     let view_camera = [

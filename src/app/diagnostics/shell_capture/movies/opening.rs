@@ -3,7 +3,7 @@
 //! actions after opening unlock; they do not claim those objectives were played.
 
 use super::*;
-use crate::app::input::{camera, hotkeys, keyboard};
+use crate::app::input::{camera, hotkeys};
 use crate::app::match_runtime::sim_host::SimWrite;
 use crate::app::match_runtime::sim_tick::ExactStepReceipt;
 use winit::event::{ElementState, MouseButton};
@@ -189,8 +189,8 @@ impl OpeningCapture {
         platform: &PlatformState,
         renderer: &RendererState,
         screen: &GameScreen,
-        match_state: &MatchState,
-        persistence: &PersistenceState,
+        match_state: &ShellMatchView<'_>,
+        settings: &RetailOptionsProfile,
     ) -> Result<bool> {
         if matches!(
             self.target,
@@ -201,8 +201,8 @@ impl OpeningCapture {
             };
             let radar = match_state
                 .match_presentation
-                .minimap
-                .as_ref()
+                .radar()
+                .minimap()
                 .context("restored radar")?;
             let actual = radar.saved_radar_events();
             // after_present may have just resumed the first gameplay frame
@@ -216,8 +216,8 @@ impl OpeningCapture {
             );
             let visible = match_state
                 .match_presentation
-                .radar_anim
-                .as_ref()
+                .radar()
+                .radar_anim()
                 .is_none_or(|radar| radar.is_minimap_visible());
             return Ok(
                 visible && (self.target == OpeningTarget::RadarAlert || self.restored.is_some())
@@ -233,16 +233,25 @@ impl OpeningCapture {
             return Ok(trace_outcome(match_state).is_some() || sim.session().tick() == tick);
         }
         let locked = sim.session().input_locked();
-        let view =
-            camera::saved_tactical_view(platform, renderer, screen, match_state, persistence);
+        let view = camera::saved_tactical_view(
+            platform,
+            renderer,
+            screen,
+            match_state.input,
+            match_state.match_presentation.sidebar_layout_spec(),
+            settings,
+        );
         Ok(self.saw_lock
             && match self.target {
                 OpeningTarget::Locked => locked,
                 OpeningTarget::CameraPan => mid_pan(&view),
-                OpeningTarget::Flash => sim
-                    .entities()
-                    .iter_sorted()
-                    .any(|(_, entity)| entity.is_active() && entity.flashing.flashed()),
+                OpeningTarget::Flash => sim.entities().iter_sorted().any(|(id, entity)| {
+                    entity.is_active()
+                        && sim
+                            .entities()
+                            .flashing(id)
+                            .is_some_and(|flashing| flashing.flashed())
+                }),
                 OpeningTarget::Arrows => sim.anims().any(|(_, anim)| anim.no_effects()),
                 OpeningTarget::Unlocked | OpeningTarget::RealtimeUnlocked => {
                     self.saw_unlock && !locked
@@ -268,34 +277,37 @@ impl OpeningCapture {
             })
     }
 
-    pub(super) fn after_present(&mut self, state: &mut AppState) -> Result<()> {
+    pub(super) fn after_present(&mut self, host: &mut dyn ShellCaptureHost) -> Result<()> {
         if self.initial_runtime.is_none() {
-            if self.target == OpeningTarget::RealtimeUnlocked {
-                ensure!(
-                    state.audio.sfx_player.is_some(),
-                    "realtime opening requires audio output"
-                );
+            {
+                let owners = host.owners();
+                if self.target == OpeningTarget::RealtimeUnlocked {
+                    ensure!(
+                        owners.audio.sfx_player.is_some(),
+                        "realtime opening requires audio output"
+                    );
+                }
+                self.initial_runtime = Some(if self.target == OpeningTarget::RealtimeUnlocked {
+                    installed_campaign_runtime_receipt(
+                        owners.platform,
+                        owners.renderer,
+                        owners.frontend.chrome.screen(),
+                        &owners.match_state,
+                        owners.settings,
+                    )?
+                } else {
+                    campaign_runtime_receipt(
+                        owners.platform,
+                        owners.renderer,
+                        owners.frontend.chrome.screen(),
+                        &owners.match_state,
+                        owners.settings,
+                    )?
+                });
             }
-            self.initial_runtime = Some(if self.target == OpeningTarget::RealtimeUnlocked {
-                installed_campaign_runtime_receipt(
-                    &state.platform,
-                    &state.renderer,
-                    &state.frontend.screen,
-                    &state.match_state,
-                    &state.persistence,
-                )?
-            } else {
-                campaign_runtime_receipt(
-                    &state.platform,
-                    &state.renderer,
-                    &state.frontend.screen,
-                    &state.match_state,
-                    &state.persistence,
-                )?
-            });
             if let OpeningTarget::TriggerTrace { .. } = self.target {
                 #[cfg(feature = "dev-overlays")]
-                state
+                host.owners_mut()
                     .match_state
                     .sim_runtime
                     .write_sim(SimWrite::Debug)
@@ -313,31 +325,20 @@ impl OpeningCapture {
                     | OpeningTarget::RadarRestored
                     | OpeningTarget::TriggerTrace { .. }
             ) {
-                crate::app::input::dispatch::handle_mouse_input(
-                    state,
-                    MouseButton::Left,
-                    ElementState::Pressed,
-                );
+                entry::handle_mouse_input(host, MouseButton::Left, ElementState::Pressed);
             }
         }
-        self.observe(
-            &state.platform,
-            &state.renderer,
-            &state.frontend,
-            &state.match_state,
-            &state.audio.sfx_player,
-            &state.persistence,
-        )?;
+        self.observe_host(host)?;
         if matches!(
             self.target,
             OpeningTarget::RadarAlert | OpeningTarget::RadarRestored
         ) {
-            self.capture_radar_load(state)?;
+            self.capture_radar_load(host)?;
             if self.saved_radar.is_some() {
                 return Ok(());
             }
         }
-        let locked = crate::app::input::campaign_input::is_locked(&state.match_state);
+        let locked = host.owners().match_state.is_input_locked();
         let probes = !matches!(
             self.target,
             OpeningTarget::RadarAlert
@@ -345,40 +346,51 @@ impl OpeningCapture {
                 | OpeningTarget::TriggerTrace { .. }
         );
         if probes && locked && self.lock_probe.is_none() {
-            self.lock_probe = Some(probe_arrow_edge(state, true)?);
-            self.locked_mouse_probe = Some(probe_locked_mouse_edges(state)?);
+            self.lock_probe = Some(probe_arrow_edge(host, true)?);
+            self.locked_mouse_probe = Some(probe_locked_mouse_edges(host)?);
         } else if probes && self.saw_unlock && !locked && self.unlock_probe.is_none() {
-            self.unlock_probe = Some(probe_arrow_edge(state, false)?);
-            self.unlocked_mouse_probe = Some(probe_unlocked_mouse_edges(state)?);
+            self.unlock_probe = Some(probe_arrow_edge(host, false)?);
+            self.unlocked_mouse_probe = Some(probe_unlocked_mouse_edges(host)?);
         }
         // Readback is submitted before this hook. Keep its receipt on the
         // exact state that was drawn, including the first unlocked frame.
-        if self.ready(
-            &state.platform,
-            &state.renderer,
-            &state.frontend.screen,
-            &state.match_state,
-            &state.persistence,
-        )? {
-            return Ok(());
+        {
+            let owners = host.owners();
+            if self.ready(
+                owners.platform,
+                owners.renderer,
+                owners.frontend.chrome.screen(),
+                &owners.match_state,
+                owners.settings,
+            )? {
+                return Ok(());
+            }
         }
         if self.target == OpeningTarget::RealtimeUnlocked {
             return Ok(());
         }
         if matches!(self.target, OpeningTarget::SovietNavy(_)) && self.saw_unlock && !locked {
-            self.issue_naval_orders(&mut state.match_state.sim_runtime)?;
+            self.issue_naval_orders(host.owners_mut().match_state.sim_runtime)?;
         }
         if matches!(
             self.target,
             OpeningTarget::SovietGroups(_) | OpeningTarget::SovietFortresses(_)
         ) && !locked
         {
+            let mut owners = host.owners_mut();
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                owners.frontend.chrome.shell_route(),
+                owners.frontend.chrome.screen(),
+            );
+            let frontend = owners.frontend.as_view();
             self.issue_campaign_encounter_orders(
-                &state.platform,
-                &state.renderer,
-                &state.frontend,
-                &mut state.match_state,
-                &state.persistence,
+                owners.platform,
+                owners.renderer,
+                &frontend,
+                &mut owners.match_state,
+                rules_source,
+                owners.shell_rules,
+                owners.settings,
             )?;
         }
         if let OpeningTarget::TriggerTrace {
@@ -386,7 +398,17 @@ impl OpeningCapture {
         } = self.target
             && !locked
         {
-            self.issue_trace_push_orders(&state.frontend, &mut state.match_state, cell)?;
+            let mut owners = host.owners_mut();
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                owners.frontend.chrome.shell_route(),
+                owners.frontend.chrome.screen(),
+            );
+            self.issue_trace_push_orders(
+                &mut owners.match_state,
+                rules_source,
+                owners.shell_rules,
+                cell,
+            )?;
         }
         if matches!(
             self.target,
@@ -395,109 +417,98 @@ impl OpeningCapture {
             && !locked
             && self.timer_action_replay.is_none()
         {
-            self.replay_timer_actions(&mut state.match_state.sim_runtime)?;
-            self.observe(
-                &state.platform,
-                &state.renderer,
-                &state.frontend,
-                &state.match_state,
-                &state.audio.sfx_player,
-                &state.persistence,
-            )?;
+            self.replay_timer_actions(host.owners_mut().match_state.sim_runtime)?;
+            self.observe_host(host)?;
         }
-        if self.target == OpeningTarget::RestoreUnlocked
+        let restore_mid_pan = self.target == OpeningTarget::RestoreUnlocked
             && self.restored.is_none()
-            && mid_pan(&camera::saved_tactical_view(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &state.match_state,
-                &state.persistence,
-            ))
-        {
-            state
+            && {
+                let owners = host.owners();
+                mid_pan(&camera::saved_tactical_view(
+                    owners.platform,
+                    owners.renderer,
+                    owners.frontend.chrome.screen(),
+                    owners.match_state.input,
+                    owners.match_state.match_presentation.sidebar_layout_spec(),
+                    owners.settings,
+                ))
+            };
+        if restore_mid_pan {
+            host.owners_mut()
                 .persistence
                 .isolate_capture_saves(&self.save_directory)
                 .context("create isolated campaign capture save directory")?;
-            let before = camera::saved_tactical_view(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &state.match_state,
-                &state.persistence,
-            );
-            let depth = state.match_state.input.cursor_visibility.level();
-            let saved_runtime = installed_campaign_runtime_receipt(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &state.match_state,
-                &state.persistence,
-            )?;
-            let path = crate::app::persistence::commands::save_game(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &mut state.match_state,
-                &state.persistence,
-                &state.audio,
-                &state.diag,
-                &state.process_assets,
-                "SOV01 opening pan",
-                None,
-            )
-            .context("save through ordinary production command")?;
+            let (before, depth, saved_runtime) = {
+                let owners = host.owners();
+                (
+                    camera::saved_tactical_view(
+                        owners.platform,
+                        owners.renderer,
+                        owners.frontend.chrome.screen(),
+                        owners.match_state.input,
+                        owners.match_state.match_presentation.sidebar_layout_spec(),
+                        owners.settings,
+                    ),
+                    owners.match_state.input.cursor_visibility().level(),
+                    installed_campaign_runtime_receipt(
+                        owners.platform,
+                        owners.renderer,
+                        owners.frontend.chrome.screen(),
+                        &owners.match_state,
+                        owners.settings,
+                    )?,
+                )
+            };
+            let path = entry::save_game(host, "SOV01 opening pan", None)
+                .context("save through ordinary production command")?;
             let saved_bytes = std::fs::read(&path).context("read saved capture bytes")?;
-            crate::app::persistence::commands::try_load_save_file(state, &path)
+            entry::try_load_save_file(host, &path)
                 .context("load through ordinary prepared-load/commit owners")?;
-            let after = camera::saved_tactical_view(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &state.match_state,
-                &state.persistence,
-            );
-            ensure!(
-                before == after,
-                "ordinary load changed the retained pan trajectory"
-            );
-            ensure!(
-                state.match_state.input.cursor_visibility.level() == depth,
-                "ordinary load changed outgoing cursor display depth"
-            );
-            let loaded_runtime = installed_campaign_runtime_receipt(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &state.match_state,
-                &state.persistence,
-            )?;
-            ensure!(
-                saved_runtime["tick"] == loaded_runtime["tick"]
-                    && saved_runtime["binary_frame"] == loaded_runtime["binary_frame"],
-                "ordinary load changed the saved simulation frame"
-            );
-            self.restored = Some(json!({
-                "path": path, "byte_length": saved_bytes.len(),
-                "sha256": crate::util::sha256::sha256_hex(&saved_bytes),
-                "view_before": before, "view_after": after,
-                "cursor_depth_before": depth,
-                "cursor_depth_after": state.match_state.input.cursor_visibility.level(),
-                "saved_runtime": saved_runtime, "loaded_runtime": loaded_runtime,
-                "rng_limit": "LoadScenario resets Scenario RNG; Main and MapGen are retained by their existing owners",
-                "format": "VERA snapshot; native SAV wire compatibility is not claimed",
-            }));
-            self.observe(
-                &state.platform,
-                &state.renderer,
-                &state.frontend,
-                &state.match_state,
-                &state.audio.sfx_player,
-                &state.persistence,
-            )?;
+            {
+                let owners = host.owners();
+                let after = camera::saved_tactical_view(
+                    owners.platform,
+                    owners.renderer,
+                    owners.frontend.chrome.screen(),
+                    owners.match_state.input,
+                    owners.match_state.match_presentation.sidebar_layout_spec(),
+                    owners.settings,
+                );
+                ensure!(
+                    before == after,
+                    "ordinary load changed the retained pan trajectory"
+                );
+                ensure!(
+                    owners.match_state.input.cursor_visibility().level() == depth,
+                    "ordinary load changed outgoing cursor display depth"
+                );
+                let loaded_runtime = installed_campaign_runtime_receipt(
+                    owners.platform,
+                    owners.renderer,
+                    owners.frontend.chrome.screen(),
+                    &owners.match_state,
+                    owners.settings,
+                )?;
+                ensure!(
+                    saved_runtime["tick"] == loaded_runtime["tick"]
+                        && saved_runtime["binary_frame"] == loaded_runtime["binary_frame"],
+                    "ordinary load changed the saved simulation frame"
+                );
+                self.restored = Some(json!({
+                    "path": path, "byte_length": saved_bytes.len(),
+                    "sha256": crate::util::sha256::sha256_hex(&saved_bytes),
+                    "view_before": before, "view_after": after,
+                    "cursor_depth_before": depth,
+                    "cursor_depth_after": owners.match_state.input.cursor_visibility().level(),
+                    "saved_runtime": saved_runtime, "loaded_runtime": loaded_runtime,
+                    "rng_limit": "LoadScenario resets Scenario RNG; Main and MapGen are retained by their existing owners",
+                    "format": "VERA snapshot; native SAV wire compatibility is not claimed",
+                }));
+            }
+            self.observe_host(host)?;
         }
         if self.target == OpeningTarget::LoadUnlockedWhileLocked {
-            self.drive_load_while_locked(state)?;
+            self.drive_load_while_locked(host)?;
         }
         let limit = self.target.step_limit();
         ensure!(
@@ -505,9 +516,8 @@ impl OpeningCapture {
             "campaign opening did not reach {:?} within {limit} production steps",
             self.target
         );
-        let receipt =
-            crate::app::match_runtime::sim_tick::advance_in_game_runtime_exact_step(state)
-                .context("advance exact ordinary campaign production frame")?;
+        let receipt = entry::advance_in_game_runtime_exact_step(host)
+            .context("advance exact ordinary campaign production frame")?;
         // A load installs another frame; the next step starts exactly there.
         let expected = self.loaded_frame.take().or_else(|| {
             self.steps
@@ -523,7 +533,8 @@ impl OpeningCapture {
         self.steps.push(receipt);
         #[cfg(feature = "dev-overlays")]
         if let OpeningTarget::TriggerTrace { .. } = self.target {
-            let sim = &mut state
+            let owners = host.owners_mut();
+            let sim = &mut owners
                 .match_state
                 .sim_runtime
                 .write_sim(SimWrite::Debug)
@@ -535,25 +546,43 @@ impl OpeningCapture {
             self.trigger_events
                 .extend(events.into_iter().map(|event| json!(event)));
         }
-        self.observe(
-            &state.platform,
-            &state.renderer,
-            &state.frontend,
-            &state.match_state,
-            &state.audio.sfx_player,
-            &state.persistence,
-        )?;
+        self.observe_host(host)?;
         Ok(())
     }
 
-    fn capture_radar_load(&mut self, state: &mut AppState) -> Result<()> {
+    fn observe_host(&mut self, host: &dyn ShellCaptureHost) -> Result<()> {
+        let owners = host.owners();
+        let rules = crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(
+                owners.frontend.chrome.shell_route(),
+                owners.frontend.chrome.screen(),
+            ),
+            owners.shell_rules,
+            owners.match_state.sim_runtime.rules(),
+        );
+        self.observe(
+            owners.platform,
+            owners.renderer,
+            &owners.frontend,
+            &owners.match_state,
+            rules,
+            &owners.audio.sfx_player,
+            owners.settings,
+            owners.config.high_terrain_building_lift(),
+        )
+    }
+
+    fn capture_radar_load(&mut self, host: &mut dyn ShellCaptureHost) -> Result<()> {
         if self.saved_radar.is_some() {
             return Ok(());
         }
-        let Some(minimap) = state.match_state.match_presentation.minimap.as_ref() else {
-            return Ok(());
+        let before = {
+            let owners = host.owners();
+            let Some(minimap) = owners.match_state.match_presentation.radar().minimap() else {
+                return Ok(());
+            };
+            minimap.saved_radar_events()
         };
-        let before = minimap.saved_radar_events();
         // SOV02's ordinary briefing: Action55 type5 at waypoint1=(80,58).
         // No radar request or gameplay order is injected by this capture.
         if !before.events.iter().any(|event| {
@@ -567,60 +596,66 @@ impl OpeningCapture {
         if self.target == OpeningTarget::RadarAlert {
             return Ok(());
         }
-        state
-            .persistence
-            .isolate_capture_saves(&self.save_directory)?;
-        let ring_before = state
-            .match_state
-            .match_presentation
-            .minimap
-            .as_mut()
-            .unwrap()
-            .cycle_radar_event(Instant::now());
-        ensure!(
-            ring_before.is_some(),
-            "authored alert did not enter the review ring"
-        );
-        let path = crate::app::persistence::commands::save_game(
-            &state.platform,
-            &state.renderer,
-            &state.frontend.screen,
-            &mut state.match_state,
-            &state.persistence,
-            &state.audio,
-            &state.diag,
-            &state.process_assets,
-            "SOV02 live radar alert",
-            None,
-        )?;
-        crate::app::persistence::commands::try_load_save_file(state, &path)?;
-        let minimap = state
-            .match_state
-            .match_presentation
-            .minimap
-            .as_mut()
-            .context("incoming saved radar")?;
-        let after = minimap.saved_radar_events();
-        ensure!(
-            before == after,
-            "ordinary load discarded saved radar alerts"
-        );
-        ensure!(
-            minimap.cycle_radar_event(Instant::now()).is_none(),
-            "load retained outgoing Spacebar history"
-        );
+        let ring_before = {
+            let owners = host.owners_mut();
+            owners
+                .persistence
+                .isolate_capture_saves(&self.save_directory)?;
+            let ring_before = owners
+                .match_state
+                .match_presentation
+                .radar_mut()
+                .minimap_mut()
+                .unwrap()
+                .cycle_radar_event(Instant::now());
+            ensure!(
+                ring_before.is_some(),
+                "authored alert did not enter the review ring"
+            );
+            ring_before
+        };
+        let path = entry::save_game(host, "SOV02 live radar alert", None)?;
+        entry::try_load_save_file(host, &path)?;
+        let after = {
+            let owners = host.owners_mut();
+            let minimap = owners
+                .match_state
+                .match_presentation
+                .radar_mut()
+                .minimap_mut()
+                .context("incoming saved radar")?;
+            let after = minimap.saved_radar_events();
+            ensure!(
+                before == after,
+                "ordinary load discarded saved radar alerts"
+            );
+            ensure!(
+                minimap.cycle_radar_event(Instant::now()).is_none(),
+                "load retained outgoing Spacebar history"
+            );
+            after
+        };
         // The ordinary post-load frame refreshes House-derived radar
         // availability. Freezing before it leaves the newly installed radar
         // housing offline, even though its live alert array loaded correctly.
-        let receipt =
-            crate::app::match_runtime::sim_tick::advance_in_game_runtime_exact_step(state)?;
+        let receipt = entry::advance_in_game_runtime_exact_step(host)?;
         let mut expected = crate::render::radar::ClientRadarEvents::from_saved(before.clone())?;
-        expected.advance_to_frame(
-            receipt.tick_after,
-            &crate::app::state::active_rules(&state.frontend, &state.match_state)
+        {
+            let owners = host.owners();
+            expected.advance_to_frame(
+                receipt.tick_after,
+                &crate::app::shell_rules::active_rules(
+                    crate::app::shell_rules::RulesSource::of(
+                        owners.frontend.chrome.shell_route(),
+                        owners.frontend.chrome.screen(),
+                    ),
+                    owners.shell_rules,
+                    owners.match_state.sim_runtime.rules(),
+                )
                 .context("restored radar rules")?
                 .radar_event_config,
-        );
+            );
+        }
         self.saved_radar = Some(expected.saved());
         self.steps.push(receipt);
         self.restored = Some(
@@ -663,113 +698,94 @@ impl OpeningCapture {
     /// replay the opening from the first save, then load the unlocked save the
     /// way the Esc menu's Load does (`apply_saved_game_outcome`: open B5, load,
     /// close the menu) while the replayed lock holds.
-    fn drive_load_while_locked(&mut self, state: &mut AppState) -> Result<()> {
-        use crate::app::persistence::commands::{save_game, try_load_save_file};
+    fn drive_load_while_locked(&mut self, host: &mut dyn ShellCaptureHost) -> Result<()> {
         use crate::ui::pause_menu::InGameMenuState;
         if self.load_while_locked.is_some() {
             self.steps_after_load += 1;
             return Ok(());
         }
-        let locked = crate::app::input::campaign_input::is_locked(&state.match_state);
+        let locked = host.owners().match_state.is_input_locked();
         let Some(pre_lock) = self.pre_lock_save.clone() else {
             ensure!(
                 !locked,
                 "ALL01 locked input before its first presented frame"
             );
-            state
+            host.owners_mut()
                 .persistence
                 .isolate_capture_saves(&self.save_directory)
                 .context("create isolated campaign capture save directory")?;
-            let path = save_game(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &mut state.match_state,
-                &state.persistence,
-                &state.audio,
-                &state.diag,
-                &state.process_assets,
-                "ALL01 before opening lock",
-                None,
-            )
-            .context("save before the opening lock")?;
+            let path = entry::save_game(host, "ALL01 before opening lock", None)
+                .context("save before the opening lock")?;
             self.pre_lock_save = Some(path);
             return Ok(());
         };
         let Some(unlocked) = self.unlocked_save.clone() else {
             if self.saw_unlock && !locked {
-                let path = save_game(
-                    &state.platform,
-                    &state.renderer,
-                    &state.frontend.screen,
-                    &mut state.match_state,
-                    &state.persistence,
-                    &state.audio,
-                    &state.diag,
-                    &state.process_assets,
-                    "ALL01 after opening unlock",
-                    None,
-                )
-                .context("save after the opening unlock")?;
+                let path = entry::save_game(host, "ALL01 after opening unlock", None)
+                    .context("save after the opening unlock")?;
                 self.unlocked_save = Some(path);
-                try_load_save_file(state, &pre_lock)
+                entry::try_load_save_file(host, &pre_lock)
                     .context("replay the opening from the pre-lock save")?;
-                self.loaded_frame = Some(installed_frame(&state.match_state.sim_runtime)?);
-                self.observe(
-                    &state.platform,
-                    &state.renderer,
-                    &state.frontend,
-                    &state.match_state,
-                    &state.audio.sfx_player,
-                    &state.persistence,
-                )?;
+                self.loaded_frame = Some(installed_frame(host.owners().match_state.sim_runtime)?);
+                self.observe_host(host)?;
             }
             return Ok(());
         };
-        let depth_before = state.match_state.input.cursor_visibility.level();
+        let depth_before = host.owners().match_state.input.cursor_visibility().level();
         if !locked || depth_before >= 0 {
             return Ok(());
         }
-        App::enter_in_game_menu_state(
-            &mut state.platform,
-            &state.renderer,
-            &mut state.frontend,
-            &mut state.match_state,
-            &state.process_assets,
-            &mut state.audio,
-            &mut state.persistence,
-            InGameMenuState::Menu,
-        );
-        try_load_save_file(state, &unlocked).context("load the unlocked save in the lock")?;
-        App::enter_in_game_menu_state(
-            &mut state.platform,
-            &state.renderer,
-            &mut state.frontend,
-            &mut state.match_state,
-            &state.process_assets,
-            &mut state.audio,
-            &mut state.persistence,
-            InGameMenuState::Closed,
-        );
-        self.loaded_frame = Some(installed_frame(&state.match_state.sim_runtime)?);
-        let locked_after = crate::app::input::campaign_input::is_locked(&state.match_state);
-        let depth_after = state.match_state.input.cursor_visibility.level();
-        let cursor_targets_after = crate::app::input::cursor::CursorTargets::read(
-            &state.platform,
-            &state.frontend,
-            &state.match_state,
-        );
-        let cursor_instances_after =
+        entry::enter_in_game_menu_state(host, InGameMenuState::Menu);
+        entry::try_load_save_file(host, &unlocked).context("load the unlocked save in the lock")?;
+        entry::enter_in_game_menu_state(host, InGameMenuState::Closed);
+        let (locked_after, depth_after, cursor_targets_after, software_cursor_active, rules_source) = {
+            let owners = host.owners();
+            self.loaded_frame = Some(installed_frame(owners.match_state.sim_runtime)?);
+            let locked_after = owners.match_state.is_input_locked();
+            let depth_after = owners.match_state.input.cursor_visibility().level();
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                owners.frontend.chrome.shell_route(),
+                owners.frontend.chrome.screen(),
+            );
+            let rules = crate::app::shell_rules::active_rules(
+                rules_source,
+                owners.shell_rules,
+                owners.match_state.sim_runtime.rules(),
+            );
+            let cursor_targets_after = owners.match_state.cursor_targets(owners.config, rules);
+            let software_cursor_active = owners.match_state.software_cursor_active(
+                owners.platform,
+                owners.renderer,
+                owners.shell_art,
+                &owners.frontend,
+                rules,
+                owners.settings,
+            );
+            (
+                locked_after,
+                depth_after,
+                cursor_targets_after,
+                software_cursor_active,
+                rules_source,
+            )
+        };
+        let cursor_instances_after = {
+            let mut owners = host.owners_mut();
             crate::app::presentation::ui_overlays::build_software_cursor_instances(
-                &state.platform,
-                &state.renderer,
-                &state.frontend,
-                &mut state.match_state,
-                &state.persistence,
+                owners.platform,
+                owners.config,
+                owners.renderer,
+                software_cursor_active,
+                owners.frontend.chrome.screen(),
+                &mut owners.match_state.presentation_mut(),
+                rules_source,
+                owners.shell_rules,
+                owners.settings,
                 &cursor_targets_after,
             )
             .0
-            .len();
+            .len()
+        };
         ensure!(
             !locked_after && depth_after == 0 && cursor_instances_after == 1,
             "the unlocked save loaded in the lock left the pointer hidden \
@@ -778,16 +794,9 @@ impl OpeningCapture {
         self.load_while_locked = Some(json!({
             "depth_before": depth_before, "locked_after": locked_after,
             "depth_after": depth_after, "cursor_instances_after": cursor_instances_after,
-            "right_drag_pans_after": probe_right_drag_pans(state),
+            "right_drag_pans_after": probe_right_drag_pans(host),
         }));
-        self.observe(
-            &state.platform,
-            &state.renderer,
-            &state.frontend,
-            &state.match_state,
-            &state.audio.sfx_player,
-            &state.persistence,
-        )?;
+        self.observe_host(host)?;
         Ok(())
     }
 
@@ -795,18 +804,22 @@ impl OpeningCapture {
         &mut self,
         platform: &PlatformState,
         renderer: &RendererState,
-        frontend: &FrontendState,
-        match_state: &MatchState,
+        frontend: &ShellFrontendView<'_>,
+        match_state: &ShellMatchView<'_>,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
         sfx_player: &Option<SfxPlayer>,
-        persistence: &PersistenceState,
+        settings: &RetailOptionsProfile,
+        high_terrain: crate::render::locomotor_visual::HighTerrainLift,
     ) -> Result<()> {
         let facts = opening_observation(
             platform,
             renderer,
             frontend,
             match_state,
+            rules,
             sfx_player,
-            persistence,
+            settings,
+            high_terrain,
         )?;
         if self.target == OpeningTarget::RealtimeUnlocked {
             ensure!(
@@ -984,16 +997,25 @@ impl OpeningCapture {
         &mut self,
         platform: &PlatformState,
         renderer: &RendererState,
-        frontend: &FrontendState,
-        match_state: &mut MatchState,
-        persistence: &PersistenceState,
+        frontend: &ShellFrontendView<'_>,
+        match_state: &mut ShellMatchMut<'_>,
+        rules_source: crate::app::shell_rules::RulesSource,
+        shell_rules: &crate::app::shell_rules::ShellRules,
+        settings: &RetailOptionsProfile,
     ) -> Result<()> {
         use crate::sim::combat::TargetKind;
         use crate::sim::command::Command;
         if self.group_orders.is_some() {
             return Ok(());
         }
-        let (tick, owner, ids) = armed_player_units(frontend, match_state)?;
+        let (tick, owner, ids) = armed_player_units(
+            &match_state.as_view(),
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+        )?;
         if tick < 300 || ids.is_empty() {
             return Ok(());
         }
@@ -1005,12 +1027,14 @@ impl OpeningCapture {
         if let Some(group) = group {
             ensure!(
                 crate::app::input::commands::try_schedule_command(
-                    match_state,
+                    match_state.sim_runtime,
+                    match_state.match_diagnostics,
+                    match_state.live_network,
                     &owner,
                     Command::AssignControlGroup {
                         group,
                         entity_ids: ids.clone()
-                    }
+                    },
                 )
                 .is_some(),
                 "group input rejected"
@@ -1019,13 +1043,15 @@ impl OpeningCapture {
         for &entity_id in &ids {
             ensure!(
                 crate::app::input::commands::try_schedule_command(
-                    match_state,
+                    match_state.sim_runtime,
+                    match_state.match_diagnostics,
+                    match_state.live_network,
                     &owner,
                     Command::AttackMove {
                         entity_id,
                         target: None,
                         destination: Some(TargetKind::Cell(target.0, target.1))
-                    }
+                    },
                 )
                 .is_some(),
                 "attack-move input rejected"
@@ -1034,12 +1060,14 @@ impl OpeningCapture {
         self.group_orders = Some(json!({"tick": tick, "owner": owner, "ids": ids,
             "requested_native_group": group, "attack_move_cell": target}));
         if group.is_some() {
+            let (input, world) = match_state.camera_mut();
             camera::center_camera_on_cell(
                 platform,
                 renderer,
-                &frontend.screen,
-                match_state,
-                persistence,
+                frontend.chrome.screen(),
+                input,
+                world,
+                settings,
                 target.0,
                 target.1,
             );
@@ -1052,14 +1080,22 @@ impl OpeningCapture {
     /// minute so new and idle units follow. Player input only.
     fn issue_trace_push_orders(
         &mut self,
-        frontend: &FrontendState,
-        match_state: &mut MatchState,
+        match_state: &mut ShellMatchMut<'_>,
+        rules_source: crate::app::shell_rules::RulesSource,
+        shell_rules: &crate::app::shell_rules::ShellRules,
         cell: (u16, u16),
     ) -> Result<()> {
         use crate::sim::combat::TargetKind;
         use crate::sim::command::Command;
         const PERIOD_TICKS: u64 = 900;
-        let (tick, owner, ids) = armed_player_units(frontend, match_state)?;
+        let (tick, owner, ids) = armed_player_units(
+            &match_state.as_view(),
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+        )?;
         if ids.is_empty()
             || self
                 .push_orders
@@ -1071,13 +1107,15 @@ impl OpeningCapture {
         for &entity_id in &ids {
             ensure!(
                 crate::app::input::commands::try_schedule_command(
-                    match_state,
+                    match_state.sim_runtime,
+                    match_state.match_diagnostics,
+                    match_state.live_network,
                     &owner,
                     Command::AttackMove {
                         entity_id,
                         target: None,
                         destination: Some(TargetKind::Cell(cell.0, cell.1)),
-                    }
+                    },
                 )
                 .is_some(),
                 "push attack-move input rejected"
@@ -1091,20 +1129,16 @@ impl OpeningCapture {
         &self,
         platform: &PlatformState,
         renderer: &RendererState,
-        frontend: &FrontendState,
-        match_state: &MatchState,
+        frontend: &ShellFrontendView<'_>,
+        match_state: &ShellMatchView<'_>,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
         process_assets: &ProcessAssets,
         sfx_player: &Option<SfxPlayer>,
-        persistence: &PersistenceState,
+        settings: &RetailOptionsProfile,
+        high_terrain: crate::render::locomotor_visual::HighTerrainLift,
     ) -> Result<Value> {
         ensure!(
-            self.ready(
-                platform,
-                renderer,
-                &frontend.screen,
-                match_state,
-                persistence
-            )?,
+            self.ready(platform, renderer, frontend.chrome.screen(), match_state, settings)?,
             "opening readback missed its selected checkpoint"
         );
         Ok(json!({
@@ -1117,9 +1151,9 @@ impl OpeningCapture {
             "locked_arrow_probe": self.lock_probe, "unlocked_arrow_probe": self.unlock_probe,
             "locked_mouse_probe": self.locked_mouse_probe,
             "unlocked_mouse_probe": self.unlocked_mouse_probe,
-            "save_restore": self.restored, "current": opening_observation(platform, renderer, frontend, match_state, sfx_player, persistence)?,
+            "save_restore": self.restored, "current": opening_observation(platform, renderer, frontend, match_state, rules, sfx_player, settings, high_terrain)?,
             "retained_radar": self.saved_radar,
-            "radar_display": match_state.match_presentation.radar_anim.as_ref()
+            "radar_display": match_state.match_presentation.radar().radar_anim()
                 .map(|radar| json!({"phase": format!("{:?}", radar.phase()),
                     "minimap_visible": radar.is_minimap_visible()})),
             "pre_lock_save": self.pre_lock_save, "unlocked_save": self.unlocked_save,
@@ -1131,7 +1165,7 @@ impl OpeningCapture {
             "push_orders": self.push_orders,
             "outcome": trace_outcome(match_state),
             "houses": if matches!(self.target, OpeningTarget::TriggerTrace { .. }) {
-                Some(trace_houses(&match_state.sim_runtime)?)
+                Some(trace_houses(match_state.sim_runtime)?)
             } else { None },
             "encounter_entities": if matches!(self.target, OpeningTarget::SovietTick(_) | OpeningTarget::SovietNavy(_) | OpeningTarget::SovietGroups(_) | OpeningTarget::SovietFortresses(_)) {
                 let sim = &match_state.sim_runtime.runtime().context("encounter runtime")?.simulation;
@@ -1143,11 +1177,11 @@ impl OpeningCapture {
                     "health": entity.health.current(), "mission": format!("{:?}", entity.mission),
                     "group": entity.object_group(),
                     "target": format!("{:?}", entity.attack_target),
-                    "spawn_manager": entity.spawn_manager,
+                    "spawn_manager": entity.spawn_manager(),
                 })).collect::<Vec<_>>())
             } else { None },
             "aircraft_raster": if matches!(self.target, OpeningTarget::AlliedTick(_)) {
-                Some(aircraft::observe(platform, renderer, frontend, match_state, process_assets, persistence, &self.save_directory)?)
+                Some(aircraft::observe(platform, renderer, frontend, match_state, rules, process_assets, settings, &self.save_directory)?)
             } else { None },
             "clock_domain": if self.target == OpeningTarget::RealtimeUnlocked {
                 "ordinary wall-clock frame pacing and audio service"
@@ -1175,17 +1209,19 @@ fn mid_pan(view: &crate::sim::snapshot::SavedTacticalView) -> bool {
 fn opening_observation(
     platform: &PlatformState,
     renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &MatchState,
+    frontend: &ShellFrontendView<'_>,
+    match_state: &ShellMatchView<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     sfx_player: &Option<SfxPlayer>,
-    persistence: &PersistenceState,
+    settings: &RetailOptionsProfile,
+    high_terrain: crate::render::locomotor_visual::HighTerrainLift,
 ) -> Result<Value> {
     let sim = &match_state
         .sim_runtime
         .runtime()
         .context("opening observation has no runtime")?
         .simulation;
-    let viewer = crate::app::input::commands::preferred_local_owner_name(match_state)
+    let viewer = crate::app::input::commands::preferred_local_owner_name(match_state.sim_runtime)
         .and_then(|name| sim.interner().get(&name));
     // Read the same CellClass shroud owner as world drawing. Diagnostic misses
     // retain a separate Dummy, so observing a capture never changes the sim.
@@ -1213,7 +1249,7 @@ fn opening_observation(
                 "id": entity.stable_id(), "type": name,
                 "cell": [entity.position.rx(), entity.position.ry()],
                 "world_z": entity.position.exact_z_leptons(),
-                "anchor": crate::render::locomotor_visual::screen_position(entity),
+                "anchor": crate::render::locomotor_visual::screen_position(entity, high_terrain),
                 "voxel": entity.is_voxel(),
                 "display_layer": sim.display_layers().layer_of(entity.stable_id()).map(|layer| layer.index()),
                 "crashing": entity.crash.is_crashing(),
@@ -1228,7 +1264,10 @@ fn opening_observation(
                 "owner": sim.interner().resolve(entity.owner()),
                 "cell": [entity.position.rx(), entity.position.ry()],
                 "health": entity.health.current(),
-                "estimated_health": entity.estimated_health.get(),
+                "estimated_health": sim
+                    .entities()
+                    .estimated_health(entity.stable_id())
+                    .map_or(0, |h| h.get()),
                 "sampled_power_health": entity.building_power_health_sample(),
                 "damaged_mode": entity.building_art.damage_state_active(),
                 "damage_smoke_system": entity.seldom.damage_smoke_system_id,
@@ -1247,7 +1286,11 @@ fn opening_observation(
                 })),
             }));
         }
-        if entity.flashing.flashed() {
+        if sim
+            .entities()
+            .flashing(entity.stable_id())
+            .is_some_and(|flashing| flashing.flashed())
+        {
             let cell = (entity.position.rx(), entity.position.ry());
             flashing.push(json!({"id": entity.stable_id(), "type": name,
                 "cell": cell, "cell_shrouded": cell_shrouded(cell)}));
@@ -1284,7 +1327,7 @@ fn opening_observation(
             })
         })
         .collect::<Vec<_>>();
-    let messages = match_state.match_presentation.message_list.messages().iter()
+    let messages = match_state.messages.list().messages().iter()
         .map(|message| json!({"text": message.text, "rgb": message.rgb, "deadline_ms": message.deadline_ms}))
         .collect::<Vec<_>>();
     Ok(json!({
@@ -1292,13 +1335,20 @@ fn opening_observation(
         "input_locked": sim.session().input_locked(),
         "scenario_timer": sim.session().scenario_timer_view().map(|(remaining, caption)|
             json!({"remaining": remaining, "caption": caption})),
-        "cursor_depth": match_state.input.cursor_visibility.level(),
-        "camera": camera::saved_tactical_view(platform, renderer, &frontend.screen, match_state, persistence),
-        "camera_origin": [match_state.input.camera_x, match_state.input.camera_y],
+        "cursor_depth": match_state.input.cursor_visibility().level(),
+        "camera": camera::saved_tactical_view(
+            platform,
+            renderer,
+            frontend.chrome.screen(),
+            match_state.input,
+            match_state.match_presentation.sidebar_layout_spec(),
+            settings,
+        ),
+        "camera_origin": [match_state.input.camera_x(), match_state.input.camera_y()],
         "fog_viewer": viewer.map(|viewer| sim.interner().resolve(viewer)),
         "active_types": active_types, "flashing": flashing, "no_effects_anims": markers,
         "building_receivers": building_receivers, "aircraft": aircraft,
-        "super_timers": crate::app::state::active_rules(frontend, match_state).map(|rules|
+        "super_timers": rules.map(|rules|
             crate::sim::superweapon::super_timer_views(sim, rules).into_iter().map(|view|
                 json!({"owner": sim.interner().resolve(view.owner()),
                     "type": sim.interner().resolve(view.sw_type()),
@@ -1315,39 +1365,40 @@ fn opening_observation(
 
 /// Use the same literal-key entry point as a window event. A changed user
 /// binding is reported rather than invoking its unrelated gameplay command.
-fn probe_arrow_edge(state: &mut AppState, locked: bool) -> Result<Value> {
+fn probe_arrow_edge(host: &mut dyn ShellCaptureHost, locked: bool) -> Result<Value> {
     let key = Key::Named(NamedKey::ArrowRight);
-    let resolution = state.match_state.input.hotkey_bindings.resolve_event(
-        &key,
-        KeyLocation::Standard,
-        state.match_state.input.hotkey_modifiers,
-    );
+    let resolution = {
+        let owners = host.owners();
+        owners.match_state.input.hotkey_bindings().resolve_event(
+            &key,
+            KeyLocation::Standard,
+            owners.match_state.input.hotkey_modifiers(),
+        )
+    };
     let Some(scroll_key) = hotkeys::fallback_scroll_key(resolution) else {
         return Ok(json!({"locked": locked, "custom_binding": true}));
     };
     for edge_state in [ElementState::Pressed, ElementState::Released] {
-        keyboard::in_game_key_edge(
-            state,
-            keyboard::InGameKeyEdge {
-                physical: KeyCode::ArrowRight,
-                logical: &key,
-                unmodified: &key,
-                location: KeyLocation::Standard,
-                state: edge_state,
-                repeat: false,
-                text: None,
-            },
+        entry::in_game_key_edge(
+            host,
+            KeyCode::ArrowRight,
+            &key,
+            &key,
+            KeyLocation::Standard,
+            edge_state,
+            false,
+            None,
             false,
         );
         if edge_state.is_pressed() {
             ensure!(
-                state.match_state.input.keys_held.contains(&scroll_key) == !locked,
+                host.owners().match_state.input.is_key_held(scroll_key) == !locked,
                 "ordinary arrow press admission differs from the Scenario lock"
             );
         }
     }
     ensure!(
-        !state.match_state.input.keys_held.contains(&scroll_key),
+        !host.owners().match_state.input.is_key_held(scroll_key),
         "ordinary arrow release retained its scroll latch"
     );
     Ok(json!({"locked": locked, "press_admitted": !locked,
@@ -1357,37 +1408,45 @@ fn probe_arrow_edge(state: &mut AppState, locked: bool) -> Result<Value> {
 /// Ordinary pointer edges remain physical input even when6930A0 refuses the
 /// tactical message. The native per-frame consumer692F30 reads live buttons
 /// through54F5C0->53EC90; fast_scroll.json update_cases pins its priority.
-fn probe_locked_mouse_edges(state: &mut AppState) -> Result<Value> {
-    use crate::app::input::dispatch::handle_mouse_input;
+fn probe_locked_mouse_edges(host: &mut dyn ShellCaptureHost) -> Result<Value> {
+    {
+        let owners = host.owners();
+        ensure!(
+            owners.match_state.input.tactical_mouse().left_held(),
+            "authored lock discarded the pre-lock physical left press"
+        );
+        ensure!(
+            !owners.match_state.input.tactical_mouse().is_captured()
+                && !owners.match_state.input.selection_state().is_band_box_active(),
+            "authored lock retained the pre-lock tactical gesture"
+        );
+    }
+    entry::handle_mouse_input(host, MouseButton::Left, ElementState::Released);
     ensure!(
-        state.match_state.input.tactical_mouse.left_held(),
-        "authored lock discarded the pre-lock physical left press"
-    );
-    ensure!(
-        !state.match_state.input.tactical_mouse.captured
-            && !state.match_state.input.selection_state.is_band_box_active(),
-        "authored lock retained the pre-lock tactical gesture"
-    );
-    handle_mouse_input(state, MouseButton::Left, ElementState::Released);
-    ensure!(
-        !state.match_state.input.tactical_mouse.left_held(),
+        !host.owners().match_state.input.tactical_mouse().left_held(),
         "physical left release during the input lock was discarded"
     );
-    handle_mouse_input(state, MouseButton::Left, ElementState::Pressed);
+    entry::handle_mouse_input(host, MouseButton::Left, ElementState::Pressed);
+    {
+        let owners = host.owners();
+        ensure!(
+            owners.match_state.input.tactical_mouse().left_held()
+                && !owners.match_state.input.tactical_mouse().is_captured(),
+            "locked left press must update physical state without taking capture"
+        );
+    }
+    entry::handle_mouse_input(host, MouseButton::Right, ElementState::Pressed);
+    {
+        let owners = host.owners();
+        ensure!(
+            owners.match_state.input.tactical_mouse().right_held()
+                && !owners.match_state.input.tactical_mouse().is_captured(),
+            "locked right press must update physical state without taking capture"
+        );
+    }
+    entry::handle_mouse_input(host, MouseButton::Right, ElementState::Released);
     ensure!(
-        state.match_state.input.tactical_mouse.left_held()
-            && !state.match_state.input.tactical_mouse.captured,
-        "locked left press must update physical state without taking capture"
-    );
-    handle_mouse_input(state, MouseButton::Right, ElementState::Pressed);
-    ensure!(
-        state.match_state.input.tactical_mouse.right_held()
-            && !state.match_state.input.tactical_mouse.captured,
-        "locked right press must update physical state without taking capture"
-    );
-    handle_mouse_input(state, MouseButton::Right, ElementState::Released);
-    ensure!(
-        !state.match_state.input.tactical_mouse.right_held(),
+        !host.owners().match_state.input.tactical_mouse().right_held(),
         "physical right release during the input lock was discarded"
     );
     Ok(
@@ -1399,88 +1458,144 @@ fn probe_locked_mouse_edges(state: &mut AppState) -> Result<Value> {
 
 /// Whether an ordinary right drag over the battlefield requests a pan, that
 /// is, whether the mouse reaches the tactical view.
-fn probe_right_drag_pans(state: &mut AppState) -> bool {
-    use crate::app::input::dispatch::{handle_cursor_moved_in_game, handle_mouse_input};
-    let cursor = (
-        state.match_state.input.cursor_x,
-        state.match_state.input.cursor_y,
-    );
-    state.match_state.input.cursor_x = 200.0;
-    state.match_state.input.cursor_y = 200.0;
-    handle_cursor_moved_in_game(state);
-    handle_mouse_input(state, MouseButton::Right, ElementState::Pressed);
-    state.match_state.input.cursor_x = 280.0;
-    handle_cursor_moved_in_game(state);
-    let pan = camera::poll_mouse_scroll(
-        &state.platform,
-        &state.renderer,
-        &state.frontend,
-        &mut state.match_state,
-        &state.persistence,
-    );
-    handle_mouse_input(state, MouseButton::Right, ElementState::Released);
-    (
-        state.match_state.input.cursor_x,
-        state.match_state.input.cursor_y,
-    ) = cursor;
-    handle_cursor_moved_in_game(state);
+fn probe_right_drag_pans(host: &mut dyn ShellCaptureHost) -> bool {
+    let cursor = {
+        let owners = host.owners_mut();
+        let cursor = (
+            owners.match_state.input.cursor_x(),
+            owners.match_state.input.cursor_y(),
+        );
+        owners.match_state.input.set_cursor_position(200.0, 200.0);
+        cursor
+    };
+    entry::handle_cursor_moved_in_game(host);
+    entry::handle_mouse_input(host, MouseButton::Right, ElementState::Pressed);
+    {
+        let owners = host.owners_mut();
+        let y = owners.match_state.input.cursor_y();
+        owners.match_state.input.set_cursor_position(280.0, y);
+    }
+    entry::handle_cursor_moved_in_game(host);
+    let pan = {
+        let mut owners = host.owners_mut();
+        let rules_source = crate::app::shell_rules::RulesSource::of(
+            owners.frontend.chrome.shell_route(),
+            owners.frontend.chrome.screen(),
+        );
+        let screen = owners.frontend.chrome.screen();
+        let (input, world) = owners.match_state.camera_mut();
+        camera::poll_mouse_scroll(
+            owners.platform,
+            owners.renderer,
+            screen,
+            input,
+            world,
+            rules_source,
+            owners.shell_rules,
+            owners.settings,
+        )
+    };
+    entry::handle_mouse_input(host, MouseButton::Right, ElementState::Released);
+    host.owners_mut()
+        .match_state
+        .input
+        .set_cursor_position(cursor.0, cursor.1);
+    entry::handle_cursor_moved_in_game(host);
     pan != (0.0, 0.0)
 }
 
-fn probe_unlocked_mouse_edges(state: &mut AppState) -> Result<Value> {
-    use crate::app::input::dispatch::{handle_cursor_moved_in_game, handle_mouse_input};
-    ensure!(
-        state.match_state.input.tactical_mouse.left_held(),
-        "physical left press did not survive until authored unlock"
-    );
-    let cursor = (
-        state.match_state.input.cursor_x,
-        state.match_state.input.cursor_y,
-    );
-    state.match_state.input.cursor_x = 200.0;
-    state.match_state.input.cursor_y = 200.0;
-    handle_cursor_moved_in_game(state);
-    handle_mouse_input(state, MouseButton::Right, ElementState::Pressed);
-    state.match_state.input.cursor_x = 240.0;
-    handle_cursor_moved_in_game(state);
-    ensure!(
+fn probe_unlocked_mouse_edges(host: &mut dyn ShellCaptureHost) -> Result<Value> {
+    let cursor = {
+        let owners = host.owners_mut();
+        ensure!(
+            owners.match_state.input.tactical_mouse().left_held(),
+            "physical left press did not survive until authored unlock"
+        );
+        let cursor = (
+            owners.match_state.input.cursor_x(),
+            owners.match_state.input.cursor_y(),
+        );
+        owners.match_state.input.set_cursor_position(200.0, 200.0);
+        cursor
+    };
+    entry::handle_cursor_moved_in_game(host);
+    entry::handle_mouse_input(host, MouseButton::Right, ElementState::Pressed);
+    {
+        let owners = host.owners_mut();
+        let y = owners.match_state.input.cursor_y();
+        owners.match_state.input.set_cursor_position(240.0, y);
+    }
+    entry::handle_cursor_moved_in_game(host);
+    let pan_while_left = {
+        let mut owners = host.owners_mut();
+        let rules_source = crate::app::shell_rules::RulesSource::of(
+            owners.frontend.chrome.shell_route(),
+            owners.frontend.chrome.screen(),
+        );
+        let screen = owners.frontend.chrome.screen();
+        let (input, world) = owners.match_state.camera_mut();
         camera::poll_mouse_scroll(
-            &state.platform,
-            &state.renderer,
-            &state.frontend,
-            &mut state.match_state,
-            &state.persistence
-        ) == (0.0, 0.0),
+            owners.platform,
+            owners.renderer,
+            screen,
+            input,
+            world,
+            rules_source,
+            owners.shell_rules,
+            owners.settings,
+        )
+    };
+    ensure!(
+        pan_while_left == (0.0, 0.0),
         "right drag panned despite the left button held across unlock"
     );
-    handle_mouse_input(state, MouseButton::Right, ElementState::Released);
-    handle_mouse_input(state, MouseButton::Left, ElementState::Released);
-    handle_mouse_input(state, MouseButton::Right, ElementState::Pressed);
-    state.match_state.input.cursor_x = 280.0;
-    handle_cursor_moved_in_game(state);
-    let pan = camera::poll_mouse_scroll(
-        &state.platform,
-        &state.renderer,
-        &state.frontend,
-        &mut state.match_state,
-        &state.persistence,
-    );
+    entry::handle_mouse_input(host, MouseButton::Right, ElementState::Released);
+    entry::handle_mouse_input(host, MouseButton::Left, ElementState::Released);
+    entry::handle_mouse_input(host, MouseButton::Right, ElementState::Pressed);
+    {
+        let owners = host.owners_mut();
+        let y = owners.match_state.input.cursor_y();
+        owners.match_state.input.set_cursor_position(280.0, y);
+    }
+    entry::handle_cursor_moved_in_game(host);
+    let pan = {
+        let mut owners = host.owners_mut();
+        let rules_source = crate::app::shell_rules::RulesSource::of(
+            owners.frontend.chrome.shell_route(),
+            owners.frontend.chrome.screen(),
+        );
+        let screen = owners.frontend.chrome.screen();
+        let (input, world) = owners.match_state.camera_mut();
+        camera::poll_mouse_scroll(
+            owners.platform,
+            owners.renderer,
+            screen,
+            input,
+            world,
+            rules_source,
+            owners.shell_rules,
+            owners.settings,
+        )
+    };
     ensure!(
         pan.0 != 0.0 || pan.1 != 0.0,
         "ordinary right drag remained blocked after physical releases"
     );
-    handle_mouse_input(state, MouseButton::Right, ElementState::Released);
-    ensure!(
-        !state.match_state.input.tactical_mouse.captured
-            && !state.match_state.input.tactical_mouse.left_held()
-            && !state.match_state.input.tactical_mouse.right_held(),
-        "pointer regression probe retained a physical button or capture"
-    );
-    (
-        state.match_state.input.cursor_x,
-        state.match_state.input.cursor_y,
-    ) = cursor;
-    handle_cursor_moved_in_game(state);
+    entry::handle_mouse_input(host, MouseButton::Right, ElementState::Released);
+    {
+        let owners = host.owners_mut();
+        ensure!(
+            !owners.match_state.input.tactical_mouse().is_captured()
+                && !owners.match_state.input.tactical_mouse().left_held()
+                && !owners.match_state.input.tactical_mouse().right_held(),
+            "pointer regression probe retained a physical button or capture"
+        );
+        owners
+            .match_state
+            .input
+            .set_cursor_position(cursor.0, cursor.1);
+    }
+    entry::handle_cursor_moved_in_game(host);
     Ok(json!({"held_left_blocks_right_pan": true,
         "released_buttons_admit_right_pan": true, "capture_released": true,
         "camera_request_committed": false}))
@@ -1489,8 +1604,8 @@ fn probe_unlocked_mouse_edges(state: &mut AppState) -> Result<Value> {
 /// The current tick, the player's House name and the armed, active, on-map
 /// units a player would send: no buildings, harvesters or unarmed units.
 fn armed_player_units(
-    frontend: &FrontendState,
-    match_state: &MatchState,
+    match_state: &ShellMatchView<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
 ) -> Result<(u64, String, Vec<u64>)> {
     let sim = &match_state
         .sim_runtime
@@ -1498,7 +1613,7 @@ fn armed_player_units(
         .context("campaign runtime")?
         .simulation;
     let viewer = sim.session().current_house().context("campaign player")?;
-    let rules = crate::app::state::active_rules(frontend, match_state).context("campaign rules")?;
+    let rules = rules.context("campaign rules")?;
     let ids = sim
         .entities()
         .iter_sorted()
@@ -1527,9 +1642,9 @@ fn armed_player_units(
 }
 
 /// The local House's campaign outcome, once Flag_To_Win or Flag_To_Lose set it.
-fn trace_outcome(match_state: &MatchState) -> Option<&'static str> {
+fn trace_outcome(match_state: &ShellMatchView<'_>) -> Option<&'static str> {
     let sim = &match_state.sim_runtime.runtime()?.simulation;
-    let owner = crate::app::input::commands::preferred_local_owner_name(match_state)
+    let owner = crate::app::input::commands::preferred_local_owner_name(match_state.sim_runtime)
         .and_then(|name| sim.interner().get(&name))?;
     let house = sim.houses().get(&owner)?;
     if house.has_won() {

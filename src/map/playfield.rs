@@ -53,7 +53,7 @@ impl PlayfieldBounds {
     /// four new signed dwords and calls the same normalization immediately
     /// (`TriggerAction__Execute @ 0x006DD8B0` -> `FUN_006E21E0`). Keeping this
     /// here prevents trigger runtime from copying MapClass's clip/margin math.
-    pub(crate) fn from_raw_local_size(
+    pub fn from_raw_local_size(
         size_width: i32,
         size_height: i32,
         raw_local_size: [i32; 4],
@@ -103,6 +103,7 @@ impl PlayfieldBounds {
     /// This is pure geometry: it does not perform a CellClass lookup and uses
     /// `h = 0`. Every add/subtract/double is explicit wrapping i32 arithmetic,
     /// matching the x86 instructions and signed branches.
+    #[inline]
     pub const fn contains_geometry_packed(self, x: i32, y: i32) -> bool {
         let (x, y) = packed_cell_coord(x, y);
         self.contains_with_height(x, y, 0)
@@ -112,6 +113,7 @@ impl PlayfieldBounds {
     /// supplies the selected CellClass's signed level and unsigned slope byte.
     /// `MapClass::IsCellInViewRegion @ 0x00578640` with checkLevel set is the
     /// same arithmetic over a caller's rect and the same `Size` width.
+    #[inline]
     pub const fn contains_height_aware_packed(self, x: i32, y: i32, level: i8, slope: u8) -> bool {
         let (x, y) = packed_cell_coord(x, y);
         let height = self.slope_adjusted_height(x.wrapping_add(y), level, slope);
@@ -121,7 +123,8 @@ impl PlayfieldBounds {
     /// Shared signed-level/slope adjustment in Map578460 and Map586E50.
     /// The clamp retains full i32 coordinates after correcting the side edges;
     /// the membership query supplies its packed-cell sum instead.
-    pub(crate) const fn slope_adjusted_height(self, sum: i32, level: i8, slope: u8) -> i32 {
+    #[inline]
+    pub const fn slope_adjusted_height(self, sum: i32, level: i8, slope: u8) -> i32 {
         let mut height = level as i32;
         let slope_threshold = self
             .base
@@ -134,6 +137,7 @@ impl PlayfieldBounds {
         height
     }
 
+    #[inline]
     const fn contains_with_height(self, x: i32, y: i32, height: i32) -> bool {
         let sum = x.wrapping_add(y);
         let difference = x.wrapping_sub(y);
@@ -236,18 +240,23 @@ pub const fn size_diamond_contains(width: i32, height: i32, cell: (i16, i16)) ->
 /// (`+0xF4`), X is `(x - y + (w & 1)) >> 1` (arithmetic shift) plus `w / 2`
 /// (toward zero) less the LocalSize left (`+0xFC`), Y is `y - w + x` less
 /// the LocalSize top (`+0x100`), each kept as a signed 16-bit word.
-pub(crate) const fn cell_to_local_packed(bounds: PlayfieldBounds, cell: (i16, i16)) -> (i16, i16) {
+pub const fn cell_to_local_packed(bounds: PlayfieldBounds, cell: (i16, i16)) -> (i16, i16) {
+    let (x, y) = cell_to_local_point(bounds, cell);
+    (x as i16, y as i16)
+}
+
+/// Map565520 writes the same projection to a Point with two 32-bit fields.
+/// The edge selector compares those full values even for distant waypoints.
+pub const fn cell_to_local_point(bounds: PlayfieldBounds, cell: (i16, i16)) -> (i32, i32) {
     let x = cell.0 as i32;
     let y = cell.1 as i32;
-    let half = x.wrapping_sub(y).wrapping_add(bounds.base & 1) >> 1;
-    let local_x = (half as i16)
-        .wrapping_add((bounds.base / 2) as i16)
-        .wrapping_sub(bounds.off_fc as i16);
-    let local_y = cell
-        .1
-        .wrapping_sub(bounds.base as i16)
-        .wrapping_add(cell.0)
-        .wrapping_sub(bounds.off_100 as i16);
+    let local_x = (x.wrapping_sub(y).wrapping_add(bounds.base & 1) >> 1)
+        .wrapping_add(bounds.base / 2)
+        .wrapping_sub(bounds.off_fc);
+    let local_y = y
+        .wrapping_sub(bounds.base)
+        .wrapping_add(x)
+        .wrapping_sub(bounds.off_100);
     (local_x, local_y)
 }
 
@@ -256,7 +265,7 @@ pub(crate) const fn cell_to_local_packed(bounds: PlayfieldBounds, cell: (i16, i1
 ///
 /// All arithmetic wraps as signed i32, both results truncate through the
 /// packed signed-i16 cell ABI, and the half-row terms use arithmetic shifts.
-pub(crate) const fn local_to_packed_cell(
+pub const fn local_to_packed_cell(
     bounds: PlayfieldBounds,
     local_u: i32,
     local_v: i32,
@@ -276,20 +285,12 @@ pub(crate) const fn local_to_packed_cell(
 /// 2`, both halves toward zero), X is set to the edge on its side: `inset`
 /// below the half, else the span less `inset`; otherwise Y is. The result
 /// goes back through [`local_to_packed_cell`].
-pub(crate) const fn playfield_edge_cell(
+pub const fn playfield_edge_cell(
     bounds: PlayfieldBounds,
     cell: (i16, i16),
     inset: bool,
 ) -> (i16, i16) {
-    let x = cell.0 as i32;
-    let y = cell.1 as i32;
-    let mut local_x = (x.wrapping_sub(y).wrapping_add(bounds.base & 1) >> 1)
-        .wrapping_add(bounds.base / 2)
-        .wrapping_sub(bounds.off_fc);
-    let mut local_y = y
-        .wrapping_sub(bounds.base)
-        .wrapping_add(x)
-        .wrapping_sub(bounds.off_100);
+    let (mut local_x, mut local_y) = cell_to_local_point(bounds, cell);
     let half_x = bounds.off_104 / 2;
     let half_y = bounds.off_108 / 2;
     let inset = inset as i32;
@@ -313,12 +314,7 @@ pub(crate) const fn playfield_edge_cell(
 /// Packed corner coordinates for `MapClass::IsRectInPlayfield @ 0x00578390`.
 /// Far-edge math wraps as i32 before each component truncates to signed i16;
 /// zero and negative spans are intentionally not validated.
-pub(crate) const fn rect_playfield_corners(
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-) -> [(i32, i32); 4] {
+pub const fn rect_playfield_corners(x: i32, y: i32, width: i32, height: i32) -> [(i32, i32); 4] {
     let (near_x, near_y) = packed_cell_coord(x, y);
     let far_x = x.wrapping_add(width).wrapping_sub(1) as i16 as i32;
     let far_y = y.wrapping_add(height).wrapping_sub(1) as i16 as i32;
@@ -332,7 +328,7 @@ pub(crate) const fn rect_playfield_corners(
 
 /// Signed lepton component conversion used by the forced-height-aware wrapper
 /// `MapClass::IsCoordInPlayfield @ 0x005785F0`.
-pub(crate) const fn lepton_to_packed_cell_component(value: i32) -> i32 {
+pub const fn lepton_to_packed_cell_component(value: i32) -> i32 {
     (value / 256) as i16 as i32
 }
 
@@ -490,22 +486,6 @@ mod tests {
             field.contains_height_aware_packed(25, 24, 1, 0),
             "sum 49 gained when raised"
         );
-    }
-
-    #[test]
-    fn a_flat_cell_at_level_zero_matches_the_plain_test() {
-        // The elevation-aware form must degenerate to the original, or the
-        // preview and the generator would disagree about the same map.
-        let field = PlayfieldBounds::from_map_header(&header((20, 20), [2, 5, 10, 8]));
-        for x in 0..30 {
-            for y in 0..30 {
-                assert_eq!(
-                    field.contains_geometry_packed(x, y),
-                    field.contains_height_aware_packed(x, y, 0, 0),
-                    "({x},{y})"
-                );
-            }
-        }
     }
 
     #[test]

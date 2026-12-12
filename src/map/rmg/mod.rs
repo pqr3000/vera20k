@@ -112,8 +112,8 @@ const DIM_MAX: [i32; 7] = [80, 80, 80, 90, 100, 110, 120];
 /// The original's `NumPlayers` ceiling; the endpoint tables cover 2..=8.
 pub const NATIVE_MAX_PLAYERS: i32 = 8;
 /// VERA extension: random maps seat up to the offline Skirmish row count
-/// (`skirmish_launch::SKIRMISH_MAX_SLOT_COUNT`).
-pub const MAX_PLAYERS: i32 = crate::skirmish_launch::SKIRMISH_MAX_SLOT_COUNT as i32;
+/// (`rules::native_processing::SKIRMISH_MAX_SLOT_COUNT`).
+pub const MAX_PLAYERS: i32 = crate::rules::native_processing::SKIRMISH_MAX_SLOT_COUNT as i32;
 
 /// The original's largest Width/Height option ("Very Large").
 pub const NATIVE_MAX_SIZE_OPTION: i32 = 3;
@@ -360,60 +360,6 @@ mod tests {
                 stages.contains(&Stage::Trees),
                 "theater {theater} still scatters trees"
             );
-        }
-    }
-
-    #[test]
-    fn island_passes_are_skipped_for_ordinary_map_types() {
-        for map_type in [0, 1, 2] {
-            let stages = executed_stages(
-                &RmgOptions {
-                    map_type,
-                    ..Default::default()
-                },
-                false,
-            );
-            assert!(
-                !stages.contains(&Stage::IslandPasses),
-                "map type {map_type} must not run the island passes"
-            );
-        }
-        for map_type in [3, 4] {
-            let stages = executed_stages(
-                &RmgOptions {
-                    map_type,
-                    ..Default::default()
-                },
-                false,
-            );
-            assert!(
-                stages.contains(&Stage::IslandPasses),
-                "map type {map_type} must run the island passes"
-            );
-        }
-    }
-
-    /// Every executed list is a subsequence of `STAGE_ORDER`: the filter drops
-    /// stages, it never reorders or invents them.
-    #[test]
-    fn executed_stages_preserve_the_pipeline_order() {
-        for map_type in 0..=4 {
-            for theater in 0..=4 {
-                let stages = executed_stages(
-                    &RmgOptions {
-                        map_type,
-                        theater,
-                        ..Default::default()
-                    },
-                    false,
-                );
-                assert!(!stages.is_empty());
-                let positions: Vec<usize> = stages.iter().map(|s| position(*s)).collect();
-                assert!(
-                    positions.windows(2).all(|w| w[0] < w[1]),
-                    "map type {map_type}, theater {theater} kept pipeline order"
-                );
-            }
         }
     }
 

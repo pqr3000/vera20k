@@ -7,410 +7,174 @@
 
 use crate::map::cell_index::NativeCellIdentity;
 use crate::map::resolved_terrain::{NativeCellQuery, ResolvedTerrainGrid};
+use crate::sim::bridge_state::BridgeRuntimeState;
+use crate::sim::building_upgrades::BuildingUpgradeArtNames;
+use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::components::DriveCoord;
+use crate::sim::dirty_cells::DirtyCells;
+use crate::sim::houses::Houses;
+use crate::sim::movement::foot_mark::foot_mark_put;
+use crate::sim::movement::foot_mark::foot_mark_remove;
+use crate::sim::movement::navcom::navigation_target_coordinate;
+use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::pathfinding::PathGrid;
+use crate::sim::pathfinding::zone_map::ZoneGrid;
+use crate::sim::power_system::PowerStates;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::smudge_grid::SmudgeGrid;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::trigger_runtime::TriggerRuntime;
+use crate::sim::vision::FogState;
+use crate::sim::voxel_anim::VoxelAnimStore;
 use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::StructureNavigationCells;
+use crate::sim::world::gated::LifecycleTestEvents;
+use crate::sim::world::lifecycle::mark_entity_put_leaving_discovery;
+use crate::sim::world::lifecycle::unmark_entity_remove;
 use crate::sim::world::{FrameEffects, Simulation};
 use crate::util::fixed_math::SimFixed;
 use crate::util::lepton::{
     BRIDGE_DECK_HEIGHT_LEPTONS, GROUND_LEVEL_HEIGHT_LEPTONS, ground_height_leptons,
 };
 
-/// World position in isometric cell coordinates plus sub-cell lepton offset.
-///
-/// RA2 uses leptons as its spatial unit (256 leptons = 1 cell). We store the
-/// cell coordinate (rx, ry) plus a sub-cell lepton offset (sub_x, sub_y) to
-/// get sub-cell precision without overflowing SimFixed on large maps.
-///
-/// It is an object's Location (`ObjectClass+0x9C..+0xA4`), owned by this
-/// module. Its writers are the gamemd Location writes: SetLocation
-/// ([`Self::put_location`], [`Self::put_world_xy`]), the in-cell offset
-/// ([`Self::put_cell_offset`]), the Z store ([`Self::put_z`]), SetHeight
-/// ([`Self::set_height`]), VERA's level cache ([`Self::store_cell_level`],
-/// [`Self::put_location_with_level`], [`Self::copy_level_from`]) and the
-/// whole-Location copy ([`Self::copy_from`]).
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct Position {
-    /// Isometric cell X coordinate.
-    rx: u16,
-    /// Isometric cell Y coordinate.
-    ry: u16,
-    /// Elevation level (0 = ground). Each level is 15px visual offset.
-    z: u8,
-    /// Exact native ObjectClass coordinate Z, in signed leptons.
-    ///
-    /// Ground movement retains ramp height at the native height-write points;
-    /// Drive/Ship residual XY interpolation can retain an earlier sampled Z.
-    /// TubeMovement also retains its signed interpolation remainder after exit.
-    /// Neither coordinate can be reconstructed from the coarse `z` level or
-    /// indiscriminately replaced with the current surface on idle ticks.
-    /// None is the legacy coarse/independent-altitude representation.
-    #[serde(default)]
-    exact_z_leptons: Option<i32>,
-    /// Sub-cell lepton offset X (0..256). 128 = cell center.
-    /// Provides sub-cell precision for smooth movement and accurate range checks.
-    sub_x: SimFixed,
-    /// Sub-cell lepton offset Y (0..256). 128 = cell center.
-    sub_y: SimFixed,
+pub use vera20k_sim_world::sim::movement::position::{
+    Position, corrected_deck_z_at_xy, ground_at, ground_surface_z_at, height_at_z,
+    position_world_coord, position_world_xy, supported_ground,
+};
+
+/// Object+1C4, Object5F6A10: query virtual+4C with a null requester,
+/// truncate its XY to signed cell words, then perform one Map5657A0
+/// lookup. A Foot therefore uses its tube exit or paid head through
+/// Foot4DBDF0; this is distinct from physical Object+1BC below.
+/// Executed G730D60 callers: tools/input_oracle/area_guard.json.
+pub(crate) fn object_navigation_cell(
+    entities: &crate::sim::entity_store::EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    interner: &crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    rules: &crate::rules::ruleset::RuleSet,
+) -> Result<(i16, i16), String> {
+    let cell = object_navigation_cell_identity(
+        entities,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        resolved_terrain,
+        id,
+        rules,
+    )?;
+    let terrain = resolved_terrain.ok_or("Object navigation-cell query requires the native map")?;
+    Ok(terrain.native_cell_coord(cell))
 }
 
-impl Position {
-    /// Cell (`rx`, `ry`) at level `z`, with the exact Z and the sub-cell offset.
-    pub const fn new(
-        rx: u16,
-        ry: u16,
-        z: u8,
-        exact_z_leptons: Option<i32>,
-        sub_x: SimFixed,
-        sub_y: SimFixed,
-    ) -> Self {
-        Self {
-            rx,
-            ry,
-            z,
-            exact_z_leptons,
-            sub_x,
-            sub_y,
-        }
-    }
-
-    /// Isometric cell X coordinate.
-    pub const fn rx(&self) -> u16 {
-        self.rx
-    }
-
-    /// Isometric cell Y coordinate.
-    pub const fn ry(&self) -> u16 {
-        self.ry
-    }
-
-    /// Elevation level (0 = ground).
-    pub const fn z(&self) -> u8 {
-        self.z
-    }
-
-    /// Exact native ObjectClass coordinate Z, in signed leptons; see the field.
-    pub const fn exact_z_leptons(&self) -> Option<i32> {
-        self.exact_z_leptons
-    }
-
-    /// Sub-cell lepton offset X (0..256).
-    pub const fn sub_x(&self) -> SimFixed {
-        self.sub_x
-    }
-
-    /// Sub-cell lepton offset Y (0..256).
-    pub const fn sub_y(&self) -> SimFixed {
-        self.sub_y
-    }
-
-    /// `ObjectClass::SetLocation @ 0x005F6940`: the Location becomes `coord`.
-    pub fn put_location(&mut self, coord: DriveCoord) {
-        self.put_world_xy([coord.x, coord.y]);
-        self.put_z(coord.z);
-    }
-
-    /// Store a Location's world XY, SetLocation's X and Y (`+0x9C`, `+0xA0`)
-    /// with the Z kept. On the map the cell is the Location's cell
-    /// (`0x0041BEA0`: each axis divided by 256 toward zero) and the sub-cell the
-    /// remainder. Off it the unsigned cell clamps to 0 or 65535 and the sub-cell
-    /// keeps the rest, so a negative or 16-bit-aliased coordinate from -32768 to
-    /// 65535 * 256 + 32767 still reads back unchanged through
-    /// [`position_world_xy`]; its native cell word comes from that full XY.
-    /// Beyond that range the sub-cell overflows (a debug panic, a wrap in
-    /// release), where native keeps any `i32`; no mover on a map reaches it.
-    pub(crate) fn put_world_xy(&mut self, xy: [i32; 2]) {
-        let [x, y] = xy;
-        let cell_x = crate::util::lepton::lepton_to_cell(x).clamp(0, i32::from(u16::MAX));
-        let cell_y = crate::util::lepton::lepton_to_cell(y).clamp(0, i32::from(u16::MAX));
-        self.rx = cell_x as u16;
-        self.ry = cell_y as u16;
-        self.sub_x = SimFixed::from_num(x.wrapping_sub(cell_x * 256));
-        self.sub_y = SimFixed::from_num(y.wrapping_sub(cell_y * 256));
-    }
-
-    /// The Location's XY inside its current cell: the cell stays and the
-    /// sub-cell offset becomes (`sub_x`, `sub_y`), which a Walk step may carry
-    /// past the cell's edge. Walk stages its step's proposed XY this way for the
-    /// crossing test (native keeps it in a local and sets it at `0x0075C20F`,
-    /// or keeps the old Location for the crossing at `0x0075C12E`); a naval
-    /// factory's exit puts its object at the cell centre after the `+0x1B4`
-    /// SetLocation; an authored infantry takes its sub-cell spot.
-    pub(crate) fn put_cell_offset(&mut self, sub_x: SimFixed, sub_y: SimFixed) {
-        self.sub_x = sub_x;
-        self.sub_y = sub_y;
-    }
-
-    /// The Location's Z (`ObjectClass+0xA4`) in signed leptons, as every
-    /// SetLocation, SetHeight (`0x005F5FFF`, `0x005F6047`), SetZ (`0x005F607A`,
-    /// `0x005F6092`) and the fall in `ObjectClass::AI` (`0x005F3F52`,
-    /// `0x005F3F60`) store it.
-    pub(crate) fn put_z(&mut self, z: i32) {
-        self.exact_z_leptons = Some(z);
-    }
-
-    /// `ObjectClass::SetHeight @ 0x005F5FA0` (every object vtable's `+0x1CC`)
-    /// writing the Location's Z: [`z_at_height`] over the ground under its XY.
-    ///
-    /// Callers that hold the object through a borrow call this where native runs
-    /// SetHeight unmarked: between Mark(REMOVE) and Mark(PUT), or with `+0x74`
-    /// cleared around it, as Drive (`0x004B1A88`, `0x004B209F`) and Walk
-    /// (`0x0075C1FB`) do. [`Simulation::set_object_height`] is the entry point for
-    /// an object id.
-    ///
-    /// Without resolved terrain, the headless movement hosts that pass their
-    /// PathGrid take the cell's level and slope from it. Otherwise (mapless
-    /// fixtures) every lookup would be the Dummy cell, whose constructor ground is
-    /// flat level 0. An unsupported slope leaves Z unchanged.
-    pub(crate) fn set_height(
-        &mut self,
-        on_bridge: bool,
-        height: i32,
-        terrain: Option<&ResolvedTerrainGrid>,
-        path_grid: Option<&PathGrid>,
-    ) {
-        let world_xy = position_world_xy(self);
-        if on_bridge && let Some(deck) = corrected_deck_z_at_xy(world_xy, terrain) {
-            self.put_z(deck.wrapping_add(height));
-            return;
-        }
-        let ground = ground_at(world_xy, terrain, path_grid).unwrap_or(Ok(0));
-        if let Some(ground) = supported_ground(ground, world_xy) {
-            self.put_z(z_at_height(ground, height, on_bridge));
-        }
-    }
-
-    /// Store the level of the cell the object has entered, of terrain level
-    /// `cell_level` (the cell's raw signed byte):
-    /// [`stored_level`](super::movement_bridge::stored_level), that level
-    /// plus the deck when OnBridge, as `ObjectClass::SetHeight @ 0x005F5FA0`
-    /// places Z at height 0.
-    pub(crate) fn store_cell_level(&mut self, cell_level: u8, on_bridge: bool) {
-        self.z = super::movement_bridge::stored_level(cell_level, on_bridge);
-    }
-
-    /// [`Self::store_cell_level`] for a cell that may carry a fixed
-    /// high-bridge deck (`deck`, in whole levels): an OnBridge object stands
-    /// at that deck, not at the cell's own ground plus four. Every mover that
-    /// enters a cell stores its level through this, so the level agrees with
-    /// the Z [`Self::set_height`] gives.
-    pub(crate) fn store_cell_level_on_deck(
-        &mut self,
-        cell_level: u8,
-        on_bridge: bool,
-        deck: Option<i16>,
-    ) {
-        match deck.filter(|_| on_bridge) {
-            Some(deck) => self.store_cell_level(deck as u8, false),
-            None => self.store_cell_level(cell_level, on_bridge),
-        }
-    }
-
-    /// SetLocation of `coord` ([`Self::put_location`]) with the level its Z
-    /// gives in whole levels: the constructor's zero Location and a reveal
-    /// at a coordinate.
-    pub(crate) fn put_location_with_level(&mut self, coord: DriveCoord) {
-        self.put_location(coord);
-        self.z = (coord.z / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS) as u8;
-    }
-
-    /// This position moved to `coord` as [`Self::put_location_with_level`]
-    /// moves it: an Unlimbo's request, which the reveal stores.
-    pub(crate) fn at_location_with_level(mut self, coord: DriveCoord) -> Self {
-        self.put_location_with_level(coord);
-        self
-    }
-
-    /// Take `owner`'s level: a spawn launched from its owner keeps the
-    /// owner's level while it flies.
-    pub(crate) fn copy_level_from(&mut self, owner: &Position) {
-        self.z = owner.z;
-    }
-
-    /// Take `other` as the whole Location, its level and exact Z included: an
-    /// Unlimbo's SetLocation of the revealed object (vt+0x1B4 at `0x005F4FA8`),
-    /// an OpenTopped transport's riders taking its Location (`0x007104F0`), and
-    /// Walk putting back the Location its staged boundary step replaced.
-    pub(crate) fn copy_from(&mut self, other: Position) {
-        *self = other;
-    }
-
-    /// A fixture's cell X.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_rx_for_test(&mut self, rx: u16) {
-        self.rx = rx;
-    }
-
-    /// A fixture's cell Y.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_ry_for_test(&mut self, ry: u16) {
-        self.ry = ry;
-    }
-
-    /// A fixture's level.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_z_for_test(&mut self, z: u8) {
-        self.z = z;
-    }
-
-    /// A fixture's exact Z.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_exact_z_leptons_for_test(&mut self, exact_z_leptons: Option<i32>) {
-        self.exact_z_leptons = exact_z_leptons;
-    }
-
-    /// A fixture's sub-cell offset X.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_sub_x_for_test(&mut self, sub_x: SimFixed) {
-        self.sub_x = sub_x;
-    }
-
-    /// A fixture's sub-cell offset Y.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_sub_y_for_test(&mut self, sub_y: SimFixed) {
-        self.sub_y = sub_y;
-    }
+/// The same Object+1C4 lookup when the caller retains its Cell pointer.
+/// Patrol's post and return-leg inputs must keep this allocation across
+/// subsequent bridge, archive and zone-cost queries which can move Dummy.
+pub(crate) fn object_navigation_cell_identity(
+    entities: &crate::sim::entity_store::EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    interner: &crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    rules: &crate::rules::ruleset::RuleSet,
+) -> Result<NativeCellIdentity, String> {
+    let coordinate = navigation_target_coordinate(
+        entities,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        resolved_terrain,
+        crate::sim::components::NavTargetRef::object(id),
+        None,
+        rules,
+    )?;
+    let terrain = resolved_terrain.ok_or("Object navigation-cell query requires the native map")?;
+    Ok(navigation_cell_lookup(
+        coordinate,
+        &NativeCellQuery::canonical(terrain),
+    ))
 }
 
-impl Simulation {
-    /// Object+1C4, Object5F6A10: query virtual+4C with a null requester,
-    /// truncate its XY to signed cell words, then perform one Map5657A0
-    /// lookup. A Foot therefore uses its tube exit or paid head through
-    /// Foot4DBDF0; this is distinct from physical Object+1BC below.
-    /// Executed G730D60 callers: tools/input_oracle/area_guard.json.
-    pub(crate) fn object_navigation_cell(
-        &self,
-        id: u64,
-        rules: &crate::rules::ruleset::RuleSet,
-    ) -> Result<(i16, i16), String> {
-        let cell = self.object_navigation_cell_identity(id, rules)?;
-        let terrain = self
-            .resolved_terrain
-            .as_ref()
-            .ok_or("Object navigation-cell query requires the native map")?;
-        Ok(terrain.native_cell_coord(cell))
-    }
-
-    /// The same Object+1C4 lookup when the caller retains its Cell pointer.
-    /// Patrol's post and return-leg inputs must keep this allocation across
-    /// subsequent bridge, archive and zone-cost queries which can move Dummy.
-    pub(crate) fn object_navigation_cell_identity(
-        &self,
-        id: u64,
-        rules: &crate::rules::ruleset::RuleSet,
-    ) -> Result<NativeCellIdentity, String> {
-        let coordinate = self.navigation_target_coordinate(
-            crate::sim::components::NavTargetRef::object(id),
-            None,
+/// ObjectClass::SetZ5F6060 writes only Object+A4. A marked owner runs
+/// virtual Mark(REMOVE), stores Z at5F607A, then Mark(PUT). The unmarked
+/// leaf5F6092 stores Z directly; it does not move OpenTopped riders.
+/// Executed native controls: spatial_oracle/jumpjet_states.py.
+pub(crate) fn set_object_z(
+    playfield_bounds: Option<PlayfieldBounds>,
+    object_placement_scope_depth: u32,
+    substrate: &mut ObjectSubstrate,
+    interner: &crate::sim::intern::StringInterner,
+    session: &ScenarioSession,
+    fog: &FogState,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    houses: &mut Houses,
+    zone_grid_slot: &mut Option<ZoneGrid>,
+    path_grid_slot: &mut Option<std::sync::Arc<PathGrid>>,
+    structure_navigation_cells: &StructureNavigationCells,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    overlay_grid: &mut Option<OverlayGrid>,
+    power_states: &mut PowerStates,
+    triggers: &TriggerRuntime,
+    id: u64,
+    z: i32,
+    rules: &crate::rules::ruleset::RuleSet,
+    registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+) {
+    let marked = substrate
+        .entities
+        .get(id)
+        .expect("SetZ owner exists")
+        .lifecycle
+        .cell_marked();
+    if marked {
+        foot_mark_remove(
+            playfield_bounds,
+            &mut *substrate,
+            interner,
+            &mut *lifecycle_test_events,
+            &mut *zone_grid_slot,
+            &mut *path_grid_slot,
+            structure_navigation_cells,
+            &mut *resolved_terrain,
+            &mut *overlay_grid,
+            id,
             rules,
-        )?;
-        let terrain = self
-            .resolved_terrain
-            .as_ref()
-            .ok_or("Object navigation-cell query requires the native map")?;
-        Ok(navigation_cell_lookup(
-            coordinate,
-            &NativeCellQuery::canonical(terrain),
-        ))
+            registry,
+        );
     }
-
-    /// ObjectClass::SetZ5F6060 writes only Object+A4. A marked owner runs
-    /// virtual Mark(REMOVE), stores Z at5F607A, then Mark(PUT). The unmarked
-    /// leaf5F6092 stores Z directly; it does not move OpenTopped riders.
-    /// Executed native controls: spatial_oracle/jumpjet_states.py.
-    pub(crate) fn set_object_z(
-        &mut self,
-        id: u64,
-        z: i32,
-        rules: &crate::rules::ruleset::RuleSet,
-        registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-        effects: &mut FrameEffects<'_>,
-    ) {
-        let marked = self
-            .substrate
-            .entities
-            .get(id)
-            .expect("SetZ owner exists")
-            .lifecycle
-            .cell_marked();
-        if marked {
-            self.foot_mark_remove(id, rules, registry, effects);
-        }
-        self.substrate
-            .entities
-            .get_mut(id)
-            .unwrap()
-            .position
-            .put_z(z);
-        if marked {
-            self.foot_mark_put(id, rules, registry, effects);
-        }
+    substrate.entities.get_mut(id).unwrap().position.put_z(z);
+    if marked {
+        foot_mark_put(
+            playfield_bounds,
+            object_placement_scope_depth,
+            substrate,
+            interner,
+            session,
+            fog,
+            lifecycle_test_events,
+            houses,
+            zone_grid_slot,
+            path_grid_slot,
+            structure_navigation_cells,
+            resolved_terrain,
+            overlay_grid,
+            power_states,
+            triggers,
+            id,
+            rules,
+            registry,
+        );
     }
 }
 
-/// Map578080 through the caller's query identity. Input queries isolate Dummy;
-/// simulation callbacks use the canonical retained Dummy and its lookup order.
-pub fn query_ground_height(cells: &NativeCellQuery<'_>, point: DriveCoord) -> Result<i32, String> {
-    let cell = cells.lookup_world(point.x, point.y);
-    ground_height_in_cell(cells, cell, point)
-}
-
-fn ground_height_in_cell(
-    cells: &NativeCellQuery<'_>,
-    cell: NativeCellIdentity,
-    point: DriveCoord,
-) -> Result<i32, String> {
-    let (level, slope) = cells.ground_fields(cell);
-    ground_height_leptons(level, slope, point.x, point.y)
-        .map_err(|error| format!("native ground query: {error:?}"))
-}
-
-/// Surface Z in leptons for a caller that already knows its layer. Keep the
-/// Map578080 lookup and its Dummy identity even on a corrected bridge.
-pub fn query_surface_z(
-    cells: &NativeCellQuery<'_>,
-    point: DriveCoord,
-    on_bridge: bool,
-) -> Result<i32, String> {
-    let cell = cells.lookup_world(point.x, point.y);
-    if on_bridge && let Some(deck) = corrected_deck_z(cells.terrain(), cell) {
-        return Ok(deck);
-    }
-    let ground = ground_height_in_cell(cells, cell, point)?;
-    Ok(z_at_height(ground, 0, on_bridge))
-}
-
-/// Deck Z for a caller that samples ground before its separate bridge lookup
-/// (e.g. FootClass click input at 0x004DE242).
-pub(crate) fn deck_surface_z(
-    cells: &NativeCellQuery<'_>,
-    cell: NativeCellIdentity,
-    ground: i32,
-) -> i32 {
-    corrected_deck_z(cells.terrain(), cell).unwrap_or_else(|| z_at_height(ground, 0, true))
-}
-
-/// Object+1BC receiver5F6960 performs two Map565730 lookups from physical
-/// Object+9C. The first lookup is observable when it stamps the shared Dummy;
-/// the second returns the identity retained by the caller.
-pub fn query_object_cell(cells: &NativeCellQuery<'_>, physical: DriveCoord) -> NativeCellIdentity {
-    let _ = cells.lookup_world(physical.x, physical.y);
-    cells.lookup_world(physical.x, physical.y)
-}
-
-/// Object5F5F00: signed current-cell level plus four for OnBridge, through
-/// the same Object+1BC query used by firing and movement.
-pub(crate) fn query_object_cell_height(
-    cells: &NativeCellQuery<'_>,
-    physical: DriveCoord,
-    on_bridge: bool,
-) -> i32 {
-    let cell = query_object_cell(cells, physical);
-    if on_bridge && let Some(deck) = cells.terrain().corrected_high_bridge_deck_at(cell) {
-        return i32::from(deck);
-    }
-    i32::from(cells.ground_fields(cell).0 as i8) + if on_bridge { 4 } else { 0 }
-}
+pub use crate::sim::sim_geo::{
+    corrected_deck_z, deck_surface_z, query_ground_height, query_object_cell,
+    query_object_cell_height, query_surface_z, z_at_height,
+};
+use crate::sim::sim_geo::ground_height_in_cell;
 
 /// Techno70C620, virtual+2B0: compare Map6D6410's terrain projection to
 /// Object41BEA0's current packed cell. Both consume raw Location XY; Z is
@@ -435,11 +199,12 @@ pub(crate) fn terrain_projection_differs(cells: &NativeCellQuery<'_>, [x, y]: [i
 /// is 0) and [`terrain_projection_differs`] (vt+0x2B0) finds its screen
 /// projection in another cell: the event then ends at `0x004C8109` with no
 /// effect.
-pub(crate) fn event_hidden_flat_cell(sim: &Simulation, id: u64) -> bool {
-    let (Some(terrain), Some(actor)) = (
-        sim.resolved_terrain.as_ref(),
-        sim.substrate.entities.get(id),
-    ) else {
+pub(crate) fn event_hidden_flat_cell(
+    entities: &crate::sim::entity_store::EntityStore,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+) -> bool {
+    let (Some(terrain), Some(actor)) = (resolved_terrain, entities.get(id)) else {
         return false;
     };
     if actor.on_bridge() {
@@ -517,18 +282,7 @@ fn adjacent_matching_bridge_decks(
             == head_deck.unwrap_or_else(|| stock_deck(head))
 }
 
-/// The world XY of an object's Location (`ObjectClass+0x9C`, `+0xA0`) from
-/// the cell and sub-cell [`Position::put_world_xy`] stores.
-pub fn position_world_xy(position: &Position) -> [i32; 2] {
-    [
-        i32::from(position.rx())
-            .wrapping_mul(256)
-            .wrapping_add(position.sub_x().to_num::<i32>()),
-        i32::from(position.ry())
-            .wrapping_mul(256)
-            .wrapping_add(position.sub_y().to_num::<i32>()),
-    ]
-}
+
 
 /// `FootClass::SetLocation` (vt+0x1B4 = `0x004DB810`): the Location becomes
 /// `coord` ([`put_location`]) whether or not it changed, then, only when it
@@ -582,7 +336,7 @@ pub(crate) fn foot_set_location(
         // Ares 3.0 FootClass_SetLocation_Parasite (1005CA50, hook 0x4DB87E),
         // ahead of the riders: the parasite eating this Foot takes the new
         // Location through its own SetLocation.
-        if rules.ares_form()
+        if rules.parasite_follows_set_location()
             && let Some(eater) = entities.get(id).and_then(|victim| victim.parasite.eater())
         {
             foot_set_location(entities, eater, coord, rules, interner);
@@ -591,21 +345,7 @@ pub(crate) fn foot_set_location(
     }
 }
 
-/// Read retained ObjectClass coordinates without resampling changed terrain.
-/// Legacy positions without an exact Z use their stored signed level until a
-/// real coordinate writer supplies raw leptons. That level omits the slope, a
-/// Hover or Air height and a parachute's height, so a reader of an object's
-/// Z asks [`object_location`] or [`object_get_coords`] instead.
-pub fn position_world_coord(position: &Position) -> DriveCoord {
-    let [x, y] = position_world_xy(position);
-    DriveCoord {
-        x,
-        y,
-        z: position.exact_z_leptons().unwrap_or_else(|| {
-            i32::from(position.z() as i8) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
-        }),
-    }
-}
+
 
 /// ObjectClass GetCoords Z (virtual +0x48, Object+0xA4) of any object: the
 /// one answer to "how high is this object". An exact coordinate a native
@@ -639,8 +379,8 @@ pub(crate) fn object_ground_z_leptons(
         return deck;
     }
     terrain
-        .and_then(|terrain| terrain.cell(entity.position.rx(), entity.position.ry()))
-        .and_then(|cell| ground_height_leptons(cell.level, cell.slope_type, x, y).ok())
+        .and_then(|terrain| terrain.ground_fields_at(entity.position.rx(), entity.position.ry()))
+        .and_then(|(level, slope_type)| ground_height_leptons(level, slope_type, x, y).ok())
         .map(|ground| {
             ground.wrapping_add(if entity.on_bridge() {
                 BRIDGE_DECK_HEIGHT_LEPTONS
@@ -740,12 +480,13 @@ pub fn object_get_coords(
 /// ground cell whatever its layer, so an aircraft over the map answers the
 /// cell below it.
 pub(crate) fn physical_cell_target(
-    sim: &Simulation,
+    entities: &crate::sim::entity_store::EntityStore,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
     id: u64,
 ) -> Option<crate::sim::combat::TargetKind> {
-    let actor = sim.substrate.entities.get(id)?;
+    let actor = entities.get(id)?;
     let coord = position_world_coord(&actor.position);
-    let cell = sim.resolved_terrain.as_ref().map_or(
+    let cell = resolved_terrain.map_or(
         ((coord.x / 256) as i16, (coord.y / 256) as i16),
         |terrain| {
             let query = NativeCellQuery::canonical(terrain);
@@ -785,7 +526,9 @@ pub(crate) fn object_target_coords(
 /// Rescue4DE04E/4DE073 and AreaGuard4D6F00 pass this XYZ to their scanner.
 pub fn target_get_coords(
     target: crate::sim::combat::TargetKind,
-    world: &Simulation,
+    entities: &crate::sim::entity_store::EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
     cells: Option<&NativeCellQuery<'_>>,
 ) -> Option<DriveCoord> {
     match target {
@@ -793,7 +536,7 @@ pub fn target_get_coords(
             Some(super::navcom::retained_cell_coord(rx, ry, cells))
         }
         crate::sim::combat::TargetKind::Entity(id) => {
-            if let Some(entity) = world.substrate.entities.get(id) {
+            if let Some(entity) = entities.get(id) {
                 Some(object_get_coords(
                     entity,
                     cells.map(NativeCellQuery::terrain),
@@ -803,7 +546,7 @@ pub fn target_get_coords(
                 // retained Location survives ground changes and expiry. So
                 // does VoxelAnim7F6318+48, an AttachedSystem's owner
                 // (`0x007498A5`): only its flight tail moves Location.
-                if let Some(terrain) = world.terrain_objects.objects().get(&id) {
+                if let Some(terrain) = terrain_objects.objects().get(&id) {
                     let coord = terrain.world_coord();
                     return Some(DriveCoord {
                         x: coord.x,
@@ -811,7 +554,7 @@ pub fn target_get_coords(
                         z: coord.z,
                     });
                 }
-                let coord = world.substrate.voxel_anims.get(id)?.world_coord();
+                let coord = voxel_anims.get(id)?.world_coord();
                 Some(DriveCoord {
                     x: coord.x,
                     y: coord.y,
@@ -826,12 +569,14 @@ pub fn target_get_coords(
 /// structural bridge height. FireAt70BCB0 and planning Foot4D8560 share it.
 pub(crate) fn target_get_target_coords(
     target: crate::sim::combat::TargetKind,
-    world: &Simulation,
+    entities: &crate::sim::entity_store::EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
     terrain: Option<&ResolvedTerrainGrid>,
 ) -> Option<DriveCoord> {
     match target {
         crate::sim::combat::TargetKind::Cell(..) => {
-            target.cell_target_coord(terrain).map(|coord| DriveCoord {
+            crate::sim::combat::target_cell_target_coord(target, terrain).map(|coord| DriveCoord {
                 x: coord.x,
                 y: coord.y,
                 z: coord.z,
@@ -839,7 +584,9 @@ pub(crate) fn target_get_target_coords(
         }
         crate::sim::combat::TargetKind::Entity(_) => target_get_coords(
             target,
-            world,
+            entities,
+            voxel_anims,
+            terrain_objects,
             terrain.map(NativeCellQuery::canonical).as_ref(),
         ),
     }
@@ -850,7 +597,9 @@ pub(crate) fn target_get_target_coords(
 /// target the raw Object+9C Location is returned, not its foundation center.
 pub(crate) fn current_destination_coords(
     entity: &crate::sim::game_entity::GameEntity,
-    world: &Simulation,
+    entities: &crate::sim::entity_store::EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
     terrain: Option<&ResolvedTerrainGrid>,
 ) -> Option<DriveCoord> {
     use crate::sim::{combat::TargetKind, mission::MissionType};
@@ -868,142 +617,92 @@ pub(crate) fn current_destination_coords(
     };
     target.map_or_else(
         || Some(position_world_coord(&entity.position)),
-        |target| target_get_target_coords(target, world, terrain),
+        |target| target_get_target_coords(target, entities, voxel_anims, terrain_objects, terrain),
     )
 }
 
-impl Simulation {
-    /// `ObjectClass::Distance @ 0x005F6360` from object `id` to `target`: both
-    /// ends' GetCoords (virtual +0x48 at `0x005F6383` and `0x005F6391`,
-    /// [`target_get_coords`]) through
-    /// [`crate::util::native_x87::object_distance`], less a building Target's
-    /// foundation. None where either object is gone.
-    pub(crate) fn object_distance_to(
-        &self,
-        id: u64,
-        target: crate::sim::combat::TargetKind,
-    ) -> Option<i32> {
-        let cells = self
-            .resolved_terrain
-            .as_ref()
-            .map(NativeCellQuery::canonical);
-        let coords = |target| target_get_coords(target, self, cells.as_ref());
-        let from = coords(crate::sim::combat::TargetKind::Entity(id))?;
-        let to = coords(target)?;
-        let foundation = match target {
-            crate::sim::combat::TargetKind::Entity(target) => self
-                .substrate
-                .entities
-                .get(target)
-                .filter(|entity| {
-                    entity.category() == crate::map::entities::EntityCategory::Structure
-                })
-                .map(|building| {
-                    let (width, height) = building.seldom.type_facts.foundation().dimensions();
-                    (i32::from(width), i32::from(height))
-                }),
-            crate::sim::combat::TargetKind::Cell(..) => None,
-        };
-        Some(crate::util::native_x87::object_distance(
-            [from.x, from.y, from.z],
-            [to.x, to.y, to.z],
-            foundation,
-        ))
-    }
-}
-
-/// `CellClass::GetGroundHeight @ 0x00578080` at full world XY. With resolved
-/// terrain that is [`query_ground_height`] through the canonical query. A
-/// PathGrid supplies the cell's level and slope only for headless callers
-/// without resolved terrain; `None` when neither holds the cell.
-fn ground_at(
-    world_xy: [i32; 2],
+/// Resolve the `to` endpoint of `ObjectClass::Distance @ 0x005F6360`
+/// (its virtual `+0x48` coordinate plus its building foundation, if any).
+pub(crate) fn resolve_target_distance_endpoint(
+    entities: &crate::sim::entity_store::EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
     terrain: Option<&ResolvedTerrainGrid>,
-    path_grid: Option<&PathGrid>,
-) -> Option<Result<i32, String>> {
-    if let Some(terrain) = terrain {
-        let point = DriveCoord {
-            x: world_xy[0],
-            y: world_xy[1],
-            z: 0,
-        };
-        return Some(query_ground_height(
-            &NativeCellQuery::canonical(terrain),
-            point,
-        ));
-    }
-    let rx = (world_xy[0] / 256) as i16;
-    let ry = (world_xy[1] / 256) as i16;
-    let cell = path_grid?.cell(rx as u16, ry as u16)?;
-    Some(
-        ground_height_leptons(cell.ground_level, cell.slope_type, world_xy[0], world_xy[1])
-            .map_err(|error| format!("{error:?}")),
-    )
+    target: crate::sim::combat::TargetKind,
+) -> Option<(DriveCoord, Option<(i32, i32)>)> {
+    let cells = terrain.map(NativeCellQuery::canonical);
+    let to = target_get_coords(
+        target,
+        entities,
+        voxel_anims,
+        terrain_objects,
+        cells.as_ref(),
+    )?;
+    let foundation = match target {
+        crate::sim::combat::TargetKind::Entity(target) => entities
+            .get(target)
+            .filter(|entity| entity.category() == crate::map::entities::EntityCategory::Structure)
+            .map(|building| {
+                let (width, height) = building.seldom.type_facts.foundation().dimensions();
+                (i32::from(width), i32::from(height))
+            }),
+        crate::sim::combat::TargetKind::Cell(..) => None,
+    };
+    Some((to, foundation))
 }
 
-/// The sampled ground, or `None` (keeping the raw Z) for a slope the evaluator
-/// does not model.
-fn supported_ground(ground: Result<i32, String>, world_xy: [i32; 2]) -> Option<i32> {
-    ground
-        .inspect_err(|error| log::warn!("ground pose at {world_xy:?}: {error}; retaining raw Z"))
-        .ok()
-}
-
-/// Sample the live surface at full world XY: the ground plus the deck when
-/// `on_bridge`, which is the Z SetHeight(0) writes. Missing headless terrain
-/// leaves the caller's existing coordinate authoritative.
-pub(crate) fn ground_surface_z_at(
-    world_xy: [i32; 2],
-    on_bridge: bool,
+/// [`object_distance_to`] for a caller that already holds `&GameEntity`,
+/// avoiding a second id-index lookup on the source object.
+#[inline]
+pub fn entity_distance_to(
+    entities: &crate::sim::entity_store::EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
     terrain: Option<&ResolvedTerrainGrid>,
-    path_grid: Option<&PathGrid>,
+    entity: &crate::sim::game_entity::GameEntity,
+    target: crate::sim::combat::TargetKind,
 ) -> Option<i32> {
-    if on_bridge && let Some(deck) = corrected_deck_z_at_xy(world_xy, terrain) {
-        return Some(deck);
-    }
-    let ground = supported_ground(ground_at(world_xy, terrain, path_grid)?, world_xy)?;
-    Some(z_at_height(ground, 0, on_bridge))
+    let from = object_get_coords(entity, terrain);
+    let (to, foundation) =
+        resolve_target_distance_endpoint(entities, voxel_anims, terrain_objects, terrain, target)?;
+    Some(crate::util::native_x87::object_distance(
+        [from.x, from.y, from.z],
+        [to.x, to.y, to.z],
+        foundation,
+    ))
 }
 
-fn corrected_deck_z_at_xy(
-    world_xy: [i32; 2],
+/// `ObjectClass::Distance @ 0x005F6360` from object `id` to `target`: both
+/// ends' GetCoords (virtual +0x48 at `0x005F6383` and `0x005F6391`,
+/// [`target_get_coords`]) through
+/// [`crate::util::native_x87::object_distance`], less a building Target's
+/// foundation. None where either object is gone.
+pub fn object_distance_to(
+    entities: &crate::sim::entity_store::EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
     terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    target: crate::sim::combat::TargetKind,
 ) -> Option<i32> {
-    let [x, y] = world_xy;
-    let packed = crate::util::lepton::lepton_to_cell_packed;
-    let terrain = terrain?;
-    let index = terrain.native_fixed_cell_index(packed(x), packed(y))?;
-    corrected_deck_z(terrain, NativeCellIdentity::Real(index))
+    let cells = terrain.map(NativeCellQuery::canonical);
+    let from = target_get_coords(
+        crate::sim::combat::TargetKind::Entity(id),
+        entities,
+        voxel_anims,
+        terrain_objects,
+        cells.as_ref(),
+    )?;
+    let (to, foundation) =
+        resolve_target_distance_endpoint(entities, voxel_anims, terrain_objects, terrain, target)?;
+    Some(crate::util::native_x87::object_distance(
+        [from.x, from.y, from.z],
+        [to.x, to.y, to.z],
+        foundation,
+    ))
 }
 
-/// Retained live high-bridge Z for a caller that already resolved its Cell.
-pub fn corrected_deck_z(terrain: &ResolvedTerrainGrid, cell: NativeCellIdentity) -> Option<i32> {
-    terrain
-        .corrected_high_bridge_deck_at(cell)
-        .map(|level| i32::from(level) * GROUND_LEVEL_HEIGHT_LEPTONS)
-}
 
-/// `ObjectClass::SetHeight @ 0x005F5FA0`'s Z for a sampled ground: the
-/// requested height gains the deck (`[0x00AC13BC]`) when OnBridge
-/// (`0x005F5FAB..0x005F5FB5`), then the ground under the Location
-/// (`0x00578080`) is added (`0x005F5FFB`, `0x005F6044`).
-pub(crate) fn z_at_height(ground: i32, height: i32, on_bridge: bool) -> i32 {
-    ground.wrapping_add(height).wrapping_add(if on_bridge {
-        BRIDGE_DECK_HEIGHT_LEPTONS
-    } else {
-        0
-    })
-}
-
-/// `ObjectClass::GetHeight @ 0x005F5F40` for a sampled ground: the Z less the
-/// ground and, OnBridge, the deck. The inverse of [`z_at_height`].
-pub fn height_at_z(z: i32, ground: i32, on_bridge: bool) -> i32 {
-    z.wrapping_sub(ground).wrapping_sub(if on_bridge {
-        BRIDGE_DECK_HEIGHT_LEPTONS
-    } else {
-        0
-    })
-}
 
 impl Simulation {
     /// `FootClass::SetLocation` in full: a marked object (`+0x74`) leaves its
@@ -1016,28 +715,102 @@ impl Simulation {
         coord: DriveCoord,
         rules: &crate::rules::ruleset::RuleSet,
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-        effects: &mut FrameEffects<'_>,
     ) {
-        let marked = self
-            .substrate
-            .entities
-            .get(id)
-            .is_some_and(|entity| entity.lifecycle.cell_marked());
-        if marked {
-            self.foot_mark_remove(id, rules, registry, effects);
-        }
-        foot_set_location(
-            &mut self.substrate.entities,
+        foot_set_location_marked(
+            self.playfield_bounds(),
+            self.object_placement_scope_depth(),
+            &mut self.substrate,
+            &self.interner,
+            &self.session,
+            &self.fog,
+            &mut self.lifecycle_test_events,
+            &mut self.houses,
+            &mut self.map.zone_grid,
+            &mut self.map.path_grid,
+            &self.map.structure_navigation_cells,
+            &mut self.map.resolved_terrain,
+            &mut self.map.overlay_grid,
+            &mut self.power_states,
+            &self.trigger_runtime,
             id,
             coord,
             rules,
-            &self.interner,
-        );
-        if marked {
-            self.foot_mark_put(id, rules, registry, effects);
-        }
+            registry,
+        )
     }
+}
 
+/// `FootClass::SetLocation` in full: a marked object (`+0x74`) leaves its
+/// cell through Mark(UP) and rejoins it through Mark(DOWN) around the
+/// write (`0x004DB83F..0x004DB866`); either way [`foot_set_location`]
+/// does the write and the OpenTopped riders.
+pub fn foot_set_location_marked(
+    playfield_bounds: Option<PlayfieldBounds>,
+    object_placement_scope_depth: u32,
+    substrate: &mut ObjectSubstrate,
+    interner: &crate::sim::intern::StringInterner,
+    session: &ScenarioSession,
+    fog: &FogState,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    houses: &mut Houses,
+    zone_grid_slot: &mut Option<ZoneGrid>,
+    path_grid_slot: &mut Option<std::sync::Arc<PathGrid>>,
+    structure_navigation_cells: &StructureNavigationCells,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    overlay_grid: &mut Option<OverlayGrid>,
+    power_states: &mut PowerStates,
+    triggers: &TriggerRuntime,
+    id: u64,
+    coord: DriveCoord,
+    rules: &crate::rules::ruleset::RuleSet,
+    registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+) {
+    let marked = substrate
+        .entities
+        .get(id)
+        .is_some_and(|entity| entity.lifecycle.cell_marked());
+    if marked {
+        foot_mark_remove(
+            playfield_bounds,
+            &mut *substrate,
+            interner,
+            &mut *lifecycle_test_events,
+            &mut *zone_grid_slot,
+            &mut *path_grid_slot,
+            structure_navigation_cells,
+            &mut *resolved_terrain,
+            &mut *overlay_grid,
+            id,
+            rules,
+            registry,
+        );
+    }
+    foot_set_location(&mut substrate.entities, id, coord, rules, interner);
+    if marked {
+        foot_mark_put(
+            playfield_bounds,
+            object_placement_scope_depth,
+            substrate,
+            interner,
+            session,
+            fog,
+            lifecycle_test_events,
+            houses,
+            zone_grid_slot,
+            path_grid_slot,
+            structure_navigation_cells,
+            resolved_terrain,
+            overlay_grid,
+            power_states,
+            triggers,
+            id,
+            rules,
+            registry,
+        );
+    }
+}
+
+impl Simulation {
     /// `ObjectClass::SetHeight @ 0x005F5FA0` for an object id. A marked object
     /// (`+0x74`) leaves its cell through its own Mark (vt+0x124, `0x005F5FC8`)
     /// before the Z write and marks again after it (`0x005F6009`), so a Foot
@@ -1053,21 +826,118 @@ impl Simulation {
         rules: &crate::rules::ruleset::RuleSet,
         effects: &mut FrameEffects<'_>,
     ) {
-        let mut context = crate::sim::world::UninitContext::new(rules).with_effects(effects);
-        let marked = self
-            .substrate
-            .entities
-            .get(id)
-            .is_some_and(|entity| entity.lifecycle.cell_marked());
-        if marked {
-            self.unmark_entity_remove(id, context.reborrow());
-        }
-        Self::set_object_height_unmarked(&mut self.substrate, &self.resolved_terrain, id, height);
-        if marked {
-            self.mark_entity_put(id, context);
-        }
+        set_object_height(
+            self.playfield_bounds(),
+            self.object_placement_scope_depth(),
+            &mut self.substrate,
+            &self.interner,
+            &self.building_upgrade_art_names,
+            &self.session,
+            &self.fog,
+            &mut self.lifecycle_test_events,
+            &mut self.houses,
+            &mut self.map.zone_grid,
+            &mut self.map.path_grid,
+            &mut self.map.structure_navigation_cells,
+            &mut self.map.resolved_terrain,
+            self.map.bridge_state.as_ref(),
+            &mut self.map.overlay_grid,
+            &mut self.map.smudge_grid,
+            &mut self.dirty_cells,
+            &mut self.power_states,
+            &self.trigger_runtime,
+            id,
+            height,
+            rules,
+            effects,
+        )
     }
+}
 
+/// `ObjectClass::SetHeight @ 0x005F5FA0` for an object id. A marked object
+/// (`+0x74`) leaves its cell through its own Mark (vt+0x124, `0x005F5FC8`)
+/// before the Z write and marks again after it (`0x005F6009`), so a Foot
+/// is prepended to its cell's list again and the cell recalculates. That
+/// happens at a crash impact (Fly `0x004CD7BF`, Jumpjet notice
+/// `0x007461B9`, Infantry notice `0x00522B7D`/`0x00522B8B`) and a fall's
+/// landing (`0x005F3F7A`). An unmarked object takes the Z write alone
+/// ([`Self::set_object_height_unmarked`]).
+pub(crate) fn set_object_height(
+    playfield_bounds: Option<PlayfieldBounds>,
+    object_placement_scope_depth: u32,
+    substrate: &mut ObjectSubstrate,
+    interner: &crate::sim::intern::StringInterner,
+    building_upgrade_art_names: &BuildingUpgradeArtNames,
+    session: &ScenarioSession,
+    fog: &FogState,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    houses: &mut Houses,
+    zone_grid_slot: &mut Option<ZoneGrid>,
+    path_grid_slot: &mut Option<std::sync::Arc<PathGrid>>,
+    structure_navigation_cells: &mut StructureNavigationCells,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    bridge_state: Option<&BridgeRuntimeState>,
+    overlay_grid: &mut Option<OverlayGrid>,
+    smudge_grid_slot: &mut Option<SmudgeGrid>,
+    dirty_cells: &mut DirtyCells,
+    power_states: &mut PowerStates,
+    triggers: &TriggerRuntime,
+    id: u64,
+    height: i32,
+    rules: &crate::rules::ruleset::RuleSet,
+    effects: &mut FrameEffects<'_>,
+) {
+    let mut context = crate::sim::world::UninitContext::new(rules).with_effects(effects);
+    let marked = substrate
+        .entities
+        .get(id)
+        .is_some_and(|entity| entity.lifecycle.cell_marked());
+    if marked {
+        unmark_entity_remove(
+            playfield_bounds,
+            &mut *substrate,
+            interner,
+            session,
+            &mut *lifecycle_test_events,
+            &mut *zone_grid_slot,
+            &mut *path_grid_slot,
+            &mut *structure_navigation_cells,
+            &mut *resolved_terrain,
+            bridge_state,
+            &mut *overlay_grid,
+            id,
+            context.reborrow(),
+        );
+    }
+    Simulation::set_object_height_unmarked(&mut *substrate, &*resolved_terrain, id, height);
+    if marked {
+        mark_entity_put_leaving_discovery(
+            playfield_bounds,
+            object_placement_scope_depth,
+            substrate,
+            interner,
+            building_upgrade_art_names,
+            session,
+            fog,
+            lifecycle_test_events,
+            houses,
+            zone_grid_slot,
+            path_grid_slot,
+            structure_navigation_cells,
+            resolved_terrain,
+            bridge_state,
+            overlay_grid,
+            smudge_grid_slot,
+            dirty_cells,
+            power_states,
+            triggers,
+            id,
+            context,
+        );
+    }
+}
+
+impl Simulation {
     /// SetHeight's unmarked arm (`0x005F6017..`): [`set_height`] for an
     /// object id. Hover's altitude step (`0x00513E74..0x00513E8C`) clears
     /// `+0x74` around its SetHeight, so it always takes this arm.

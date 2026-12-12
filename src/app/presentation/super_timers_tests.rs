@@ -193,8 +193,7 @@ fn each_line_prints_as_native() {
 
 /// Phobos `[AudioVisual] TimerBlinkColorScheme=`: the named `[Colors]` entry
 /// prints the blinking time; the key absent, or `none` (scheme -1), prints the
-/// native third entry.
-#[cfg(feature = "phobos")]
+/// native third entry. The switch, not the build, decides.
 #[test]
 fn timer_blink_color_scheme_selects_the_named_colors_entry() {
     let colors = "[Colors]\nGold=43,239,255\nGrey=0,0,131\nLightGrey=0,0,240\n";
@@ -214,6 +213,86 @@ fn timer_blink_color_scheme_selects_the_named_colors_entry() {
         blink_rgb_of("[AudioVisual]\nTimerBlinkColorScheme=Gold\n"),
         crate::rules::color_scheme::hsv_to_rgb([43, 239, 255])
     );
+    // The second entry's kind-1 runtime scheme is 2 (3 is its 53-shade
+    // twin); catching `R` without the `/ 2` mapping needs a nonzero
+    // `[Colors]` index.
+    assert_eq!(
+        blink_rgb_of("[AudioVisual]\nTimerBlinkColorScheme=Grey\n"),
+        crate::rules::color_scheme::hsv_to_rgb([0, 0, 131])
+    );
+    let ini = crate::rules::ini_parser::IniFile::from_str(&format!(
+        "{colors}[AudioVisual]\nTimerBlinkColorScheme=Gold\n"
+    ));
+    let mut off = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("rules read");
+    off.set_phobos_for_test(false);
+    assert_eq!(blink_rgb(&off), white);
+}
+
+/// The Scenario and blackout extension only runs when Phobos is on and the
+/// configured colour is not the native third `[Colors]` entry. Stock data,
+/// `none`, the native entry and a game with Phobos off all keep those lines
+/// static, as gamemd draws them.
+#[test]
+fn countdown_timer_blink_requires_a_custom_phobos_colour() {
+    let colors = "[Colors]\nGold=43,239,255\nGrey=0,0,131\nLightGrey=0,0,240\n";
+    let rules_of = |audio_visual: &str| {
+        let ini = crate::rules::ini_parser::IniFile::from_str(&format!("{colors}{audio_visual}"));
+        crate::rules::ruleset::RuleSet::from_ini(&ini).expect("rules read")
+    };
+    let enabled =
+        |rules: &crate::rules::ruleset::RuleSet| countdown_timer_blink(rules, blink_rgb(rules));
+    assert!(!enabled(&rules_of("")));
+    assert!(!enabled(&rules_of(
+        "[AudioVisual]\nTimerBlinkColorScheme=LightGrey\n"
+    )));
+    assert!(!enabled(&rules_of(
+        "[AudioVisual]\nTimerBlinkColorScheme=none\n"
+    )));
+    assert!(enabled(&rules_of(
+        "[AudioVisual]\nTimerBlinkColorScheme=Gold\n"
+    )));
+    let mut off = rules_of("[AudioVisual]\nTimerBlinkColorScheme=Gold\n");
+    off.set_phobos_for_test(false);
+    assert!(!enabled(&off));
+}
+
+/// A countdown line resets while it has time left, then flips on at its first
+/// `00:00` draw and every second on after that. Scenario and blackout lines
+/// only get this owner when the extension is enabled.
+#[test]
+fn scenario_and_blackout_blink_on_the_final_second() {
+    let mut blinks = TimerBlinks::default();
+    let scenario_running = TimerLine {
+        source: TimerSource::Scenario,
+        seconds: 1,
+    };
+    let scenario_zero = TimerLine {
+        source: TimerSource::Scenario,
+        seconds: 0,
+    };
+    let blink = blink_for_line(&scenario_running, &mut blinks, true).expect("scenario blink");
+    assert!(!blink.step_countdown(1, 5_000));
+    assert_eq!((blink.on, blink.deadline_ms), (false, 0));
+    assert!(blink.step_countdown(0, 5_000));
+    assert_eq!((blink.on, blink.deadline_ms), (true, 6_000));
+    assert!(blink.step_countdown(0, 5_999));
+    assert!(!blink.step_countdown(0, 6_000));
+    assert!(!blink.step_countdown(1, 6_001));
+    assert_eq!((blink.on, blink.deadline_ms), (false, 0));
+    assert!(blink_for_line(&scenario_zero, &mut blinks, false).is_none());
+
+    let blackout = TimerLine {
+        source: TimerSource::Blackout(house(0)),
+        seconds: 1,
+    };
+    let blink = blink_for_line(&blackout, &mut blinks, true).expect("blackout blink");
+    assert!(!blink.step_countdown(1, 5_000));
+    assert!(blink.step_countdown(0, 5_000));
+    let zero = TimerLine {
+        source: TimerSource::Blackout(house(0)),
+        seconds: 0,
+    };
+    assert!(blink_for_line(&zero, &mut blinks, false).is_none());
 }
 
 /// A new grant clears the blink (`+0x40`, Grant `0x006CB580`) but leaves its
@@ -264,7 +343,7 @@ fn small_timer_lists_keep_native_rows_and_no_control() {
         seconds: 20,
     });
     let mut dock = TimerDock::default();
-    let rows = dock.rows(&lines, Some(house(0)), [800, 600], 12, true);
+    let rows = dock.rows(&lines, Some(house(0)), [800, 600], 0, 12, true);
     assert_eq!(rows, (0..8).map(DockRow::Line).collect::<Vec<_>>());
     assert!(dock.toggle_rect().is_none());
     assert!(!dock.wheel(790, 590, -1.0));
@@ -276,7 +355,7 @@ fn small_timer_lists_keep_native_rows_and_no_control() {
 fn sixty_supers_with_the_option_off_stack_every_line() {
     let lines = dock_lines(60);
     let mut dock = TimerDock::default();
-    let rows = dock.rows(&lines, Some(house(29)), [800, 600], 12, false);
+    let rows = dock.rows(&lines, Some(house(29)), [800, 600], 0, 12, false);
     assert_eq!(rows, (0..60).map(DockRow::Line).collect::<Vec<_>>());
     assert!(dock.toggle_rect().is_none());
 }
@@ -292,7 +371,7 @@ fn sixty_supers_fold_page_and_shrink_without_losing_local_or_mission_rows() {
         },
     );
     let mut dock = TimerDock::default();
-    let rows = dock.rows(&lines, Some(house(29)), [800, 600], 12, true);
+    let rows = dock.rows(&lines, Some(house(29)), [800, 600], 0, 12, true);
     assert_eq!(
         rows,
         vec![
@@ -309,20 +388,78 @@ fn sixty_supers_fold_page_and_shrink_without_losing_local_or_mission_rows() {
     let rect = dock.toggle_rect().unwrap();
     assert!(rect.y >= 0 && rect.y + rect.h <= 600);
     dock.toggle();
-    let expanded = dock.rows(&lines, Some(house(29)), [800, 600], 12, true);
+    let expanded = dock.rows(&lines, Some(house(29)), [800, 600], 0, 12, true);
     assert_eq!(expanded.len(), 12); // mission + arrow + two local + eight others
     assert_eq!(expanded[1], DockRow::Toggle);
     dock.scroll_rows
         .push(crate::ui::shell::geom::RectPx::new(700, 500, 97, 14));
     assert!(!dock.wheel(699, 505, -1.0));
     assert!(dock.wheel(750, 505, -1.0));
-    let scrolled = dock.rows(&lines, Some(house(29)), [800, 600], 12, true);
+    let scrolled = dock.rows(&lines, Some(house(29)), [800, 600], 0, 12, true);
     assert!(!scrolled.contains(&DockRow::Line(1)));
     assert!(scrolled.contains(&DockRow::Line(9)));
     assert!(scrolled.contains(&DockRow::Line(59)) && scrolled.contains(&DockRow::Line(60)));
     dock.offset = usize::MAX;
-    let end = dock.rows(&lines, Some(house(29)), [800, 600], 12, true);
+    let end = dock.rows(&lines, Some(house(29)), [800, 600], 0, 12, true);
     assert!(end.contains(&DockRow::Line(58)));
-    dock.rows(&lines[..7], Some(house(0)), [800, 600], 12, true);
+    dock.rows(&lines[..7], Some(house(0)), [800, 600], 0, 12, true);
     assert!(!dock.expanded && dock.offset == 0 && dock.toggle_rect().is_none());
+}
+
+#[test]
+fn compact_timers_stop_below_top_inset() {
+    let lines = dock_lines(12);
+    let mut dock = TimerDock::default();
+    dock.toggle();
+    // 600 px tall with a 502 px top inset leaves 98 px = 7 rows (14 px each),
+    // minus 1 row for the toggle -> at most 6 timer rows + 1 toggle = 7 rows
+    // instead of the usual 10 expanded rows.
+    let rows = dock.rows(&lines, Some(house(0)), [800, 600], 502, 12, true);
+    assert_eq!(rows.len(), 7);
+    assert!(rows.contains(&DockRow::Toggle));
+}
+
+#[test]
+fn touch_hud_rects_ignore_malformed_inputs_and_guide_timer_box() {
+    use crate::app::presentation::state::TouchHudRects;
+
+    let mut rects = TouchHudRects::default();
+    // Missing/zero/non-finite external JSON values must not collapse the timer box.
+    rects.set_safe(0.0, 0.0, 0.0, 0.0);
+    rects.set_safe(f32::INFINITY, 0.0, 0.5, 0.5);
+    rects.set_dock(true, -5.0, 0.0, 0.2, 0.1);
+    rects.set_drawer(true, 0.5, 0.2, f32::NAN, 0.5);
+    assert!(rects.is_empty());
+
+    // Fallback bottom inset applies when no touch HUD rects are reported.
+    assert_eq!(
+        timer_view_box([0, 0, 1000, 600], [1000.0, 600.0], Some(rects), 52),
+        ([1000, 548], 0)
+    );
+
+    // Safe area + bottom dock: align right edge to dock + RIGHT_MARGIN, bottom above dock.
+    rects.set_safe(0.02, 0.03, 0.96, 0.94);
+    rects.set_dock(true, 0.5, 0.9, 0.45, 0.07);
+    assert_eq!(
+        timer_view_box([0, 0, 1000, 600], [1000.0, 600.0], Some(rects), 0),
+        ([950 + RIGHT_MARGIN, 534], 18)
+    );
+
+    // Top-docked row: timers sit in safe area's bottom right and stop below dock's bottom.
+    rects.set_dock(true, 0.5, 0.1, 0.45, 0.07);
+    assert_eq!(
+        timer_view_box([0, 0, 1000, 600], [1000.0, 600.0], Some(rects), 0),
+        ([980, 582], 108)
+    );
+
+    // Open drawer overrides dock/safe right and bottom, and drops top_inset.
+    rects.set_drawer(true, 0.65, 0.2, 0.33, 0.7);
+    assert_eq!(
+        timer_view_box([0, 0, 1000, 600], [1000.0, 600.0], Some(rects), 0),
+        ([644, 540], 0)
+    );
+    rects.set_drawer(false, 0.0, 0.0, 0.0, 0.0);
+    assert!(rects.drawer().is_none());
+    rects.clear();
+    assert!(rects.is_empty());
 }

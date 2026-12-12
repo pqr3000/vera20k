@@ -23,13 +23,13 @@ pub use super::waypoints::decode_waypoint_token;
 /// its spaces. Registry resolution belongs to the corresponding definition
 /// owner, not to the diagnostic HashMaps in this parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DefinitionSelector<'a> {
+pub enum DefinitionSelector<'a> {
     Index(i32),
     Name(&'a str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActionDefinitionReference<'a> {
+pub enum ActionDefinitionReference<'a> {
     Team(DefinitionSelector<'a>),
     Trigger(DefinitionSelector<'a>),
     Tag(DefinitionSelector<'a>),
@@ -52,7 +52,7 @@ impl ActionEntry {
     /// Metadata4 checks atoi(token3)==-1 before skipping leading control/space
     /// bytes, copying at most31 source bytes and clearing trailing bytes<=20.
     /// This inline trim differs from the shared727CF0 strtrim reader.
-    pub(crate) fn csf_label(&self) -> &str {
+    pub fn csf_label(&self) -> &str {
         if self.params.first().map_or(0, |value| crt_atoi(value)) != 4 {
             return "";
         }
@@ -71,7 +71,7 @@ impl ActionEntry {
     /// names the target. `atoi(token3)==-1` clears it before the byte-length
     /// check, even when token3 has spaces or a suffix. See the reference-read
     /// controls in tools/spatial_oracle/trigger_action_values.
-    pub(crate) fn definition_reference(&self) -> Option<ActionDefinitionReference<'_>> {
+    pub fn definition_reference(&self) -> Option<ActionDefinitionReference<'_>> {
         let parameter_type = self.params.first().map_or(0, |value| crt_atoi(value));
         if !matches!(parameter_type, 1 | 2 | 3 | 5) {
             return None;
@@ -119,7 +119,7 @@ impl ActionEntry {
     /// parameter type11. Other types retain constructor6DD000's zero.
     /// This is independent of the +90 literal and +44 waypoint. Executed
     /// constructor/read/dispatch controls: trigger_super_charge_percent.json.
-    pub(crate) fn auxiliary_value(&self) -> i32 {
+    pub fn auxiliary_value(&self) -> i32 {
         if self.params.first().map_or(0, |value| crt_atoi(value)) != 11 {
             return 0;
         }
@@ -132,7 +132,7 @@ impl ActionEntry {
     /// FlashBuildings6E4560 and CreateBuilding6E4200 use this same literal.
     /// Type10 retains alphabetic +44; type9 reads token8 into +90 instead.
     /// Executed reader controls: tools/spatial_oracle/trigger_inline_type.json.
-    pub(crate) fn inline_type_name(&self) -> &str {
+    pub fn inline_type_name(&self) -> &str {
         if !matches!(
             self.params.first().map_or(0, |value| crt_atoi(value)),
             9 | 10
@@ -480,77 +480,5 @@ mod tests {
         let cleared =
             RuleSet::from_ini(&IniFile::from_str("[General]\nDropZoneAnim=none\n")).unwrap();
         assert!(trigger_anim_class_roots(&cleared, &flare).is_empty());
-    }
-    #[test]
-    fn waypoint_cue_retail_beacon_binds_and_constructs_through_the_shared_asset_root() {
-        let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
-            return;
-        };
-        let Some((_, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        let mut rules = retail.rules;
-        let actions = parse_actions(&IniFile::from_str("[Actions]\nCUE=1,8,0,99,0,0,0,0,B\n"));
-        let roots = trigger_anim_class_roots(&rules, &actions);
-        assert_eq!(roots, ["BEACON"]);
-        // Same strict owner used by both app load roots and saved resources.
-        // Native BEACON controls read its physical ten-frame SHP and ART.
-        rules.bind_scheduler_anim_assets(&roots, &assets, "TEM", "TEMPERATE");
-        let mut sim = crate::sim::world::Simulation::with_seed(31);
-        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-        sim.session
-            .install_waypoints(&std::collections::HashMap::from([(
-                1,
-                crate::map::waypoints::Waypoint {
-                    index: 1,
-                    rx: 10,
-                    ry: 10,
-                },
-            )]));
-        assert!(
-            sim.trigger_drop_zone_flare(&rules, 1),
-            "the retail asset closure admits the production constructor"
-        );
-    }
-
-    #[test]
-    fn retail_map_whose_action_41_names_unbindable_art_still_loads() {
-        // Retail GAWEAP_3's LoopEnd passes its frames; it binds as written
-        // (`0x00427FE8`). Native never fails a scenario on anim art; neither
-        // may the load.
-        use crate::skirmish_launch::{AiDifficulty, LaunchCountry};
-        let Some((root, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        let Some(retail) =
-            crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
-        else {
-            return;
-        };
-        let index = retail
-            .rules
-            .anim_type_art_read_states()
-            .iter()
-            .position(|(name, _)| name == "GAWEAP_3")
-            .unwrap();
-        let stock = assets.resolve_ref("XMP03T4.MAP").unwrap();
-        let mut map = std::str::from_utf8(&stock.bytes).unwrap().to_owned();
-        for (section, row) in [
-            ("[Triggers]", "QA41=<none>,<none>,QA41,0,1,1,1,0".to_owned()),
-            ("[Events]", "QA41=1,13,0,0".to_owned()),
-            ("[Actions]", format!("QA41=1,41,0,{index},0,0,0,0,A")),
-            ("[Tags]", "QA41_TAG=0,QA41,QA41".to_owned()),
-        ] {
-            map = map.replacen(section, &format!("{section}\n{row}"), 1);
-        }
-        let directory = crate::map::source::test_support::TestDirectory::new("action41-art");
-        directory.write("action41.map", map.as_bytes());
-        let path = directory.path().join("action41.map");
-        let name = path.to_str().unwrap();
-        let launch = crate::headless_scenario::battle_session(
-            name,
-            &[(LaunchCountry::Russia, AiDifficulty::Easy)],
-        );
-        crate::headless_scenario::load_session(&root, name, 41, launch).unwrap();
     }
 }

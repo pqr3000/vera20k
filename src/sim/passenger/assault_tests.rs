@@ -12,6 +12,7 @@ use crate::sim::command::{Command, CommandEnvelope};
 use crate::sim::house_state::HouseState;
 use crate::sim::pathfinding::PathGrid;
 use crate::sim::world::Simulation;
+use crate::sim::world::intern_rule_type_ids;
 
 pub(crate) struct AssaultScene {
     pub(crate) rules: RuleSet,
@@ -49,7 +50,7 @@ pub(crate) fn ordered_assault(extra: &str) -> Option<AssaultScene> {
         sim.houses
             .register(HouseState::new(id, side, Some(id), human, 10_000, 10));
     }
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     sim.resolve_rule_animation_lists(&rules);
     let spawn = |sim: &mut Simulation, kind: &str, owner: &str, rx: u16, ry: u16| {
@@ -160,7 +161,7 @@ fn an_assaulter_kills_the_occupants_of_an_enemy_building() {
         .filter(|(_, anim)| sim.interner.resolve(anim.type_id()) == "UCBLOOD")
         .count();
     assert_eq!(splashes, 2);
-    let (russians, americans) = if scene.rules.ares_form() {
+    let (russians, americans) = if scene.rules.books_assault_kills_to_assaulter() {
         ((0, 2), (2, 0))
     } else {
         ((2, 0), (0, 2))
@@ -169,22 +170,15 @@ fn an_assaulter_kills_the_occupants_of_an_enemy_building() {
     assert_eq!(scene.stats("Americans"), americans);
 }
 
-/// Ares `Assaulter.Level` (`10016FD0`, hook `0x00457DB7`): a bunker of
-/// level 1 refuses a level-0 assaulter, who is turned away at its door
-/// (the conscripts inside keep shooting him) and kills nobody.
+/// Fix Original Gameplay Bugs books the cleared occupants to Boris without
+/// Ares (`1005C510`, hook `0x004586D6`).
 #[test]
-fn a_higher_assaulter_level_keeps_the_assaulter_out() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let Some(mut scene) = ordered_assault("[NABNKR]\nAssaulter.Level=1\n") else {
+fn fix_original_bugs_books_the_cleared_occupants_to_the_assaulter() {
+    let Some(mut scene) = ordered_assault("") else {
         return;
     };
-    assert!(!scene.run_until_cleared(150));
-    assert_eq!(scene.occupant_count(), 2);
-    let sim = &scene.sim;
-    assert!(
-        !sim.substrate
-            .anims
-            .iter()
-            .any(|(_, anim)| sim.interner.resolve(anim.type_id()) == "UCBLOOD")
-    );
+    scene.rules.general.fix_original_bugs = true;
+    assert!(scene.run_until_cleared(300), "Boris clears the bunker");
+    assert_eq!(scene.stats("Russians"), (0, 2));
+    assert_eq!(scene.stats("Americans"), (2, 0));
 }

@@ -62,7 +62,6 @@ fn fixture(kind: LocomotorKind) -> Simulation {
     entity.lifecycle.set_in_limbo_for_test(false);
     entity.lifecycle.set_cell_marked_for_test(true);
     entity.locomotor = Some(LocomotorState::for_test_kind(kind));
-    entity.mover_facts.set_drive_accelerates_for_test(false);
     match kind {
         LocomotorKind::Drive => assert!(
             entity
@@ -81,8 +80,14 @@ fn fixture(kind: LocomotorKind) -> Simulation {
         LocomotorKind::Walk => {}
         _ => unreachable!(),
     }
+    let id = entity.stable_id();
     sim.substrate.entities.insert(entity);
-    *sim.substrate.occupancy = OccupancyGrid::rebuild(&sim.substrate.entities);
+    sim.substrate
+        .entities
+        .mover_facts_mut_for_test(id)
+        .unwrap()
+        .set_drive_accelerates_for_test(false);
+    sim.substrate.occupancy = OccupancyGrid::rebuild(&sim.substrate.entities);
     sim
 }
 
@@ -129,7 +134,10 @@ fn accepted_direct_and_regular_orders_keep_signed_rules_delays_and_retry_word() 
                     path_runtime.set_retries_left_for_test(u32::MAX);
                     let timing = DestinationTiming::from_rules(frame, &rules);
                     match command {
-                        0 => timing.accept(sim.substrate.entities.get_mut(1).unwrap()),
+                        0 => super::movement_commands::accept_destination_timing(
+                            timing,
+                            sim.substrate.entities.get_mut(1).unwrap(),
+                        ),
                         1 => {
                             sim.session.set_binary_frame_for_test(frame);
                             sim.assign_destination_represented(
@@ -261,7 +269,10 @@ fn rules_driven_sentinel_timers_survive_snapshot_and_same_frame_process() {
         sim.session.set_tick_for_test(u64::from(u32::MAX));
         assert_eq!(rules.general.path_delay_ticks(), expected_path);
         let entity = sim.substrate.entities.get_mut(1).unwrap();
-        DestinationTiming::from_rules(u32::MAX, &rules).accept(entity);
+        super::movement_commands::accept_destination_timing(
+            DestinationTiming::from_rules(u32::MAX, &rules),
+            entity,
+        );
         entity
             .navigation
             .path_runtime_mut()
@@ -275,7 +286,7 @@ fn rules_driven_sentinel_timers_survive_snapshot_and_same_frame_process() {
         assert_eq!(expected.1, CdTimer::from_raw(-1, 65536));
         // Native in-scenario load resets Scenario RNG to Seed0. Compare timer
         // persistence with both simulations on that same lifecycle boundary.
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(0);
+        sim.scenario_rng = crate::sim::rng::SimRng::new(0);
         let bytes = GameSnapshot::save(&sim, 1, rules.simulation_config_hash(), "Foot timers", 0);
         let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
         assert_eq!(restored.state_hash(), sim.state_hash());

@@ -56,15 +56,15 @@ const players = sources.length;
 const retail = files(resolve(opts.ra2));
 const modFiles = opts.mod ? files(resolve(opts.mod)) : [];
 const modName = opts.mod ? resolve(opts.mod).split(sep).pop() : '';
-// A --threads package needs shared memory, so the pages are cross-origin
-// isolated (as tools/wasm/serve.py serves them) and start the worker pool.
+// Every package reads the retail files through shared memory
+// (src/web/retail_reader.js), so the pages are cross-origin isolated (as
+// tools/wasm/serve.py serves them); a --threads package also starts the
+// worker pool.
 const threads = readFileSync(join(resolve(opts.dist), 'pkg', 'vera20k.js'), 'utf8').includes('initThreadPool');
 // SIM_THREAD=1|always, or one value per source (`always,0`): a --threads
 // page's simulation worker setting (set_simulation_thread); off by default.
 const simThreads = threads && process.env.SIM_THREAD ? process.env.SIM_THREAD.split(',') : [];
-const isolation = threads
-  ? { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp' }
-  : {};
+const isolation = { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp' };
 const done = new Map();
 const played = new Set();
 const log = (...args) => console.log(new Date().toISOString(), ...args);
@@ -125,6 +125,18 @@ const server = createServer((request, response) => {
   if (url.pathname.startsWith('/e2e/mod/')) return serve(response, under(opts.mod, url.pathname.slice('/e2e/mod'.length)));
   const launch = /^\/e2e\/p(\d+)\/(spawn\.ini|spawnmap\.ini)$/.exec(url.pathname);
   if (launch) return serve(response, join(out, `p${launch[1]}`, launch[2]));
+  // The bots spawn-e2e.mjs copied into the player's Bots folder (--bots),
+  // which the page imports (import_bot_file).
+  const bots = /^\/e2e\/p(\d+)\/bots\.json$/.exec(url.pathname);
+  if (bots) {
+    const folder = join(out, `p${bots[1]}`, 'Bots');
+    response.writeHead(200, { 'content-type': 'application/json', ...isolation });
+    const files = existsSync(folder) ? readdirSync(folder).filter((file) => /\.wasm$/i.test(file)) : [];
+    response.end(JSON.stringify(files));
+    return;
+  }
+  const bot = /^\/e2e\/p(\d+)\/Bots\/([^/]+)$/.exec(url.pathname);
+  if (bot) return serve(response, under(join(out, `p${bot[1]}`, 'Bots'), `/${bot[2]}`));
   return serve(response, under(opts.dist, url.pathname === '/' ? '/index.html' : url.pathname));
 });
 

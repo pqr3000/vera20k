@@ -1,0 +1,2015 @@
+use super::*;
+use crate::sim::vera_commander::production::buildable;
+
+/// Whether unit `id` rides in `transport`.
+fn aboard(sim: &Simulation, id: u64, transport: u64) -> bool {
+    sim.entities()
+        .get(id)
+        .is_some_and(|entity| entity.passenger_role().inside_transport_id() == Some(transport))
+}
+
+/// Transports carry land units over the water to the enemy: each one at
+/// home boards the strongest units that fit, they cross together once the
+/// landing force is worth sending, unload at a landing place on the
+/// target's shore with the fewest defenses near, and come back for more.
+/// Returns the units boarding, which the army leaves to them.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the think's inputs, kept explicit"
+)]
+pub(super) fn ferry(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    state: &mut ArmyState,
+    orders: &mut Orders<'_>,
+    walkers: &[&Own],
+    transports: &[&Own],
+    buildings: &[(u64, (u16, u16), InternedId)],
+    unexplored: &[(u16, u16)],
+    home_reaches: &[Reach],
+    log: &mut Vec<String>,
+) -> Vec<u64> {
+    let frame = view.frame;
+    let own = |id: u64| view.own.iter().find(|object| object.id == id);
+    // Trips of transports that are gone end; passengers that are gone leave.
+    state.trips.retain(|trip| {
+        transports
+            .iter()
+            .any(|transport| transport.id == trip.transport)
+    });
+    for trip in &mut state.trips {
+        let transport = trip.transport;
+        trip.passengers
+            .retain(|&id| own(id).is_some() || aboard(sim, id, transport));
+    }
+    // The targets over the water: the enemy buildings no unit at home
+    // reaches, best first, and while no enemy building is known the start
+    // places not yet seen that no unit at home reaches, nearest first.
+    let over_land = |cell: (u16, u16)| {
+        home_reaches.is_empty()
+            || home_reaches
+                .iter()
+                .any(|&reach| reaches(sim, reach, cell, 5))
+    };
+    let over_water: Vec<&(u64, (u16, u16), InternedId)> = buildings
+        .iter()
+        .filter(|(_, cell, _)| !over_land(*cell))
+        .collect();
+    // While the land army reaches some of them, it fights those first.
+    let over_water: Vec<&(u64, (u16, u16), InternedId)> = if over_water.len() == buildings.len() {
+        over_water
+    } else {
+        Vec::new()
+    };
+    let mut targets: Vec<(i64, u64, (u16, u16))> = over_water
+        .iter()
+        .map(|&&(id, cell, type_id)| {
+            let defense = enemy_near(memory, profiles, cell, tuning.guard_radius, true);
+            let distance = i64::from(isqrt(distance_sq(cell, view.base_center)));
+            let score = building_worth(sim, rules, type_id) * 1000 / (1000 + defense.value) * 100
+                / (40 + distance);
+            (score, id, cell)
+        })
+        .collect();
+    targets.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    if buildings.is_empty() {
+        let mut starts: Vec<(u16, u16)> = unexplored
+            .iter()
+            .copied()
+            .filter(|&cell| !over_land(cell))
+            .collect();
+        starts.sort_by_key(|&cell| (distance_sq(cell, view.base_center), cell));
+        targets.extend(starts.into_iter().map(|cell| (0, cell_key(cell), cell)));
+    }
+    // The target it goes for stays while it is one.
+    if let Some(current) = state.landing_target
+        && let Some(index) = targets.iter().position(|&(_, id, _)| id == current)
+    {
+        let kept = targets.remove(index);
+        targets.insert(0, kept);
+    }
+    let Some(&(_, target_id, _)) = targets.first() else {
+        // Nothing over the water: trips not yet under way end at home.
+        for trip in &mut state.trips {
+            if matches!(trip.leg, Leg::Boarding | Leg::Ready) {
+                if own(trip.transport).is_some_and(|transport| transport.passengers > 0) {
+                    orders.unload(trip.transport);
+                }
+                trip.leg = Leg::Returning;
+                trip.frame = frame;
+            }
+        }
+        state.trips.retain(|trip| trip.leg != Leg::Returning);
+        state.landing = None;
+        state.landing_target = None;
+        return Vec::new();
+    };
+    if transports.is_empty() {
+        return Vec::new();
+    }
+    // The landing place, chosen again for a new target, or every 900 frames
+    // while no trip is under way: the first target with one. A target
+    // without one keeps the place it had.
+    let under_way = state
+        .trips
+        .iter()
+        .any(|trip| matches!(trip.leg, Leg::Crossing | Leg::Landing));
+    if state.landing_target != Some(target_id)
+        || state.landing.is_none()
+        || (!under_way && frame % 900 < tuning.think_frames.max(1) as u32)
+    {
+        let carrier = transports
+            .iter()
+            .find_map(|transport| reach_of(sim, profiles, transport));
+        let found = carrier.and_then(|carrier| {
+            targets.iter().take(4).find_map(|&(_, id, cell)| {
+                landing_cell(sim, memory, profiles, orders, cell, carrier)
+                    .map(|landing| (id, cell, landing))
+            })
+        });
+        if let Some((id, cell, landing)) = found {
+            if state.landing != Some(landing) {
+                log.push(format!(
+                    "ferry: {} at {:?} is over the water; landing at {:?}",
+                    memory
+                        .objects
+                        .get(&id)
+                        .map_or("the start place", |object| sim
+                            .interner()
+                            .resolve(object.type_id)),
+                    cell,
+                    landing
+                ));
+            }
+            state.landing = Some(landing);
+            state.landing_target = Some(id);
+        } else if !targets
+            .iter()
+            .any(|&(_, id, _)| Some(id) == state.landing_target)
+        {
+            // The old target is gone or seen, and no new one has a landing.
+            state.landing = None;
+            state.landing_target = None;
+        }
+    }
+    let Some(landing) = state.landing else {
+        return Vec::new();
+    };
+    // Transports at home without a trip board the strongest units that fit,
+    // once half a load is there.
+    let home_radius = isqrt(distance_sq(state.rally, view.base_center)) + tuning.base_radius;
+    let mut taken: Vec<u64> = state
+        .trips
+        .iter()
+        .flat_map(|trip| trip.passengers.iter().copied())
+        .collect();
+    let mut candidates: Vec<&Own> = walkers
+        .iter()
+        .copied()
+        .filter(|unit| distance_sq(unit.cell, view.base_center) <= home_radius * home_radius)
+        .collect();
+    candidates.sort_by_key(|unit| {
+        (
+            std::cmp::Reverse(profiles.get(unit.type_id).map_or(0, |p| p.cost)),
+            unit.id,
+        )
+    });
+    for transport in transports {
+        if state
+            .trips
+            .iter()
+            .any(|trip| trip.transport == transport.id)
+        {
+            continue;
+        }
+        let Some(profile) = profiles.get(transport.type_id) else {
+            continue;
+        };
+        if distance_sq(transport.cell, view.base_center) > home_radius * home_radius {
+            orders.move_to(state, &[transport], state.rally);
+            continue;
+        }
+        let mut load = Vec::new();
+        let mut used = 0;
+        for unit in &candidates {
+            if taken.contains(&unit.id) {
+                continue;
+            }
+            let size = profiles.get(unit.type_id).map_or(1, |p| p.size);
+            if size > profile.size_limit.max(1) || used + size > profile.passengers {
+                continue;
+            }
+            used += size;
+            load.push(unit.id);
+        }
+        if load.is_empty() || used * 2 < profile.passengers {
+            continue;
+        }
+        taken.extend(load.iter().copied());
+        state.trips.push(Trip {
+            transport: transport.id,
+            passengers: load,
+            leg: Leg::Boarding,
+            frame,
+        });
+    }
+    // Boarding: the passengers walk in; those that take too long stay.
+    let mut boarding = Vec::new();
+    for index in 0..state.trips.len() {
+        if state.trips[index].leg != Leg::Boarding {
+            continue;
+        }
+        let transport = state.trips[index].transport;
+        let outside: Vec<&Own> = state.trips[index]
+            .passengers
+            .iter()
+            .filter_map(|&id| own(id))
+            .collect();
+        let inside = state.trips[index]
+            .passengers
+            .iter()
+            .any(|&id| aboard(sim, id, transport));
+        let late = frame.saturating_sub(state.trips[index].frame) > 900;
+        if outside.is_empty() || late {
+            let trip = &mut state.trips[index];
+            trip.passengers.retain(|&id| aboard(sim, id, transport));
+            trip.leg = if inside { Leg::Ready } else { Leg::Returning };
+            trip.frame = frame;
+        } else {
+            boarding.extend(outside.iter().map(|unit| unit.id));
+            if let Some(carrier) = own(transport)
+                && distance_sq(carrier.cell, state.rally) > 16
+            {
+                orders.move_to(state, &[carrier], state.rally);
+            }
+            orders.enter(state, &outside, transport);
+        }
+    }
+    // Crossing together, once the landing force is worth sending, every
+    // transport is loaded, or the first has waited long.
+    let ready: Vec<usize> = (0..state.trips.len())
+        .filter(|&index| state.trips[index].leg == Leg::Ready)
+        .collect();
+    let still_boarding = state.trips.iter().any(|trip| trip.leg == Leg::Boarding);
+    let ready_value: i64 = ready
+        .iter()
+        .flat_map(|&index| state.trips[index].passengers.iter())
+        .filter_map(|&id| sim.entities().get(id))
+        .filter_map(|entity| profiles.get(entity.type_ref()))
+        .map(|profile| i64::from(profile.cost))
+        .sum();
+    let waited = ready
+        .iter()
+        .map(|&index| frame.saturating_sub(state.trips[index].frame))
+        .max()
+        .unwrap_or(0);
+    let all_loaded = transports.iter().all(|transport| {
+        state
+            .trips
+            .iter()
+            .any(|trip| trip.transport == transport.id)
+    });
+    // The landing force against what it knows near the landing: one too
+    // weak to win there waits at home for more, or for the ships and
+    // fliers to break the defenses there.
+    let mut landing_force = Force::default();
+    for &index in &ready {
+        for &id in &state.trips[index].passengers {
+            if let Some(entity) = sim.entities().get(id)
+                && let Some(profile) = profiles.get(entity.type_ref())
+            {
+                landing_force.add(entity.type_ref(), profile, entity.health.current());
+            }
+        }
+    }
+    let defense = enemy_near(memory, profiles, landing, tuning.guard_radius, true);
+    let odds = ratio(&landing_force, &defense, profiles);
+    let strong = !tuning.ferry_odds || odds >= i64::from(tuning.attack_percent);
+    // A landing force smaller than an attack only feeds the enemy one load
+    // at a time, so the transports wait for each other.
+    if !ready.is_empty()
+        && !still_boarding
+        && strong
+        && (ready_value >= i64::from(tuning.min_attack_value) || all_loaded || waited > 1800)
+    {
+        log.push(format!(
+            "ferry: {} transports carry units worth {} to {:?} (odds {}% against {} there)",
+            ready.len(),
+            ready_value,
+            landing,
+            odds,
+            defense.value
+        ));
+        for &index in &ready {
+            state.trips[index].leg = Leg::Crossing;
+            state.trips[index].frame = frame;
+        }
+    }
+    // Crossing, landing and coming home.
+    for index in 0..state.trips.len() {
+        let trip = state.trips[index].clone();
+        let Some(transport) = own(trip.transport) else {
+            continue;
+        };
+        match trip.leg {
+            Leg::Crossing => {
+                let there = distance_sq(transport.cell, landing) <= 9;
+                let stuck = frame.saturating_sub(trip.frame) > 3000
+                    || (transport.mission.is_none_or(|mission| {
+                        matches!(
+                            mission,
+                            MissionType::Guard | MissionType::Sleep | MissionType::Stop
+                        )
+                    }) && frame.saturating_sub(trip.frame) > 450
+                        && distance_sq(transport.cell, landing) <= 15 * 15);
+                if there || stuck {
+                    orders.unload(transport.id);
+                    state.trips[index].leg = Leg::Landing;
+                    state.trips[index].frame = frame;
+                } else {
+                    orders.move_to(state, &[transport], landing);
+                }
+            }
+            Leg::Landing => {
+                if transport.passengers == 0 {
+                    state.trips[index].leg = Leg::Returning;
+                    state.trips[index].frame = frame;
+                    state.trips[index].passengers.clear();
+                } else if frame.saturating_sub(trip.frame) > 300 {
+                    // It stopped short of the landing place, out on the
+                    // water: it drives on to unload there.
+                    if distance_sq(transport.cell, landing) > 9 {
+                        state.trips[index].leg = Leg::Crossing;
+                        orders.move_to(state, &[transport], landing);
+                    } else {
+                        orders.unload(transport.id);
+                    }
+                    state.trips[index].frame = frame;
+                }
+            }
+            Leg::Returning => orders.move_to(state, &[transport], state.rally),
+            Leg::Boarding | Leg::Ready => {}
+        }
+    }
+    state.trips.retain(|trip| {
+        trip.leg != Leg::Returning
+            || own(trip.transport).is_some_and(|transport| {
+                distance_sq(transport.cell, state.rally) > 64
+                    && frame.saturating_sub(trip.frame) < 3000
+            })
+    });
+    boarding
+}
+
+/// Where transports land for `target`: land that reaches the target, that
+/// a transport of `carrier` reach gets to, with the fewest enemy defenses
+/// and units near, the nearer the better.
+fn landing_cell(
+    sim: &Simulation,
+    memory: &Memory,
+    profiles: &Profiles,
+    orders: &Orders<'_>,
+    target: (u16, u16),
+    carrier: Reach,
+) -> Option<(u16, u16)> {
+    let land = zone_cell(sim, MovementZone::Normal, target)
+        .and_then(|cell| reach_at(sim, MovementZone::Normal, cell))?;
+    let grid = sim.zone_grid()?;
+    let land_map = grid.map_for(land.zone)?;
+    let carrier_map = grid.map_for(carrier.zone)?;
+    let mut best: Option<(i64, (u16, u16))> = None;
+    for r in 4..=30i32 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() != r && dy.abs() != r {
+                    continue;
+                }
+                let x = i32::from(target.0) + dx;
+                let y = i32::from(target.1) + dy;
+                if x < 1 || y < 1 || x > i32::from(u16::MAX) || y > i32::from(u16::MAX) {
+                    continue;
+                }
+                let cell = (x as u16, y as u16);
+                if land_map.zone_at(cell.0, cell.1, MovementLayer::Ground) != land.component
+                    || carrier_map.zone_at(cell.0, cell.1, MovementLayer::Ground)
+                        != carrier.component
+                    || orders.blocks_ground_cell(cell, true)
+                {
+                    continue;
+                }
+                let danger = enemy_near(memory, profiles, cell, 10, true).value;
+                let score = danger * 100 + i64::from(r);
+                if best.is_none_or(|(s, _)| score < s) {
+                    best = Some((score, cell));
+                }
+            }
+        }
+        if best.is_some_and(|(score, _)| score < 100) {
+            break;
+        }
+    }
+    best.map(|(_, cell)| cell)
+}
+
+/// Drops (`AirDrops=`): target squadron size (3 Nighthawks in one coordinated
+/// wave); the share of a lift's health, per mille, its way to the landing may
+/// cost; how near the target it lands, in cells; how long the team's combined
+/// load may take to break the target, in frames; how many targets a drop team
+/// weighs; how long a leg may last; how long loaded lifts wait for teammates
+/// to finish boarding or building; how near its building a raider looks for
+/// the next one, in cells; and how often the army weighs building more lifts.
+const LIFTS_MOST: usize = 3;
+const MIN_TEAM_LIFTS: usize = 2;
+const DROP_LOSS: i64 = 500;
+const DROP_NEAR: i32 = 8;
+const DROP_KILL_FRAMES: i64 = 1200;
+const DROP_TARGETS: usize = 10;
+const DROP_LEG_FRAMES: u32 = 1800;
+const DROP_STAGE_WAIT_FRAMES: u32 = 1800;
+const DROP_START_FRAMES: u32 = 7500;
+const DROP_MIN_ARMY: i64 = 8500;
+const DROP_FINISH_ARMY: i64 = 6500;
+const DROP_MIN_BUILDINGS: usize = 3;
+const DROP_BUILD_MONEY: i32 = 1000;
+const DROP_FINISH_MONEY: i32 = 400;
+const DROP_DEFENSE_RADIUS: i32 = 10;
+const DROP_MAX_DEFENSE: i64 = 2600;
+const DROP_WINDOW_FRAMES: u32 = 4500;
+const DROP_CHANCE_PERCENT: u32 = 50;
+const DROP_DIRECT_PENALTY: i64 = 80;
+const DROP_FAIL_LIMIT: usize = 2;
+const DROP_ROLL_SALT: u64 = 0x4E48_4452;
+const RAID_CELLS: i32 = 14;
+const LIFT_CHECK_FRAMES: u32 = 300;
+/// How long a landing a drop failed at stays shunned, in frames, and how
+/// near it a landing counts as the same, in cells (`DropLessons=`).
+/// Minimum per-1000-frame building DPS required for non-C4 combat drop
+/// infantry (`AirDrops=`). Excludes low-building-damage snipers (`SNIPE`=8,
+/// `VIRUS`=12) and dogs (`ADOG`=0) while keeping GIs, GGIs, SEALs, Tanya,
+/// Chrono Legionnaires, Flak Troopers, Initiates, and Brutes.
+pub(crate) const DROP_MIN_BUILDING_RATE: i64 = 50;
+const DROP_FAIL_FRAMES: u32 = 5400;
+const DROP_FAIL_CELLS: i32 = 8;
+
+/// Deterministic per-window roll in `0..100` deciding whether the commander
+/// initiates a Nighthawk combat drop in this window.
+pub(super) fn drop_roll(lean: u32, frame: u32) -> u32 {
+    (lean_hash(lean.wrapping_add(frame / DROP_WINDOW_FRAMES), DROP_ROLL_SALT) % 100) as u32
+}
+
+/// Effective damage per 1000 frames a combat infantry unit brings against
+/// target building `their`, accounting for instant `C4=yes` sabotage on
+/// `CanC4=yes` structures. Engineers, spies, dogs, and snipers return 0.
+fn drop_building_rate(profile: &Profile, their: &Profile) -> i64 {
+    if profile.kind != Kind::Infantry || profile.spy {
+        return 0;
+    }
+    if profile.c4 && their.can_c4 {
+        i64::from(their.hp.max(1)) * 1000 / 150
+    } else if profile.rate_vs_buildings() >= DROP_MIN_BUILDING_RATE {
+        profile.rate_vs(their)
+    } else {
+        0
+    }
+}
+
+/// Whether an infantry profile is eligible for combat Nighthawk drops
+/// (combat infantry only — never engineers, spies, dogs, or snipers).
+fn is_combat_drop_infantry(profile: &Profile, size_limit: i32) -> bool {
+    profile.kind == Kind::Infantry
+        && !profile.spy
+        && profile.size <= size_limit.max(1)
+        && (profile.rate_vs_buildings() >= DROP_MIN_BUILDING_RATE || profile.c4)
+}
+
+/// Spaced, non-overlapping walkable rally pads around `rally` for up to 3
+/// Nighthawks, assigned deterministically by sorted lift index (0, 1, 2) so
+/// two helicopters never collide on the same boarding cell.
+fn home_pad_cell(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    rally: (u16, u16),
+    slot: usize,
+    exclude: &[(u16, u16)],
+) -> (u16, u16) {
+    let shift = match slot % LIFTS_MOST {
+        0 => -4i32,
+        1 => 0i32,
+        _ => 4i32,
+    };
+    let max_x = i32::from(view.map_size.0.saturating_sub(2)).max(1);
+    let max_y = i32::from(view.map_size.1.saturating_sub(2)).max(1);
+    let anchor = (
+        (i32::from(rally.0) + shift).clamp(1, max_x) as u16,
+        rally.1.clamp(1, max_y as u16),
+    );
+    let Some(map) = sim
+        .zone_grid()
+        .and_then(|z| z.map_for(MovementZone::Infantry))
+    else {
+        return anchor;
+    };
+    let want_comp = zone_cell(sim, MovementZone::Infantry, rally)
+        .and_then(|cell| reach_at(sim, MovementZone::Infantry, cell))
+        .map(|r| r.component);
+    let own_buildings: Vec<((u16, u16), (i32, i32))> = view
+        .own
+        .iter()
+        .filter(|unit| matches!(unit.kind, Kind::Building | Kind::Defense))
+        .filter(|unit| distance_sq(unit.cell, anchor) <= 12 * 12)
+        .map(|unit| {
+            let size = sim
+                .interner()
+                .object_type(unit.type_id, rules)
+                .map_or((2, 2), |ty| ty.foundation.dimensions());
+            (unit.cell, (i32::from(size.0), i32::from(size.1)))
+        })
+        .collect();
+    let blocked = |cell: (u16, u16)| {
+        exclude.iter().any(|&other| distance_sq(other, cell) < 4)
+            || own_buildings.iter().any(|&(at, (w, h))| {
+                let dx = i32::from(cell.0) - i32::from(at.0);
+                let dy = i32::from(cell.1) - i32::from(at.1);
+                dx >= -w && dx <= w && dy >= -h && dy <= h
+            })
+    };
+    for r in 0..=6i32 {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if r > 0 && dx.abs() != r && dy.abs() != r {
+                    continue;
+                }
+                let x = i32::from(anchor.0) + dx;
+                let y = i32::from(anchor.1) + dy;
+                if x < 1 || y < 1 || x > max_x || y > max_y {
+                    continue;
+                }
+                let cell = (x as u16, y as u16);
+                let comp = map.zone_at(cell.0, cell.1, MovementLayer::Ground);
+                if comp != 0 && want_comp.is_none_or(|c| c == comp) && !blocked(cell) {
+                    return cell;
+                }
+            }
+        }
+    }
+    anchor
+}
+
+/// Currently visible enemy fighting-unit value so Nighthawks don't divert War
+/// Factory capacity when actively outnumbered on the battlefield.
+fn seen_enemy_army_value(view: &View, profiles: &Profiles) -> i64 {
+    let mut force = Force::default();
+    for enemy in &view.seen {
+        if enemy.kind.fights()
+            && let Some(p) = profiles.get(enemy.type_id)
+        {
+            force.add(enemy.type_id, p, enemy.hp);
+        }
+    }
+    force.value
+}
+
+/// Playable map-edge flank waypoint perpendicular to `from -> landing` on side
+/// `sign` (`-1` or `+1`), staying inside [`Simulation::playfield_bounds`] so
+/// Nighthawks swing wide around the central front line into the enemy's rear.
+fn flank_waypoint(
+    sim: &Simulation,
+    map_size: (u16, u16),
+    from: (u16, u16),
+    landing: (u16, u16),
+    sign: i32,
+) -> Option<(u16, u16)> {
+    let dx = i32::from(landing.0) - i32::from(from.0);
+    let dy = i32::from(landing.1) - i32::from(from.1);
+    let dist = isqrt(dx * dx + dy * dy);
+    if dist < 16 {
+        return None;
+    }
+    let mid_x = (i32::from(from.0) + i32::from(landing.0)) / 2;
+    let mid_y = (i32::from(from.1) + i32::from(landing.1)) / 2;
+    let px = -dy * sign;
+    let py = dx * sign;
+    let bounds = sim.playfield_bounds();
+    let max_x = i32::from(map_size.0.saturating_sub(4)).max(4);
+    let max_y = i32::from(map_size.1.saturating_sub(4)).max(4);
+    let max_push = (dist * 45 / 100).clamp(16, 40);
+    let mut last_valid = None;
+    let mut prev_valid = None;
+    let mut step = 8i32;
+    while step <= max_push {
+        let cx = mid_x + px * step / dist;
+        let cy = mid_y + py * step / dist;
+        if cx < 4 || cy < 4 || cx > max_x || cy > max_y {
+            break;
+        }
+        if bounds.is_some_and(|b| !b.contains_geometry_packed(cx, cy)) {
+            break;
+        }
+        prev_valid = last_valid;
+        last_valid = Some((cx as u16, cy as u16));
+        step += 4;
+    }
+    // Step 4 cells back from the absolute boundary so the Nighthawk stays
+    // cleanly inside the playable diamond.
+    prev_valid.or(last_valid)
+}
+
+/// Optional center-front shun circle around visible enemy combat units near
+/// the midpoint so Nighthawks naturally steer away from the enemy's main army.
+fn enemy_front_shun(view: &View, from: (u16, u16), landing: (u16, u16)) -> Option<((u16, u16), i32)> {
+    let (mut sx, mut sy, mut count) = (0i64, 0i64, 0i64);
+    for enemy in &view.seen {
+        if enemy.kind.fights()
+            && distance_sq(enemy.cell, from) > 14 * 14
+            && distance_sq(enemy.cell, landing) > 14 * 14
+        {
+            sx += i64::from(enemy.cell.0);
+            sy += i64::from(enemy.cell.1);
+            count += 1;
+        }
+    }
+    if count < 3 {
+        return None;
+    }
+    let center = ((sx / count) as u16, (sy / count) as u16);
+    if distance_sq(center, from) <= 12 * 12 || distance_sq(center, landing) <= 12 * 12 {
+        return None;
+    }
+    Some((center, 10))
+}
+
+/// Speed-adjusted effective HP passed to [`route::find`], whose `TILE_FRAMES`
+/// constant (`40`) is calibrated for a Speed-6 ground tank. A Speed-14
+/// Nighthawk crosses each 4-cell tile ~2.3x faster and therefore takes
+/// proportionally less AA fire per tile.
+fn lift_route_hp(lift: &Profile) -> i64 {
+    i64::from(lift.hp.max(1)) * i64::from(lift.speed.max(6)) / 6
+}
+
+/// Plans an AA-avoiding route from `from` to `landing`, preferring wide
+/// map-edge flanks over flying straight across the center front line.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flank route inputs, kept explicit"
+)]
+fn plan_flank_route(
+    sim: &Simulation,
+    view: &View,
+    dangers: &Dangers,
+    fire: &[i64],
+    hp: i64,
+    from: (u16, u16),
+    landing: (u16, u16),
+    fails: &[((u16, u16), u32)],
+) -> Option<(Vec<(u16, u16)>, i64)> {
+    let mut shun: Vec<((u16, u16), i32)> = fails
+        .iter()
+        .map(|&(cell, _)| (cell, DROP_FAIL_CELLS))
+        .collect();
+    if let Some(front) = enemy_front_shun(view, from, landing) {
+        shun.push(front);
+    }
+    let mut best: Option<(i64, Vec<(u16, u16)>, i64)> = None;
+    for sign in [-1, 1] {
+        let Some(flank) = flank_waypoint(sim, view.map_size, from, landing, sign) else {
+            continue;
+        };
+        let Some(leg1) = route::find(sim, dangers, fire, hp, None, from, flank, &shun) else {
+            continue;
+        };
+        if leg1.lost > DROP_LOSS {
+            continue;
+        }
+        let Some(leg2) = route::find(sim, dangers, fire, hp, None, flank, landing, &shun) else {
+            continue;
+        };
+        let lost = leg1.lost + leg2.lost;
+        if lost > DROP_LOSS {
+            continue;
+        }
+        let mut turns = leg1.turns;
+        if turns.last() == leg2.turns.first() {
+            turns.pop();
+        }
+        turns.extend(leg2.turns);
+        if turns.is_empty() {
+            turns.push(landing);
+        }
+        if best.as_ref().is_none_or(|(rank, _, _)| lost < *rank) {
+            best = Some((lost, turns, lost));
+        }
+    }
+    if let Some(direct) = route::find(sim, dangers, fire, hp, None, from, landing, &shun)
+        && direct.lost <= DROP_LOSS
+    {
+        let rank = direct.lost + DROP_DIRECT_PENALTY;
+        if best.as_ref().is_none_or(|(top, _, _)| rank < *top) {
+            best = Some((rank, direct.turns, direct.lost));
+        }
+    }
+    best.map(|(_, turns, lost)| (turns, lost))
+}
+
+/// Open seats across staged/wanted flying transports that need combat drop
+/// infantry trained at the Barracks (`AirDrops=`). Only triggers once at least
+/// one Nighthawk is already at home, drops are not locked out by AA failures or
+/// an active home raid, and a scouted enemy land base exists.
+pub(super) fn lift_seats_needed(
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    state: &ArmyState,
+) -> i64 {
+    if !tuning.air_drops || tuning.turtle {
+        return 0;
+    }
+    if state.drop_fails.len() >= DROP_FAIL_LIMIT
+        || (state.raid > 0 && view.frame.saturating_sub(state.raid_frame) < 300)
+    {
+        return 0;
+    }
+    let land_buildings = memory
+        .objects
+        .values()
+        .filter(|obj| {
+            obj.building
+                && profiles
+                    .get(obj.type_id)
+                    .is_some_and(|p| !p.naval && !p.mobile_refinery)
+        })
+        .count();
+    if land_buildings < DROP_MIN_BUILDINGS {
+        return 0;
+    }
+    let home_radius = isqrt(distance_sq(state.rally, view.base_center)) + tuning.base_radius;
+    let at_home =
+        |cell: (u16, u16)| distance_sq(cell, view.base_center) <= home_radius * home_radius;
+    let lifts_at_home: Vec<&Own> = view
+        .own
+        .iter()
+        .filter(|unit| unit.kind == Kind::Transport && !unit.in_team)
+        .filter(|unit| profiles.get(unit.type_id).is_some_and(|p| p.flies))
+        .filter(|lift| {
+            !state.drops.iter().any(|drop| {
+                drop.lift == lift.id && matches!(drop.leg, Leg::Crossing | Leg::Landing)
+            })
+        })
+        .collect();
+    if lifts_at_home.is_empty() || (lifts_at_home.len() < MIN_TEAM_LIFTS && !state.lift_wanted) {
+        return 0;
+    }
+    let lift_profile = lifts_at_home
+        .first()
+        .and_then(|lift| profiles.get(lift.type_id))
+        .or_else(|| profiles.lifts().next().map(|(_, p)| p));
+    let Some(lift_profile) = lift_profile else {
+        return 0;
+    };
+    let seats_per_lift = i64::from(lift_profile.passengers.max(0));
+    if seats_per_lift <= 0 {
+        return 0;
+    }
+    let desired_lifts = (lifts_at_home.len() as i64 + i64::from(state.lift_wanted))
+        .min(LIFTS_MOST as i64);
+    let mut already_aboard: i64 = 0;
+    for lift in &lifts_at_home {
+        already_aboard += i64::from(lift.passengers);
+    }
+    let combat_infantry_home: i64 = view
+        .own
+        .iter()
+        .filter(|unit| {
+            !unit.in_team
+                && !unit.docked
+                && at_home(unit.cell)
+                && !state.boarding.contains_key(&unit.id)
+                && !state.raiders.contains_key(&unit.id)
+                && profiles
+                    .get(unit.type_id)
+                    .is_some_and(|p| is_combat_drop_infantry(p, lift_profile.size_limit))
+        })
+        .filter_map(|unit| profiles.get(unit.type_id))
+        .map(|p| i64::from(p.size.max(1)))
+        .sum();
+    let total_target = desired_lifts * seats_per_lift;
+    (total_target - already_aboard - combat_infantry_home).max(0)
+}
+
+/// One coordinated target + spaced landing + AA-avoiding route for a team of
+/// Nighthawks.
+struct TeamMission {
+    target: u64,
+    target_type: InternedId,
+    landings: Vec<(u16, u16)>,
+    routes: Vec<Vec<(u16, u16)>>,
+    odds: i64,
+    defense: i64,
+    worst_lost: i64,
+}
+
+/// Candidate enemy land buildings ordered by behind-enemy-lines drop value:
+/// prefers undefended high-value non-defense base structures further back in
+/// the enemy base, skipping Naval Yards and mobile refineries (`YAREFN`).
+fn ranked_drop_targets(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    buildings: &[(u64, (u16, u16), InternedId)],
+) -> Vec<(i64, u64, (u16, u16), InternedId)> {
+    let has_non_defense = buildings.iter().any(|&(_, _, type_id)| {
+        profiles
+            .get(type_id)
+            .is_some_and(|p| p.kind != Kind::Defense && !p.mobile_refinery && !p.naval)
+    });
+    let nearest_dist = buildings
+        .iter()
+        .map(|&(_, cell, _)| isqrt(distance_sq(cell, view.base_center)))
+        .min()
+        .unwrap_or(0);
+    let mut targets: Vec<(i64, u64, (u16, u16), InternedId)> = buildings
+        .iter()
+        .filter_map(|&(id, cell, type_id)| {
+            let profile = profiles.get(type_id)?;
+            if profile.mobile_refinery || profile.naval {
+                return None;
+            }
+            if has_non_defense && profile.kind == Kind::Defense {
+                return None;
+            }
+            let worth = building_worth(sim, rules, type_id);
+            if worth <= 0 {
+                return None;
+            }
+            let defense = enemy_near(memory, profiles, cell, tuning.guard_radius, true);
+            let dist = isqrt(distance_sq(cell, view.base_center));
+            let rear_bonus = if dist > nearest_dist + 6 { 125 } else { 100 };
+            let score = worth * rear_bonus / 100 * 1000 / (1000 + defense.value);
+            Some((score, id, cell, type_id))
+        })
+        .collect();
+    targets.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    targets
+}
+
+/// First ranked enemy land building that passes landing, `drop_fails`, local
+/// defense, and AA-safe flank-route checks — shared by build gating and
+/// boarding target selection so boarding never picks an unvalidated target.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the drop's inputs, kept explicit"
+)]
+fn first_viable_drop_target(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    dangers: Option<&Dangers>,
+    lift: &Profile,
+    from: (u16, u16),
+    buildings: &[(u64, (u16, u16), InternedId)],
+    fails: &[((u16, u16), u32)],
+) -> Option<(u64, (u16, u16), InternedId, (u16, u16))> {
+    if buildings.is_empty() || lift.passengers <= 0 {
+        return None;
+    }
+    let targets = ranked_drop_targets(sim, rules, view, memory, profiles, tuning, buildings);
+    let fire = dangers.map(|dangers| dangers.fire_at(profiles, lift));
+    for &(_, id, cell, type_id) in targets.iter().take(DROP_TARGETS) {
+        let Some(landing) = drop_landing_excluding(
+            sim,
+            rules,
+            memory,
+            profiles,
+            cell,
+            MovementZone::Infantry,
+            &[],
+        ) else {
+            continue;
+        };
+        if fails
+            .iter()
+            .any(|&(failed, _)| distance_sq(failed, landing) <= DROP_FAIL_CELLS * DROP_FAIL_CELLS)
+        {
+            continue;
+        }
+        let defense = enemy_near(memory, profiles, landing, DROP_DEFENSE_RADIUS, true);
+        if defense.value > DROP_MAX_DEFENSE {
+            continue;
+        }
+        let safe_way = match (dangers, fire.as_ref()) {
+            (Some(dangers), Some(fire)) => plan_flank_route(
+                sim,
+                view,
+                dangers,
+                fire,
+                lift_route_hp(lift),
+                from,
+                landing,
+                fails,
+            )
+            .is_some(),
+            _ => true,
+        };
+        if safe_way {
+            return Some((id, cell, type_id, landing));
+        }
+    }
+    None
+}
+
+/// Plans a coordinated drop mission (shared rear-base land target, distinct
+/// spaced land landings, and AA-avoiding routes) for a loaded team of
+/// `lift_origins` Nighthawks carrying combined combat infantry `team_riders`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the team drop's inputs, kept explicit"
+)]
+fn choose_team_mission(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    dangers: Option<&Dangers>,
+    lift_profile: &Profile,
+    lift_origins: &[(u16, u16)],
+    team_riders: &[(&Profile, i32, InternedId)],
+    buildings: &[(u64, (u16, u16), InternedId)],
+    fails: &[((u16, u16), u32)],
+    distracted: bool,
+) -> Option<TeamMission> {
+    if lift_origins.is_empty() || team_riders.is_empty() || buildings.is_empty() {
+        return None;
+    }
+    let targets = ranked_drop_targets(sim, rules, view, memory, profiles, tuning, buildings);
+    let fire = dangers.map(|dangers| dangers.fire_at(profiles, lift_profile));
+    let mut team_force = Force::default();
+    for &(profile, hp, type_id) in team_riders {
+        team_force.add(type_id, profile, hp);
+    }
+    let need_odds = if distracted { 90 } else { 115 };
+    let mut best: Option<(i64, TeamMission)> = None;
+    for &(score, id, cell, type_id) in targets.iter().take(DROP_TARGETS) {
+        let Some(their) = profiles.get(type_id) else {
+            continue;
+        };
+        let hp = i64::from(
+            memory
+                .objects
+                .get(&id)
+                .map_or(their.hp, |object| object.hp)
+                .max(1),
+        );
+        let rate: i64 = team_riders
+            .iter()
+            .map(|&(profile, _, _)| drop_building_rate(profile, their))
+            .sum();
+        if rate * DROP_KILL_FRAMES / 1000 < hp {
+            continue;
+        }
+        // Nighthawks always unload onto land (`MovementZone::Infantry`) even
+        // when mixed teams include amphibious SEALs/Tanya alongside GIs/GGIs.
+        let mut landings = Vec::with_capacity(lift_origins.len());
+        for _ in 0..lift_origins.len() {
+            let landing = drop_landing_excluding(
+                sim,
+                rules,
+                memory,
+                profiles,
+                cell,
+                MovementZone::Infantry,
+                &landings,
+            )
+            .or_else(|| landings.first().copied());
+            let Some(landing) = landing else {
+                landings.clear();
+                break;
+            };
+            landings.push(landing);
+        }
+        if landings.len() != lift_origins.len() {
+            continue;
+        }
+        if landings.iter().any(|&landing| {
+            fails.iter().any(|&(failed, _)| {
+                distance_sq(failed, landing) <= DROP_FAIL_CELLS * DROP_FAIL_CELLS
+            })
+        }) {
+            continue;
+        }
+        let primary_landing = landings[0];
+        let defense = enemy_near(memory, profiles, primary_landing, DROP_DEFENSE_RADIUS, true);
+        let odds = ratio(&team_force, &defense, profiles);
+        if odds < need_odds {
+            continue;
+        }
+        // Route each Nighthawk around known AA and wide along the quiet map edge
+        // to its assigned landing cell.
+        let mut routes = Vec::with_capacity(lift_origins.len());
+        let mut worst_lost = 0i64;
+        let mut route_ok = true;
+        for (&from, &landing) in lift_origins.iter().zip(landings.iter()) {
+            match (dangers, fire.as_ref()) {
+                (Some(dangers), Some(fire)) => {
+                    match plan_flank_route(
+                        sim,
+                        view,
+                        dangers,
+                        fire,
+                        lift_route_hp(lift_profile),
+                        from,
+                        landing,
+                        fails,
+                    ) {
+                        Some((turns, lost)) => {
+                            worst_lost = worst_lost.max(lost);
+                            routes.push(turns);
+                        }
+                        None => {
+                            route_ok = false;
+                            break;
+                        }
+                    }
+                }
+                _ => routes.push(vec![landing]),
+            }
+        }
+        if !route_ok {
+            continue;
+        }
+        let final_score = score * (1000 - worst_lost) / 1000;
+        if best.as_ref().is_none_or(|(top, _)| final_score > *top) {
+            best = Some((
+                final_score,
+                TeamMission {
+                    target: id,
+                    target_type: type_id,
+                    landings,
+                    routes,
+                    odds,
+                    defense: defense.value,
+                    worst_lost,
+                },
+            ));
+        }
+    }
+    best.map(|(_, mission)| mission)
+}
+
+/// Live enemy anti-aircraft DPS visible near `cell` (fair vision only).
+fn live_aa_near(view: &View, profiles: &Profiles, lift_profile: &Profile, cell: (u16, u16)) -> i64 {
+    view.seen
+        .iter()
+        .filter(|enemy| distance_sq(enemy.cell, cell) <= 9 * 9)
+        .filter_map(|enemy| profiles.get(enemy.type_id))
+        .map(|their| their.rate_vs(lift_profile))
+        .sum()
+}
+
+/// Flying transports (Nighthawks: [`Kind::Transport`] that fly) stage combat
+/// infantry (GIs, Guardian GIs, SEALs, Tanya — never engineers) into teams of
+/// preferably 3 helicopters, launch together along an AA-avoiding route to
+/// spaced rear-base landings, unload simultaneously, and return home.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the think's inputs, kept explicit"
+)]
+pub(super) fn air_drops(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    dangers: Option<&Dangers>,
+    state: &mut ArmyState,
+    orders: &mut Orders<'_>,
+    free: &[&Own],
+    lifts: &[&Own],
+    buildings: &[(u64, (u16, u16), InternedId)],
+    search: bool,
+    barracks: bool,
+    raided: bool,
+    army_value: i64,
+    log: &mut Vec<String>,
+) -> Vec<u64> {
+    let frame = view.frame;
+    if !tuning.air_drops && !tuning.multi_tactics {
+        state.drops.clear();
+        state.raiders.clear();
+        state.lift_wanted = false;
+        return Vec::new();
+    }
+    let own = |id: u64| view.own.iter().find(|object| object.id == id);
+    // Raiders dropped behind enemy lines (from air drops or Chronosphere) go
+    // for their building (C4 commandos plant C4 on CanC4= structures), then
+    // the next one near; with none left they rejoin the army.
+    let abilities_claimed = module_claims(
+        sim.houses(),
+        sim.ext_modules(),
+        view.owner,
+        vera20k_wasm_ext_abi::DOMAIN_ABILITIES,
+    );
+    let raiders = std::mem::take(&mut state.raiders);
+    for (id, target) in raiders {
+        let Some(unit) = own(id) else {
+            continue;
+        };
+        let is_c4 = profiles.get(unit.type_id).is_some_and(|p| p.c4);
+        let next = if memory
+            .objects
+            .get(&target)
+            .is_some_and(|object| object.building)
+        {
+            Some(target)
+        } else {
+            buildings
+                .iter()
+                .filter(|&&(_, cell, type_id)| {
+                    distance_sq(cell, unit.cell) <= RAID_CELLS * RAID_CELLS
+                        && building_worth(sim, rules, type_id) > 0
+                        && profiles.get(type_id).is_some_and(|p| !p.naval)
+                        && (sim.zone_grid().is_none() || unit_reaches(sim, profiles, unit, cell, 4))
+                })
+                .min_by_key(|&&(other, cell, type_id)| {
+                    let c4_pref = !(is_c4 && profiles.get(type_id).is_some_and(|p| p.can_c4));
+                    (c4_pref, distance_sq(cell, unit.cell), other)
+                })
+                .map(|&(other, _, _)| other)
+        };
+        if let Some(next) = next {
+            let can_c4_target = is_c4
+                && !abilities_claimed
+                && memory
+                    .objects
+                    .get(&next)
+                    .and_then(|object| profiles.get(object.type_id))
+                    .is_some_and(|p| p.can_c4);
+            if can_c4_target && view.contact(next).is_some() {
+                orders.plant_c4(state, unit, next);
+            } else if let Some(contact) = view.contact(next) {
+                orders.attack(state, &[unit], contact);
+            } else if let Some(last) = memory.objects.get(&next) {
+                orders.attack_move(state, &[unit], last.cell);
+            }
+            state.raiders.insert(id, next);
+        }
+    }
+    let mut taken: Vec<u64> = state.raiders.keys().copied().collect();
+    if !tuning.air_drops {
+        state.drops.clear();
+        state.lift_wanted = false;
+        return taken;
+    }
+    let name = |id: u64| {
+        memory
+            .objects
+            .get(&id)
+            .map_or("?", |object| sim.interner().resolve(object.type_id))
+    };
+    let names = |ids: &[u64]| {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for unit in ids.iter().filter_map(|&id| own(id)) {
+            *counts
+                .entry(sim.interner().resolve(unit.type_id))
+                .or_default() += 1;
+        }
+        counts
+            .iter()
+            .map(|(type_name, count)| format!("{count}x{type_name}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    // Drops of lifts that are gone end; passengers that are gone leave. A
+    // lift lost on its way out marks its landing as one that fails
+    // (`DropLessons=`), as does one that does not get there.
+    state
+        .drop_fails
+        .retain(|&(_, at)| frame.saturating_sub(at) < DROP_FAIL_FRAMES);
+    if !tuning.drop_lessons {
+        state.drop_fails.clear();
+    }
+    let mut shot_down = Vec::new();
+    state.drops.retain(|drop| {
+        let alive = lifts.iter().any(|lift| lift.id == drop.lift);
+        if !alive && matches!(drop.leg, Leg::Crossing | Leg::Landing) {
+            shot_down.push((drop.lift, drop.landing));
+        }
+        alive
+    });
+    for (lift, landing) in shot_down {
+        log.push(format!(
+            "drop: lift {} was lost on its way to {:?}",
+            lift, landing
+        ));
+        if tuning.drop_lessons {
+            state.drop_fails.push((landing, frame));
+        }
+    }
+    for drop in &mut state.drops {
+        let lift = drop.lift;
+        drop.passengers
+            .retain(|&id| own(id).is_some() || aboard(sim, id, lift));
+    }
+
+    // Assign each owned Nighthawk a unique, non-colliding walkable home pad by
+    // sorted entity ID so 3-lift squadrons never stack on the same boarding cell.
+    let mut sorted_lift_ids: Vec<u64> = lifts.iter().map(|lift| lift.id).collect();
+    sorted_lift_ids.sort_unstable();
+    let mut home_pads: BTreeMap<u64, (u16, u16)> = BTreeMap::new();
+    let mut used_pads: Vec<(u16, u16)> = Vec::with_capacity(sorted_lift_ids.len());
+    for (slot, &lift_id) in sorted_lift_ids.iter().enumerate() {
+        let pad = home_pad_cell(sim, rules, view, state.rally, slot, &used_pads);
+        used_pads.push(pad);
+        home_pads.insert(lift_id, pad);
+    }
+    let rally = state.rally;
+    let pad_for = |lift_id: u64| home_pads.get(&lift_id).copied().unwrap_or(rally);
+
+    // Emergency home defense: if our base is being overrun while staged drops
+    // are still sitting at home, unload them so those troops defend our base.
+    let home_emergency = raided && army_value < 3000;
+
+    // Advance active drops (Boarding -> Ready; Crossing -> Landing -> Returning).
+    for index in 0..state.drops.len() {
+        let drop = state.drops[index].clone();
+        let Some(lift) = own(drop.lift) else {
+            continue;
+        };
+        let since = frame.saturating_sub(drop.frame);
+        let mut leg = drop.leg;
+        let spot = pad_for(lift.id);
+        match drop.leg {
+            Leg::Boarding => {
+                if home_emergency {
+                    // Release walking troops immediately so they defend the base.
+                    state.drops[index]
+                        .passengers
+                        .retain(|&id| aboard(sim, id, lift.id));
+                    if lift.passengers > 0 && distance_sq(lift.cell, spot) <= 4 {
+                        orders.unload(lift.id);
+                    }
+                    leg = Leg::Returning;
+                } else {
+                    let outside: Vec<&Own> =
+                        drop.passengers.iter().filter_map(|&id| own(id)).collect();
+                    let passengers: Vec<u64> = drop
+                        .passengers
+                        .iter()
+                        .copied()
+                        .filter(|&id| aboard(sim, id, lift.id))
+                        .collect();
+                    let cap = profiles.get(lift.type_id).map_or(5, |p| p.passengers);
+                    let min_ready = ((cap + 1) / 2).max(2) as usize;
+                    if outside.is_empty() || since > BOARD_FRAMES {
+                        if passengers.len() >= min_ready.min(drop.passengers.len().max(1))
+                            && !passengers.is_empty()
+                        {
+                            log.push(format!(
+                                "drop: {} {} loaded {} troops and holds ready for team launch",
+                                sim.interner().resolve(lift.type_id),
+                                lift.id,
+                                passengers.len()
+                            ));
+                            leg = Leg::Ready;
+                        } else {
+                            if lift.passengers > 0 && distance_sq(lift.cell, spot) <= 4 {
+                                orders.unload(lift.id);
+                            }
+                            leg = Leg::Returning;
+                        }
+                        state.drops[index].passengers = passengers;
+                    } else {
+                        // Deployed GIs/GGIs must fold sandbags before entering a Nighthawk;
+                        // never re-toggle while a deploy transition or recent toggle is active.
+                        let mut walking = Vec::with_capacity(outside.len());
+                        for unit in outside {
+                            if unit.deploy_transitioning {
+                                continue;
+                            }
+                            if unit.deployed {
+                                let recent = state.orders.get(&unit.id).is_some_and(|last| {
+                                    last.kind == DEPLOY && frame.saturating_sub(last.frame) < 90
+                                });
+                                if !recent {
+                                    orders.deploy(state, unit);
+                                }
+                            } else {
+                                walking.push(unit);
+                            }
+                        }
+                        if !walking.is_empty() {
+                            orders.enter(state, &walking, lift.id);
+                        }
+                        if passengers.is_empty() && since > 240 && distance_sq(lift.cell, spot) > 4
+                        {
+                            orders.move_to(state, &[lift], spot);
+                        } else {
+                            orders.hold(lift.id);
+                        }
+                    }
+                }
+            }
+            Leg::Ready => {
+                if home_emergency || lift.passengers == 0 {
+                    if lift.passengers > 0 && distance_sq(lift.cell, spot) <= 4 {
+                        orders.unload(lift.id);
+                    }
+                    leg = Leg::Returning;
+                } else {
+                    orders.hold(lift.id);
+                }
+            }
+            Leg::Crossing => {
+                let landing_dist_sq = distance_sq(lift.cell, drop.landing);
+                let fatal_landing_aa = landing_dist_sq > 4 * 4
+                    && landing_dist_sq <= 14 * 14
+                    && profiles.get(lift.type_id).is_some_and(|lift_p| {
+                        live_aa_near(view, profiles, lift_p, drop.landing) * 120 / 1000
+                            >= i64::from(lift.hp.max(1))
+                    });
+                let fatal_ambush_aa = landing_dist_sq > 6 * 6
+                    && profiles.get(lift.type_id).is_some_and(|lift_p| {
+                        live_aa_near(view, profiles, lift_p, lift.cell) * 90 / 1000
+                            >= i64::from(lift.hp.max(1))
+                    });
+                if fatal_landing_aa || fatal_ambush_aa {
+                    let aa_spot = if fatal_landing_aa {
+                        drop.landing
+                    } else {
+                        lift.cell
+                    };
+                    log.push(format!(
+                        "drop: {} {} spots heavy AA at {:?}; aborting home",
+                        sim.interner().resolve(lift.type_id),
+                        lift.id,
+                        aa_spot
+                    ));
+                    if tuning.drop_lessons {
+                        state.drop_fails.push((aa_spot, frame));
+                    }
+                    leg = Leg::Returning;
+                } else if landing_dist_sq <= 4 {
+                    orders.unload(lift.id);
+                    leg = Leg::Landing;
+                } else if since > DROP_LEG_FRAMES {
+                    log.push(format!(
+                        "drop: {} {} did not get to {:?}; it brings its load home",
+                        sim.interner().resolve(lift.type_id),
+                        lift.id,
+                        drop.landing
+                    ));
+                    if tuning.drop_lessons {
+                        state.drop_fails.push((drop.landing, frame));
+                    }
+                    leg = Leg::Returning;
+                } else {
+                    let mut turns = drop.turns.clone();
+                    let mut reached = false;
+                    if tuning.drop_lessons {
+                        while turns.len() > 1
+                            && distance_sq(lift.cell, turns[0]) <= ROUTE_NEAR * ROUTE_NEAR
+                        {
+                            turns.remove(0);
+                            reached = true;
+                        }
+                    }
+                    let turn = if tuning.drop_lessons {
+                        turns.first().copied().unwrap_or(drop.landing)
+                    } else {
+                        let way = Way {
+                            turns: drop.turns.clone(),
+                            ..Way::default()
+                        };
+                        way.next_from(lift.cell, ROUTE_NEAR).unwrap_or(drop.landing)
+                    };
+                    if reached {
+                        state.drops[index].turns = turns;
+                        state.drops[index].frame = frame;
+                    }
+                    orders.move_to(state, &[lift], turn);
+                }
+            }
+            Leg::Landing => {
+                if lift.passengers == 0 {
+                    for &id in &drop.passengers {
+                        state.raiders.insert(id, drop.target);
+                    }
+                    log.push(format!(
+                        "drop: {} {} set {} down at {:?} for {}",
+                        sim.interner().resolve(lift.type_id),
+                        lift.id,
+                        drop.passengers.len(),
+                        lift.cell,
+                        name(drop.target)
+                    ));
+                    state.drops[index].passengers.clear();
+                    leg = Leg::Returning;
+                } else if since > DROP_LEG_FRAMES / 2 {
+                    if tuning.drop_lessons {
+                        state.drop_fails.push((drop.landing, frame));
+                    }
+                    leg = Leg::Returning;
+                } else if since > 0 && since % 150 < tuning.think_frames.max(1) as u32 {
+                    orders.unload(lift.id);
+                }
+            }
+            Leg::Returning => {
+                // Always fly to the lift's walkable home pad before unloading
+                // so a loaded Nighthawk never tries to unload over buildings or
+                // stalls when `spot` is > 8 cells from `state.rally`.
+                if lift.passengers > 0 && distance_sq(lift.cell, spot) <= 4 {
+                    if since == 0 || since % 150 < tuning.think_frames.max(1) as u32 {
+                        orders.unload(lift.id);
+                    }
+                } else {
+                    orders.move_to(state, &[lift], spot);
+                }
+            }
+        }
+        if leg != drop.leg {
+            state.drops[index].leg = leg;
+            state.drops[index].frame = frame;
+        }
+    }
+    // A drop ends home, empty (at either its assigned walkable pad or rally).
+    state.drops.retain(|drop| {
+        drop.leg != Leg::Returning
+            || own(drop.lift).is_none_or(|lift| {
+                let spot = pad_for(lift.id);
+                lift.passengers > 0
+                    || (distance_sq(lift.cell, spot) > 9
+                        && distance_sq(lift.cell, state.rally) > 81)
+            })
+    });
+    taken.extend(
+        state
+            .drops
+            .iter()
+            .flat_map(|drop| drop.passengers.iter().copied()),
+    );
+
+    // Count Nighthawks currently queued/building in our War Factory so we never
+    // overshoot LIFTS_MOST (3).
+    let lifts_building = sim
+        .production()
+        .factories()
+        .iter_insertion_ordered()
+        .into_iter()
+        .filter(|factory| {
+            factory.owner() == view.owner
+                && factory.category() == crate::sim::production::ProductionCategory::Vehicle
+        })
+        .filter(|factory| {
+            factory
+                .object()
+                .and_then(|object| profiles.get(object.type_id))
+                .is_some_and(|p| p.kind == Kind::Transport && p.flies)
+        })
+        .count();
+    let total_lifts = lifts.len() + lifts_building;
+    let in_flight = state
+        .drops
+        .iter()
+        .any(|drop| matches!(drop.leg, Leg::Crossing | Leg::Landing));
+    let staged_drops = state
+        .drops
+        .iter()
+        .any(|drop| matches!(drop.leg, Leg::Boarding | Leg::Ready));
+    let money = crate::sim::credit_income::available_money(sim.houses(), view.owner);
+    let fails = state.drop_fails.clone();
+    let lift_type = profiles.lifts().find(|&(type_id, _)| {
+        sim.interner()
+            .object_type(type_id, rules)
+            .is_some_and(|object| buildable(sim, rules, view.owner, object))
+    });
+
+    // Decide whether we want to build another Nighthawk (up to LIFTS_MOST = 3):
+    // - From 0 lifts: wait for a stable mid/late-game economy, scouted enemy
+    //   base, competitive ground army, and a deterministic random roll
+    //   (`drop_roll`) so some matches/phases commit to a 3-Nighthawk raid and
+    //   others stick to standard ground/air play.
+    // - Once committed (1..2 lifts owned): finish assembling the 3-helicopter
+    //   squadron while a viable AA-safe flank route exists and we haven't just
+    //   fed lifts into an AA wall (`drop_fails.len() < DROP_FAIL_LIMIT`).
+    let enemy_army = seen_enemy_army_value(view, profiles);
+    let rolled_yes = drop_roll(state.lean, frame) < DROP_CHANCE_PERCENT;
+    let land_buildings = buildings
+        .iter()
+        .filter(|&&(_, _, type_id)| {
+            profiles
+                .get(type_id)
+                .is_some_and(|p| !p.naval && !p.mobile_refinery)
+        })
+        .count();
+    let scouted_base = land_buildings >= DROP_MIN_BUILDINGS;
+    let build_blocked = !barracks
+        || raided
+        || in_flight
+        || !scouted_base
+        || state.drop_fails.len() >= DROP_FAIL_LIMIT;
+    if total_lifts >= LIFTS_MOST || (build_blocked && !(search && total_lifts == 0)) {
+        state.lift_wanted = false;
+    } else if frame % LIFT_CHECK_FRAMES < tuning.think_frames.max(1) as u32 || total_lifts > 0 {
+        state.lift_wanted = lift_type.is_some_and(|(_, profile)| {
+            if search && total_lifts == 0 {
+                return true;
+            }
+            if total_lifts == 0 {
+                frame >= DROP_START_FRAMES
+                    && army_value >= DROP_MIN_ARMY
+                    && army_value * 100 >= enemy_army * 75
+                    && money >= DROP_BUILD_MONEY
+                    && rolled_yes
+                    && first_viable_drop_target(
+                        sim,
+                        rules,
+                        view,
+                        memory,
+                        profiles,
+                        tuning,
+                        dangers,
+                        profile,
+                        state.rally,
+                        buildings,
+                        &fails,
+                    )
+                    .is_some()
+            } else {
+                army_value >= DROP_FINISH_ARMY
+                    && army_value * 100 >= enemy_army * 70
+                    && money >= DROP_FINISH_MONEY
+                    && first_viable_drop_target(
+                        sim,
+                        rules,
+                        view,
+                        memory,
+                        profiles,
+                        tuning,
+                        dangers,
+                        profile,
+                        state.rally,
+                        buildings,
+                        &fails,
+                    )
+                    .is_some()
+            }
+        });
+    }
+
+    // Idle lifts at home: wait until our full 3-Nighthawk squadron is home
+    // (or >= 2 if we aren't building a 3rd) BEFORE locking combat infantry in
+    // Leg::Boarding, so all helicopters fill together and launch in 1 go!
+    let home_radius = isqrt(distance_sq(state.rally, view.base_center)) + tuning.base_radius;
+    let at_home =
+        |cell: (u16, u16)| distance_sq(cell, view.base_center) <= home_radius * home_radius;
+    let mut candidates: Vec<&Own> = free
+        .iter()
+        .copied()
+        .filter(|unit| {
+            unit.kind == Kind::Infantry
+                && !unit.docked
+                && at_home(unit.cell)
+                && !taken.contains(&unit.id)
+                && !state.boarding.contains_key(&unit.id)
+                && !orders.held(unit.id)
+                && profiles.get(unit.type_id).is_some_and(|p| !p.spy)
+        })
+        .collect();
+    let idle: Vec<&Own> = lifts
+        .iter()
+        .copied()
+        .filter(|lift| !state.drops.iter().any(|drop| drop.lift == lift.id))
+        .collect();
+    let idle_at_home: Vec<&Own> = idle
+        .iter()
+        .copied()
+        .filter(|lift| at_home(lift.cell))
+        .collect();
+
+    let staged_count = state
+        .drops
+        .iter()
+        .filter(|d| matches!(d.leg, Leg::Boarding | Leg::Ready))
+        .count();
+    let squadron_ready_to_board = if staged_drops {
+        !idle_at_home.is_empty() && staged_count < LIFTS_MOST
+    } else {
+        idle_at_home.len() >= LIFTS_MOST
+            || (idle_at_home.len() >= MIN_TEAM_LIFTS
+                && lifts_building == 0
+                && !state.lift_wanted)
+    };
+    let viable_target = if squadron_ready_to_board {
+        idle_at_home
+            .first()
+            .and_then(|lift| profiles.get(lift.type_id))
+            .and_then(|lift_p| {
+                first_viable_drop_target(
+                    sim,
+                    rules,
+                    view,
+                    memory,
+                    profiles,
+                    tuning,
+                    dangers,
+                    lift_p,
+                    state.rally,
+                    buildings,
+                    &fails,
+                )
+            })
+    } else {
+        None
+    };
+    let may_board = !home_emergency
+        && !raided
+        && !in_flight
+        && scouted_base
+        && viable_target.is_some()
+        && (staged_drops || army_value >= DROP_FINISH_ARMY);
+    if may_board
+        && let Some((target_id, target_cell, target_type, _)) = viable_target
+        && let Some(their) = profiles.get(target_type)
+    {
+        // Sort eligible combat drop infantry: C4 commandos first, then
+        // standing troops closest to the Nighthawks, then highest building DPS.
+        let mut pool: Vec<(&Own, &Profile)> = candidates
+            .iter()
+            .copied()
+            .filter_map(|unit| Some((unit, profiles.get(unit.type_id)?)))
+            .filter(|(_, profile)| drop_building_rate(profile, their) > 0)
+            .collect();
+        pool.sort_by_key(|(unit, profile)| {
+            (
+                std::cmp::Reverse(profile.c4 && their.can_c4),
+                unit.deployed,
+                distance_sq(unit.cell, state.rally) / 16,
+                std::cmp::Reverse(drop_building_rate(profile, their)),
+                std::cmp::Reverse(profile.cost),
+                unit.id,
+            )
+        });
+
+        // Fill each idle Nighthawk round-robin so C4 commandos and combat
+        // troops spread across the 3-chopper squadron. Only begin boarding
+        // if enough combat infantry are home to fill at least MIN_TEAM_LIFTS
+        // helicopters (preferring all 3 at once!).
+        let max_board = LIFTS_MOST.saturating_sub(staged_count);
+        let to_fill: Vec<&Own> = idle_at_home.iter().copied().take(max_board).collect();
+        let mut loads: Vec<(Vec<u64>, i32, i32)> = to_fill
+            .iter()
+            .map(|lift| {
+                let cap = profiles.get(lift.type_id).map_or(0, |p| p.passengers);
+                (Vec::new(), 0, cap)
+            })
+            .collect();
+        let mut cursor = 0usize;
+        for (unit, profile) in pool {
+            let sz = profile.size.max(1);
+            for offset in 0..to_fill.len() {
+                let idx = (cursor + offset) % to_fill.len();
+                let size_limit = profiles
+                    .get(to_fill[idx].type_id)
+                    .map_or(1, |p| p.size_limit.max(1));
+                if profile.size <= size_limit && loads[idx].1 + sz <= loads[idx].2 {
+                    loads[idx].0.push(unit.id);
+                    loads[idx].1 += sz;
+                    cursor = (idx + 1) % to_fill.len();
+                    break;
+                }
+            }
+            if loads.iter().all(|(_, used, cap)| *used >= *cap) {
+                break;
+            }
+        }
+
+        let inf_value: i64 = view
+            .own
+            .iter()
+            .filter(|u| u.kind == Kind::Infantry && !u.in_team)
+            .filter_map(|u| profiles.get(u.type_id))
+            .map(|p| i64::from(p.cost))
+            .sum();
+        let infantry_capped = army_value > 0 && inf_value * 100 >= army_value * 45;
+        let can_train_more = barracks && money >= 300 && !infantry_capped;
+        let min_fill_for = |cap: i32| {
+            if can_train_more {
+                (cap * 4 + 4) / 5
+            } else {
+                (cap + 1) / 2
+            }
+        };
+        let filled_count = loads
+            .iter()
+            .filter(|(_, used, cap)| *cap > 0 && *used >= min_fill_for(*cap).max(1))
+            .count();
+        let need_filled = if staged_drops {
+            1
+        } else {
+            to_fill.len().min(LIFTS_MOST).max(MIN_TEAM_LIFTS)
+        };
+        if filled_count >= need_filled {
+            let mut used_landings: Vec<(u16, u16)> = state
+                .drops
+                .iter()
+                .filter(|d| matches!(d.leg, Leg::Boarding | Leg::Ready))
+                .map(|d| d.landing)
+                .collect();
+            for (lift, (load, used, cap)) in to_fill.into_iter().zip(loads.into_iter()) {
+                if cap <= 0 || used < min_fill_for(cap).max(1) {
+                    continue;
+                }
+                let landing = drop_landing_excluding(
+                    sim,
+                    rules,
+                    memory,
+                    profiles,
+                    target_cell,
+                    MovementZone::Infantry,
+                    &used_landings,
+                )
+                .unwrap_or(target_cell);
+                used_landings.push(landing);
+                log.push(format!(
+                    "drop: {} {} boards {} for {} at {:?}",
+                    sim.interner().resolve(lift.type_id),
+                    lift.id,
+                    names(&load),
+                    sim.interner().resolve(target_type),
+                    target_cell
+                ));
+                candidates.retain(|unit| !load.contains(&unit.id));
+                taken.extend(load.iter().copied());
+                state.drops.push(Drop {
+                    lift: lift.id,
+                    passengers: load,
+                    target: target_id,
+                    landing,
+                    turns: vec![landing],
+                    leg: Leg::Boarding,
+                    frame,
+                });
+            }
+        } else if !staged_drops && can_train_more {
+            // Squadron is home and Barracks is actively training the last few
+            // combat troops: reserve the combat infantry already home (so
+            // Mode::Advance reinforcements don't march them away) and stage
+            // them right beside the Nighthawks at state.rally!
+            let mut staging: Vec<&Own> = Vec::new();
+            for (load, _, _) in &loads {
+                for &uid in load {
+                    if let Some(unit) = own(uid) {
+                        taken.push(uid);
+                        if !unit.deployed
+                            && !unit.deploy_transitioning
+                            && distance_sq(unit.cell, state.rally) > 25
+                        {
+                            staging.push(unit);
+                        }
+                    }
+                }
+            }
+            if !staging.is_empty() {
+                orders.move_to(state, &staging, state.rally);
+            }
+        }
+    }
+
+    // Idle lifts that did not start boarding: search when enemy is hidden,
+    // otherwise hover neatly spaced on unique walkable pads at home rally.
+    for lift in &idle {
+        if state.drops.iter().any(|drop| drop.lift == lift.id) {
+            continue;
+        }
+        let look = search
+            .then(|| {
+                unexplored_blocks(sim, view, memory, lift.cell)
+                    .first()
+                    .copied()
+            })
+            .flatten();
+        match look {
+            Some(cell) => {
+                if frame % 900 < tuning.think_frames.max(1) as u32 {
+                    log.push(format!(
+                        "{} {} searches the map for the enemy towards {:?}",
+                        sim.interner().resolve(lift.type_id),
+                        lift.id,
+                        cell
+                    ));
+                }
+                orders.move_to(state, &[*lift], cell);
+            }
+            None => {
+                let spot = pad_for(lift.id);
+                if distance_sq(lift.cell, spot) > 4 {
+                    orders.move_to(state, &[*lift], spot);
+                }
+            }
+        }
+    }
+
+    // Synchronized team launch: once our Nighthawk squadron (preferably all 3,
+    // minimum MIN_TEAM_LIFTS = 2) is loaded in Leg::Ready, pick the fresh best
+    // rear-base target, spaced landings, and map-edge AA-avoiding flank routes,
+    // and launch ALL of them together on the same frame!
+    let ready_lifts: Vec<(usize, (u16, u16))> = state
+        .drops
+        .iter()
+        .enumerate()
+        .filter(|(_, drop)| drop.leg == Leg::Ready)
+        .filter_map(|(i, drop)| Some((i, own(drop.lift)?.cell)))
+        .collect();
+    if !ready_lifts.is_empty() && !in_flight {
+        let any_boarding = state
+            .drops
+            .iter()
+            .any(|d| d.leg == Leg::Boarding && frame.saturating_sub(d.frame) <= BOARD_FRAMES);
+        let max_ready_wait = ready_lifts
+            .iter()
+            .map(|&(i, _)| frame.saturating_sub(state.drops[i].frame))
+            .max()
+            .unwrap_or(0);
+
+        if !any_boarding {
+            if ready_lifts.len() < MIN_TEAM_LIFTS {
+                // Never suicide a lone helicopter into enemy AA: unload at home
+                // and stage cleanly with the full squadron.
+                for &(i, cell) in &ready_lifts {
+                    let lift_id = state.drops[i].lift;
+                    if distance_sq(cell, pad_for(lift_id)) <= 4 {
+                        orders.unload(lift_id);
+                    }
+                    state.drops[i].leg = Leg::Returning;
+                    state.drops[i].frame = frame;
+                }
+            } else {
+                let origins: Vec<(u16, u16)> = ready_lifts.iter().map(|&(_, cell)| cell).collect();
+                let mut team_riders = Vec::new();
+                let mut lift_profile_opt = None;
+                for &(i, _) in &ready_lifts {
+                    if lift_profile_opt.is_none()
+                        && let Some(lift) = own(state.drops[i].lift)
+                    {
+                        lift_profile_opt = profiles.get(lift.type_id);
+                    }
+                    for &pid in &state.drops[i].passengers {
+                        if let Some(entity) = sim.entities().get(pid)
+                            && let Some(profile) = profiles.get(entity.type_ref())
+                        {
+                            team_riders.push((
+                                profile,
+                                entity.health.current().max(1),
+                                entity.type_ref(),
+                            ));
+                        }
+                    }
+                }
+                let distracted = state.mode == Mode::Advance;
+                let mission = lift_profile_opt.and_then(|lift_profile| {
+                    choose_team_mission(
+                        sim,
+                        rules,
+                        view,
+                        memory,
+                        profiles,
+                        tuning,
+                        dangers,
+                        lift_profile,
+                        &origins,
+                        &team_riders,
+                        buildings,
+                        &fails,
+                        distracted,
+                    )
+                });
+                if let Some(mission) = mission {
+                    let troop_count = team_riders.len();
+                    log.push(format!(
+                        "drop: team of {} lifts ({} combat troops) launches together for {} at {:?} (odds {}% against {}; worst AA route loss {} per mille)",
+                        ready_lifts.len(),
+                        troop_count,
+                        sim.interner().resolve(mission.target_type),
+                        mission.landings[0],
+                        mission.odds,
+                        mission.defense,
+                        mission.worst_lost
+                    ));
+                    for (slot, &(i, _)) in ready_lifts.iter().enumerate() {
+                        state.drops[i].target = mission.target;
+                        state.drops[i].landing = mission.landings[slot];
+                        state.drops[i].turns = mission.routes[slot].clone();
+                        state.drops[i].leg = Leg::Crossing;
+                        state.drops[i].frame = frame;
+                    }
+                } else if max_ready_wait >= DROP_STAGE_WAIT_FRAMES || buildings.is_empty() {
+                    log.push(format!(
+                        "drop: no safe AA route/target for {} ready lifts; unloading at home",
+                        ready_lifts.len()
+                    ));
+                    if tuning.drop_lessons
+                        && let Some(&(first_i, _)) = ready_lifts.first()
+                    {
+                        let failed_landing = state.drops[first_i].landing;
+                        if !state.drop_fails.iter().any(|&(c, _)| {
+                            distance_sq(c, failed_landing) <= DROP_FAIL_CELLS * DROP_FAIL_CELLS
+                        }) {
+                            state.drop_fails.push((failed_landing, frame));
+                        }
+                    }
+                    for &(i, cell) in &ready_lifts {
+                        let lift_id = state.drops[i].lift;
+                        if distance_sq(cell, pad_for(lift_id)) <= 4 {
+                            orders.unload(lift_id);
+                        }
+                        state.drops[i].leg = Leg::Returning;
+                        state.drops[i].frame = frame;
+                    }
+                }
+            }
+        }
+    }
+    taken
+}
+
+/// Where a lift sets infantry of `zone` down for `target`: ground within
+/// `DROP_NEAR` cells from which they walk to it, off the buildings it knows
+/// of, spaced at least 2 cells from `exclude` (other Nighthawks in the team),
+/// with the fewest enemy units and defenses near, the nearer the better.
+fn drop_landing_excluding(
+    sim: &Simulation,
+    rules: &RuleSet,
+    memory: &Memory,
+    profiles: &Profiles,
+    target: (u16, u16),
+    zone: MovementZone,
+    exclude: &[(u16, u16)],
+) -> Option<(u16, u16)> {
+    let reach = zone_cell(sim, zone, target).and_then(|cell| reach_at(sim, zone, cell))?;
+    let map = sim.zone_grid()?.map_for(zone)?;
+    // The cells the buildings it knows stand on, with a cell around them.
+    let blocked: Vec<((u16, u16), (i32, i32))> = memory
+        .objects
+        .values()
+        .filter(|object| {
+            object.building && distance_sq(object.cell, target) <= (DROP_NEAR + 6) * (DROP_NEAR + 6)
+        })
+        .map(|object| {
+            let size = sim
+                .interner()
+                .object_type(object.type_id, rules)
+                .map_or((1, 1), |ty| ty.foundation.dimensions());
+            (object.cell, (i32::from(size.0), i32::from(size.1)))
+        })
+        .collect();
+    let on_building = |cell: (u16, u16)| {
+        blocked.iter().any(|&(at, (w, h))| {
+            let (dx, dy) = (
+                i32::from(cell.0) - i32::from(at.0),
+                i32::from(cell.1) - i32::from(at.1),
+            );
+            dx >= -w && dx <= w && dy >= -h && dy <= h
+        })
+    };
+    let mut best: Option<(i64, (u16, u16))> = None;
+    for r in 2..=DROP_NEAR {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() != r && dy.abs() != r {
+                    continue;
+                }
+                let x = i32::from(target.0) + dx;
+                let y = i32::from(target.1) + dy;
+                if x < 1 || y < 1 || x > i32::from(u16::MAX) || y > i32::from(u16::MAX) {
+                    continue;
+                }
+                let cell = (x as u16, y as u16);
+                if map.zone_at(cell.0, cell.1, MovementLayer::Ground) != reach.component
+                    || on_building(cell)
+                    || exclude.iter().any(|&other| distance_sq(other, cell) < 4)
+                {
+                    continue;
+                }
+                let danger = enemy_near(memory, profiles, cell, 6, true).value;
+                let score = danger * 100 + i64::from(r);
+                if best.is_none_or(|(top, _)| score < top) {
+                    best = Some((score, cell));
+                }
+            }
+        }
+    }
+    best.map(|(_, cell)| cell)
+}

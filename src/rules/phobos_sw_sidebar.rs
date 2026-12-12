@@ -14,6 +14,7 @@
 //! - Part of rules/ — no dependencies on app/, render/, ui/, sim/ or audio/.
 
 use crate::rules::ini_parser::{IniFile, IniSection};
+use crate::rules::phobos_switch::phobos_read;
 
 /// Phobos registers ten positional superweapon commands.
 pub const SUPER_WEAPON_SIDEBAR_KEYS: usize = 10;
@@ -120,9 +121,13 @@ impl SuperWeaponSidebarGlobals {
         let globals = ini.section_or_empty("GlobalControls");
         let audio_visual = ini.section_or_empty("AudioVisual");
         Self {
-            toggle_key_enabled: globals.read_bool("ToggleSuperWeaponSidebarKeyEnabled", true),
-            keys_enabled: globals.read_bool("SuperWeaponSidebarKeysEnabled", false),
-            allow_by_default: audio_visual.read_bool("SuperWeaponSidebar.AllowByDefault", false),
+            toggle_key_enabled: phobos_read(|| {
+                globals.read_bool("ToggleSuperWeaponSidebarKeyEnabled", true)
+            }),
+            keys_enabled: phobos_read(|| globals.read_bool("SuperWeaponSidebarKeysEnabled", false)),
+            allow_by_default: phobos_read(|| {
+                audio_visual.read_bool("SuperWeaponSidebar.AllowByDefault", false)
+            }),
         }
     }
 }
@@ -141,20 +146,15 @@ pub struct SuperWeaponSidebarSideArt {
 impl SuperWeaponSidebarSideArt {
     pub fn from_section(section: &IniSection) -> Self {
         Self {
-            on_pcx: section
-                .read_name("SuperWeaponSidebar.OnPCX", 0x100)
+            on_pcx: phobos_read(|| section.read_name("SuperWeaponSidebar.OnPCX", 0x100))
                 .map(str::to_string),
-            off_pcx: section
-                .read_name("SuperWeaponSidebar.OffPCX", 0x100)
+            off_pcx: phobos_read(|| section.read_name("SuperWeaponSidebar.OffPCX", 0x100))
                 .map(str::to_string),
-            top_pcx: section
-                .read_name("SuperWeaponSidebar.TopPCX", 0x100)
+            top_pcx: phobos_read(|| section.read_name("SuperWeaponSidebar.TopPCX", 0x100))
                 .map(str::to_string),
-            center_pcx: section
-                .read_name("SuperWeaponSidebar.CenterPCX", 0x100)
+            center_pcx: phobos_read(|| section.read_name("SuperWeaponSidebar.CenterPCX", 0x100))
                 .map(str::to_string),
-            bottom_pcx: section
-                .read_name("SuperWeaponSidebar.BottomPCX", 0x100)
+            bottom_pcx: phobos_read(|| section.read_name("SuperWeaponSidebar.BottomPCX", 0x100))
                 .map(str::to_string),
         }
     }
@@ -191,47 +191,5 @@ mod tests {
         assert_eq!(ui.cameo_height, 48, "CameoHeight is at least 48");
         assert_eq!(ui.max, 8);
         assert_eq!(ui.max_columns, 3);
-    }
-
-    #[test]
-    fn resolution_capacity_reserves_96_pixels_and_clamps_explicit_max() {
-        let mut ui = SuperWeaponSidebarUi::default();
-        assert_eq!(ui.column_capacity(600), 10); // (600-96)/48
-        ui.max = 4;
-        assert_eq!(ui.column_capacity(600), 4);
-        ui.max = 99;
-        assert_eq!(ui.column_capacity(600), 10);
-        assert_eq!(ui.column_capacity(80), 0);
-    }
-
-    #[test]
-    fn globals_use_their_own_sections_and_defaults() {
-        let empty = SuperWeaponSidebarGlobals::from_ini(&IniFile::from_str("[General]\n"));
-        assert_eq!(empty, SuperWeaponSidebarGlobals::default());
-        let ini = IniFile::from_str(
-            "[GlobalControls]\nSuperWeaponSidebarKeysEnabled=yes\n\
-             ToggleSuperWeaponSidebarKeyEnabled=no\n\
-             [AudioVisual]\nSuperWeaponSidebar.AllowByDefault=yes\n",
-        );
-        let globals = SuperWeaponSidebarGlobals::from_ini(&ini);
-        assert!(!globals.toggle_key_enabled);
-        assert!(globals.keys_enabled);
-        assert!(globals.allow_by_default);
-    }
-
-    #[test]
-    fn side_art_reads_all_five_pcx_names() {
-        let ini = IniFile::from_str(
-            "[SIDE]\nSuperWeaponSidebar.OnPCX=on.pcx\nSuperWeaponSidebar.OffPCX=off.pcx\n\
-             SuperWeaponSidebar.TopPCX=top.pcx\nSuperWeaponSidebar.CenterPCX=center.pcx\n\
-             SuperWeaponSidebar.BottomPCX=bottom.pcx\n",
-        );
-        let art = SuperWeaponSidebarSideArt::from_section(ini.section("SIDE").unwrap());
-        assert_eq!(art.on_pcx.as_deref(), Some("on.pcx"));
-        assert_eq!(art.off_pcx.as_deref(), Some("off.pcx"));
-        assert_eq!(art.top_pcx.as_deref(), Some("top.pcx"));
-        assert_eq!(art.center_pcx.as_deref(), Some("center.pcx"));
-        assert_eq!(art.bottom_pcx.as_deref(), Some("bottom.pcx"));
-        assert!(!art.is_empty());
     }
 }

@@ -3,7 +3,7 @@
 //! This owner alone mutates Techno+3CD/+3CE. The fatal receiver still runs
 //! Mark(UP), passenger/crew work and its ordinary tail; +3CD then suppresses
 //! immediate UnInit. PostWarpValidation and Squid culling also sink a living,
-//! still-marked hull through [`Simulation::begin_living_ship_sinking`]. Foot AI
+//! still-marked hull through [`begin_living_ship_sinking`]. Foot AI
 //! skips Process, observes the sound edge, and Unit/Aircraft AI lowers the raw
 //! coordinate until its terminal RecordKill/UnInit.
 //! Native execution: tools/spatial_oracle/naval_sink_tick.
@@ -13,13 +13,20 @@ use super::{SimSoundEvent, Simulation, UninitContext};
 use crate::map::entities::EntityCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::anim_class::AnimWorldCoord;
+use crate::sim::anim_class::spawn_anim_at_world;
 use crate::sim::components::AnimClassSpawnDescriptor;
+use crate::sim::entity_store::EntityStore;
+use crate::sim::houses::Houses;
 use crate::sim::intern::StringInterner;
+use crate::sim::movement::ground_pose::foot_set_location_marked;
 use crate::sim::movement::ground_pose::{ground_surface_z_at, position_world_coord};
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::world::CallFollowUp;
+use crate::sim::world::CallFollowUps;
 use crate::sim::world::FrameChannel;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
-use crate::util::forked::Forked;
+use crate::sim::world::sim_combat_commit::dispatch_unit_lost_events;
 
 /// Native callers of a living, still-marked hull's sink transition.
 pub(crate) enum LivingSinkTrigger {
@@ -33,7 +40,7 @@ pub(crate) enum LivingSinkTrigger {
 pub struct SinkingState {
     active: bool,
     sound_edge_seen: bool,
-    /// Sinking through broken ice (Firestorm 2.0 Unit+0x1F4, docs/ts-ice.md):
+    /// Sinking through broken ice (Firestorm 2.0 Unit+0x1F4, docs/en/ts-ice.md):
     /// Unit AI drifts the hull down instead of the ship sink's fall.
     ice: bool,
 }
@@ -54,6 +61,21 @@ impl SinkingState {
         self.active
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn active_for_test() -> Self {
+        Self {
+            active: true,
+            sound_edge_seen: true,
+            ice: false,
+        }
+    }
+
+    /// Whether [`Simulation::sinking_edge_sounds`] has an unobserved transition
+    /// to emit or latch this frame.
+    pub(crate) const fn sound_edge_pending(self) -> bool {
+        self.active != self.sound_edge_seen
+    }
+
     pub(crate) fn is_default(self) -> bool {
         self == Self::default()
     }
@@ -63,8 +85,8 @@ impl SinkingState {
         self.sound_edge_seen
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_ice(self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_ice(self) -> bool {
         self.ice
     }
 }
@@ -74,70 +96,96 @@ impl Simulation {
     /// Stun. Keep cell marking and passenger/crew work at the receiver's
     /// existing postlude, after this call. Object's exact-zero callback has
     /// already consumed the kill before Destroy and Techno death effects.
-    pub fn begin_ship_sinking(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        frame_effects: &mut FrameEffects<'_>,
-    ) {
-        let Some(entity) = self.substrate.entities.get_mut(id) else {
-            return;
-        };
-        entity.health.set(1);
-        entity.lifecycle.restore_alive();
-        entity.sinking.active = true;
-        self.stun(id, UninitContext::new(rules).with_effects(frame_effects));
+    /// Tests only: it leaves the Stun for
+    /// [`Simulation::apply_call_follow_ups_for_test`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn begin_ship_sinking(&mut self, id: u64) {
+        begin_ship_sinking(
+            &mut self.substrate.entities,
+            &mut self.substrate.call_follow_ups,
+            id,
+        )
     }
+}
 
-    /// PostWarpValidation (`0x00718968..0x00718977`, `0x00718ABF..0x00718ACE`)
-    /// and Squid culling (`0x00629C69..0x00629C80`) set +3CD and Stun
-    /// (vt+0x3A0) on a living object, which no receiver unmarked. Unit/Aircraft AI lowers it through
-    /// SetLocation's marked arm until its terminal RecordKill/UnInit.
-    pub(crate) fn begin_living_ship_sinking(
-        &mut self,
-        id: u64,
-        trigger: LivingSinkTrigger,
-        rules: &RuleSet,
-        frame_effects: &mut FrameEffects<'_>,
-    ) {
-        let Some(entity) = self.substrate.entities.get_mut(id) else {
-            return;
-        };
-        entity.sinking.active = true;
-        // Squid629C69..629C80 announces after +3CD and before Stun.
-        // Warp718968/718ABF has no announcement. Neither rewrites health,
-        // Alive, marking or loss accounting as the fatal receiver does.
-        if matches!(trigger, LivingSinkTrigger::ParasiteCull) {
-            let announcement = self.substrate.entities.get(id).and_then(|entity| {
-                crate::sim::combat::death_announcement_event(
-                    self.object_type(entity.type_ref(), rules)?,
-                    entity.type_ref(),
-                    entity.category(),
-                    entity.position.rx(),
-                    entity.position.ry(),
-                    entity.owner(),
-                    rules.ares_form(),
-                )
-            });
-            if let Some(event) = announcement {
-                self.dispatch_unit_lost_events(&[event]);
-            }
+/// Unit737E43..737E58: restore Health/Alive, raise +3CD, then a second
+/// Stun. Keep cell marking and passenger/crew work at the receiver's
+/// existing postlude, after this call. Object's exact-zero callback has
+/// already consumed the kill before Destroy and Techno death effects.
+pub fn begin_ship_sinking(
+    entities: &mut EntityStore,
+    call_follow_ups: &mut CallFollowUps,
+    id: u64,
+) {
+    let Some(entity) = entities.get_mut(id) else {
+        return;
+    };
+    entity.health.set(1);
+    entity.lifecycle.restore_alive();
+    entity.sinking.active = true;
+    // The Stun is this start's last act: left for the world caller
+    // ([`CallFollowUp::Stun`]), which makes it when its call returns.
+    call_follow_ups.push(CallFollowUp::Stun { id });
+}
+
+/// PostWarpValidation (`0x00718968..0x00718977`, `0x00718ABF..0x00718ACE`)
+/// and Squid culling (`0x00629C69..0x00629C80`) set +3CD and Stun
+/// (vt+0x3A0) on a living object, which no receiver unmarked. Unit/Aircraft AI lowers it through
+/// SetLocation's marked arm until its terminal RecordKill/UnInit.
+pub(crate) fn begin_living_ship_sinking(
+    entities: &mut EntityStore,
+    call_follow_ups: &mut CallFollowUps,
+    interner: &mut StringInterner,
+    session: &ScenarioSession,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    houses: &Houses,
+    id: u64,
+    trigger: LivingSinkTrigger,
+    rules: &RuleSet,
+) {
+    let Some(entity) = entities.get_mut(id) else {
+        return;
+    };
+    entity.sinking.active = true;
+    // Squid629C69..629C80 announces after +3CD and before Stun.
+    // Warp718968/718ABF has no announcement. Neither rewrites health,
+    // Alive, marking or loss accounting as the fatal receiver does.
+    if matches!(trigger, LivingSinkTrigger::ParasiteCull) {
+        let announcement = entities.get(id).and_then(|entity| {
+            crate::sim::combat::death_announcement_event(
+                interner.object_type(entity.type_ref(), rules)?,
+                entity.type_ref(),
+                entity.category(),
+                entity.position.rx(),
+                entity.position.ry(),
+                entity.owner(),
+                rules.ares_form(),
+            )
+        });
+        if let Some(event) = announcement {
+            dispatch_unit_lost_events(&mut *interner, session, &mut *sounds, houses, &[event]);
         }
-        self.stun(id, UninitContext::new(rules).with_effects(frame_effects));
     }
+    call_follow_ups.push(CallFollowUp::Stun { id });
+}
 
-    /// A unit sinking through broken ice (docs/ts-ice.md): Firestorm 2.0
-    /// sets Unit+0x1F4 and calls Stun (vt+0x2E4) from Break_Ice
-    /// (0x520c06..0x520c0c) and from Per_Cell_Process (0x651963..0x65196a).
-    pub(crate) fn begin_ice_sinking(&mut self, id: u64, context: UninitContext<'_>) {
-        let Some(entity) = self.substrate.entities.get_mut(id) else {
-            return;
-        };
-        entity.sinking.active = true;
-        entity.sinking.ice = true;
-        self.stun(id, context);
-    }
+/// A unit sinking through broken ice (docs/en/ts-ice.md): Firestorm 2.0
+/// sets Unit+0x1F4 and calls Stun (vt+0x2E4) from Break_Ice
+/// (0x520c06..0x520c0c) and from Per_Cell_Process (0x651963..0x65196a).
+pub(crate) fn begin_ice_sinking(
+    entities: &mut EntityStore,
+    call_follow_ups: &mut CallFollowUps,
+    id: u64,
+) {
+    let Some(entity) = entities.get_mut(id) else {
+        return;
+    };
+    entity.sinking.active = true;
+    entity.sinking.ice = true;
+    call_follow_ups.push(CallFollowUp::Stun { id });
+}
 
+impl Simulation {
     /// Foot4DABC7..4DACD7: voice first (no local-player gate), then the type
     /// SinkingSound or Rules+208 on Foot's existing sound handle. The falling
     /// edge releases that handle only when MoveSoundActive+53C is clear.
@@ -145,7 +193,7 @@ impl Simulation {
     pub(crate) fn sinking_edge_sounds(
         interner: &StringInterner,
         substrate: &mut ObjectSubstrate,
-        sound_events: &mut Forked<FrameChannel<SimSoundEvent>>,
+        sound_events: &mut FrameChannel<SimSoundEvent>,
         id: u64,
         rules: &RuleSet,
     ) {
@@ -187,7 +235,11 @@ impl Simulation {
                     },
                 });
             }
-        } else if !entity.move_sound.is_active() {
+        } else if !substrate
+            .entities
+            .move_sound(id)
+            .is_some_and(super::MoveSoundState::is_active)
+        {
             sound_events.emit(SimSoundEvent::ObjectSoundReleased { owner: id });
         }
         if let Some(entity) = substrate.entities.get_mut(id) {
@@ -197,10 +249,12 @@ impl Simulation {
 
     /// Unit7364A1..7365BB and Aircraft414DB6..414ED0, after Foot AI and before the class
     /// suffix. Returns true only when the terminal arm UnInit'd the hull.
-    /// Every reached visit lowers raw Z by five; GetHeight subtracts the live
-    /// floor (and OnBridge height). Strictly below -400 records another kill
-    /// with no attacker, then UnInit, before the frame-mod-four wake gate.
-    pub(crate) fn tick_ship_sinking(
+    /// Every reached visit lowers raw Z by the type's `SinkSpeed=` (default 5;
+    /// Phobos `0x7364DC` replaces the native five-lepton step, and Aircraft
+    /// keeps five); GetHeight subtracts the live floor (and OnBridge height).
+    /// Strictly below -400 records another kill with no attacker, then UnInit,
+    /// before the frame-mod-four wake gate.
+    pub fn tick_ship_sinking(
         &mut self,
         id: u64,
         rules: &RuleSet,
@@ -224,17 +278,51 @@ impl Simulation {
         let floor = ground_surface_z_at(
             [coord.x, coord.y],
             entity.on_bridge(),
-            self.resolved_terrain.as_ref(),
+            self.map.resolved_terrain.as_ref(),
             None,
         )
         .unwrap_or(0);
-        coord.z = coord.z.wrapping_sub(5);
+        // Phobos `0x7365AD` (Unit AI) and `0x737F05` (ReceiveDamage) read the
+        // sinking hull's `Wake_Sinking`, else `[General] Wake.Sinking`, else
+        // its `Wake`, else `[General] Wake`. The Aircraft sink suffix at
+        // `0x414DB6` is outside those UnitClass hooks and keeps the general
+        // animation.
+        let wake_type = entity.type_ref();
+        let wake_is_unit = entity.category() == EntityCategory::Unit;
+        let sink_speed = if entity.category() == EntityCategory::Unit && rules.phobos() {
+            self.object_type(entity.type_ref(), rules)
+                .and_then(|object| object.sink_speed())
+                .unwrap_or(rules.general.sink_speed)
+        } else {
+            5
+        };
+        coord.z = coord.z.wrapping_sub(sink_speed);
         // Unit7364E3/Aircraft414DF8 call vt+1B4, Foot SetLocation4DB810. The fatal
         // receiver's Mark(UP) makes its unmarked arm4DB868 applicable; a
         // Chrono Warp's sink leaves the hull marked, so it takes the marked
         // arm. Both rejoin the changed-coordinate/OpenTopped tail, not a
         // separate raw-Z setter. Native execution: naval_sink_tick.json.
-        self.foot_set_location_marked(id, coord, rules, registry, frame_effects);
+        foot_set_location_marked(
+            self.playfield_bounds(),
+            self.object_placement_scope_depth(),
+            &mut self.substrate,
+            &self.interner,
+            &self.session,
+            &self.fog,
+            &mut self.lifecycle_test_events,
+            &mut self.houses,
+            &mut self.map.zone_grid,
+            &mut self.map.path_grid,
+            &self.map.structure_navigation_cells,
+            &mut self.map.resolved_terrain,
+            &mut self.map.overlay_grid,
+            &mut self.power_states,
+            &self.trigger_runtime,
+            id,
+            coord,
+            rules,
+            registry,
+        );
         if coord.z.wrapping_sub(floor) < -400 {
             // Unit736500/Aircraft414E15 call their actual RecordKill(NULL)
             // callback before UnInit. A fatal-receiver ship already recorded
@@ -260,17 +348,45 @@ impl Simulation {
                 y: coord.y.wrapping_add(y),
                 z: floor,
             };
-            let type_id = self.interner.intern(&rules.general.wake.name);
+            let wake_name = if wake_is_unit {
+                self.interner
+                    .object_type(wake_type, rules)
+                    .map(|object| object.sinking_wake_name(rules).to_owned())
+                    .unwrap_or_else(|| rules.general.wake.name.clone())
+            } else {
+                rules.general.wake.name.clone()
+            };
+            let type_id = self.interner.intern(&wake_name);
             let (rx, ry, sub_x, sub_y, z) = wake.to_cell_sub_z();
             let descriptor = AnimClassSpawnDescriptor {
                 draw_flags: 0x600,
                 ..AnimClassSpawnDescriptor::new(type_id, rx, ry, sub_x, sub_y, z)
             };
-            if let Err(error) = self.spawn_anim_at_world(rules, descriptor, wake) {
-                log::debug!(
-                    "sinking wake [{}] did not construct: {error}",
-                    rules.general.wake.name
-                );
+            if let Err(error) = spawn_anim_at_world(
+                self.object_placement_scope_depth(),
+                &mut self.substrate,
+                &mut self.interner,
+                &mut self.terrain_objects,
+                &self.ore_growth_config,
+                &mut self.ore_growth_state,
+                &self.session,
+                &mut self.scenario_rng,
+                &mut self.native_unique_ids,
+                &mut self.lifecycle_test_events,
+                &mut self.sound_events,
+                &mut self.projectiles,
+                &mut self.waves,
+                &mut self.map.resolved_terrain,
+                &self.map.shared_cell_dummy,
+                &mut self.map.overlay_grid,
+                &mut self.map.smudge_grid,
+                &mut self.dirty_cells,
+                &mut self.alpha_shapes,
+                rules,
+                descriptor,
+                wake,
+            ) {
+                log::debug!("sinking wake [{wake_name}] did not construct: {error}");
             }
         }
         false
@@ -309,11 +425,31 @@ impl Simulation {
         coord.x = coord.x.wrapping_add(3 * dx);
         coord.y = coord.y.wrapping_add(3 * dy);
         coord.z = coord.z.wrapping_sub(9);
-        self.foot_set_location_marked(id, coord, rules, registry, frame_effects);
+        foot_set_location_marked(
+            self.playfield_bounds(),
+            self.object_placement_scope_depth(),
+            &mut self.substrate,
+            &self.interner,
+            &self.session,
+            &self.fog,
+            &mut self.lifecycle_test_events,
+            &mut self.houses,
+            &mut self.map.zone_grid,
+            &mut self.map.path_grid,
+            &self.map.structure_navigation_cells,
+            &mut self.map.resolved_terrain,
+            &mut self.map.overlay_grid,
+            &mut self.power_states,
+            &self.trigger_runtime,
+            id,
+            coord,
+            rules,
+            registry,
+        );
         let floor = ground_surface_z_at(
             [coord.x, coord.y],
             on_bridge,
-            self.resolved_terrain.as_ref(),
+            self.map.resolved_terrain.as_ref(),
             None,
         )
         .unwrap_or(0);

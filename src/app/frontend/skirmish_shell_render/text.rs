@@ -4,11 +4,12 @@
 //! status help text, and start-marker number labels.
 
 use crate::app::frontend::main_menu_shell_render::shell_reveal_path_a;
+use crate::app::frontend::shell_art::ShellArt;
 use crate::i18n::{tr, tr_count, tr_fill};
 use crate::render::batch::SpriteInstance;
-use crate::render::bit_font::BitFont;
+use crate::render::bit_font::{BitFont, TextRaster};
 use crate::render::shell_paint::{self, PaintLabel};
-use crate::render::shell_text::{ShellTextDraw, TextRect};
+use crate::render::shell_text::{ScissorRect, ShellTextDraw, TextRect};
 use crate::skirmish_launch::{LaunchCountry, LaunchStartPosition};
 use crate::ui::shell::geom::{ShellAlign, ShellScale};
 use crate::ui::shell::static_reveal::StaticPaint;
@@ -23,15 +24,15 @@ use super::{
     COMBODROPWIN_TEXT_TRUNCATION_SCROLLBAR_RESERVE_PX, SHELL_CONTROL_TEXT_DEPTH,
     SHELL_DISABLED_TEXT_RGB_FROM_PACKED_0000009F, SHELL_LABEL_TEXT_RGB,
 };
-use crate::app::frontend::state::FrontendState;
-use crate::app::input::ime::ImeState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::process_assets::ProcessAssets;
+use crate::app::types::ImeState;
+use crate::app::maps::Maps;
+use crate::app::strings::Strings;
 use crate::assets::csf_file::CsfFile;
 use crate::render::hud_paint::HudPaint;
+use crate::ui::shell::controller::DialogController;
 use crate::ui::skirmish_shell::SkirmishShellState;
 
-pub(super) fn checkbox_label(id: SkirmishCheckboxId) -> (&'static str, &'static str) {
+pub fn checkbox_label(id: SkirmishCheckboxId) -> (&'static str, &'static str) {
     match id {
         SkirmishCheckboxId::ShortGame0x54e => ("GUI:ShortGame", "Short Game"),
         SkirmishCheckboxId::McvRepacks0x693 => ("GUI:MCVRepacks", "MCV Repacks"),
@@ -51,10 +52,10 @@ fn team_label_spec(team: i32) -> (&'static str, &'static str) {
     }
 }
 
-pub(super) fn team_label(process_assets: &ProcessAssets, team: i32) -> String {
+pub fn team_label(strings: &Strings, team: i32) -> String {
     room_team_label(team).unwrap_or_else(|| {
         let (key, fallback) = team_label_spec(team);
-        process_assets.csf_label(key, fallback)
+        strings.label(key, fallback)
     })
 }
 
@@ -71,34 +72,37 @@ fn room_team_label(team: i32) -> Option<String> {
     )
 }
 
-pub(crate) fn combo_item_label(
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+pub fn combo_item_label(
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
     item: SkirmishComboItem,
 ) -> String {
     match item {
         SkirmishComboItem::AiType(row_type) => {
             let (key, fallback) = row_type.label();
-            process_assets.csf_label(key, fallback)
+            strings.label(key, fallback)
         }
         SkirmishComboItem::Country(SkirmishCountryChoice::Random) => {
-            process_assets.csf_label("GUI:RandomAsSymbols", "Random")
+            strings.label("GUI:RandomAsSymbols", "Random")
         }
         SkirmishComboItem::Country(SkirmishCountryChoice::Country(country)) => {
-            country_label(frontend, match_state, &process_assets.csf, country)
+            country_label(rules, strings.table(), country)
+        }
+        // The network rooms' own word (`shell_network_setup::view`).
+        SkirmishComboItem::Country(SkirmishCountryChoice::Observer) => {
+            strings.label("GUI:Observer", "Observer")
         }
         SkirmishComboItem::ColorSentinel(_) => {
             // The source-line immediate `0x20A` is not a string id; the
             // adjacent load supplies `GUI:RandomAsSymbols` to the color combo.
-            process_assets.csf_label("GUI:RandomAsSymbols", "Random")
+            strings.label("GUI:RandomAsSymbols", "Random")
         }
         SkirmishComboItem::Color(_) => String::new(),
         SkirmishComboItem::Start(start) => match start {
-            LaunchStartPosition::Auto => process_assets.csf_label("GUI:RandomAsSymbols", "Random"),
+            LaunchStartPosition::Auto => strings.label("GUI:RandomAsSymbols", "Random"),
             LaunchStartPosition::Position(idx) => (idx + 1).to_string(),
         },
-        SkirmishComboItem::Team(team) => team_label(process_assets, team),
+        SkirmishComboItem::Team(team) => team_label(strings, team),
         SkirmishComboItem::TeamTool { tool, refusal } => {
             crate::ui::team_tools::team_tool_text(tool, refusal)
         }
@@ -112,19 +116,18 @@ pub(crate) fn combo_item_label(
 /// Country UIName from the retained HouseType reader (511850), resolved by
 /// the fixed CSF catalog as native4E3A00 uses it. A missing raw UIName remains
 /// empty; the country catalog decides whether that row is eligible.
-pub(super) fn country_label(
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    csf: &Option<CsfFile>,
+pub fn country_label(
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    csf: Option<&CsfFile>,
     country: LaunchCountry,
 ) -> String {
-    if let Some(rules) = crate::app::state::active_rules(frontend, match_state) {
+    if let Some(rules) = rules {
         let Some(id) = rules.country_name(country.index()) else {
             return String::new();
         };
         let (key, _) = rules.country_display_name_sources(id);
         return key
-            .and_then(|key| csf.as_ref().and_then(|csf| csf.get(key)))
+            .and_then(|key| csf.and_then(|csf| csf.get(key)))
             .unwrap_or("")
             .to_owned();
     }
@@ -134,7 +137,7 @@ pub(super) fn country_label(
 /// Retail provenance: disabled `OwnerDraw_Button_00612B70` replaces the normal
 /// yellow label with its disabled color at `0x00612F5F`
 /// ([`crate::render::shell_paint::SHELL_TEXT_RGB_DISABLED`]).
-pub(super) fn button_label_color_for_disabled(disabled: bool) -> [f32; 3] {
+pub fn button_label_color_for_disabled(disabled: bool) -> [f32; 3] {
     if disabled {
         crate::render::shell_paint::SHELL_TEXT_RGB_DISABLED
     } else {
@@ -142,7 +145,7 @@ pub(super) fn button_label_color_for_disabled(disabled: bool) -> [f32; 3] {
     }
 }
 
-pub(super) fn combo_face_text_color(disabled: bool) -> [f32; 3] {
+pub fn combo_face_text_color(disabled: bool) -> [f32; 3] {
     if disabled {
         SHELL_DISABLED_TEXT_RGB_FROM_PACKED_0000009F
     } else {
@@ -153,18 +156,18 @@ pub(super) fn combo_face_text_color(disabled: bool) -> [f32; 3] {
 /// The owner-draw button's caption rect: the `0x612B70` type-1 offsets stay
 /// authored, so `scale` maps the button's device rect back for them and stretches
 /// the result. `RETAIL_SCALE` reproduces the plain offsets.
-pub(super) fn button_label_rect_px(rect: RectPx, pressed: bool, scale: ShellScale) -> RectPx {
+pub fn button_label_rect_px(rect: RectPx, pressed: bool, scale: ShellScale) -> RectPx {
     scale.derive_rect(rect, |rect| {
         crate::app::frontend::shell_pass::owner_draw_button_label_rect(rect, pressed)
     })
 }
 
 /// [`TextRect::of`], under the name `gui_paint` calls it by.
-pub(super) fn rect_to_text_rect(rect: RectPx) -> TextRect {
+pub fn rect_to_text_rect(rect: RectPx) -> TextRect {
     TextRect::of(rect)
 }
 
-pub(super) fn combo_dropdown_text_fit_width(content: RectPx, scale: ShellScale) -> u32 {
+pub fn combo_dropdown_text_fit_width(content: RectPx, scale: ShellScale) -> u32 {
     // As on the combo face: the truncation test runs on gamemd's glyph metrics,
     // so the stretched row's width goes back to the units the caption draws in.
     let reserve =
@@ -174,14 +177,14 @@ pub(super) fn combo_dropdown_text_fit_width(content: RectPx, scale: ShellScale) 
         .max(0.0) as u32
 }
 
-pub(super) fn combo_face_text_fit_width(rect: RectPx, scale: ShellScale) -> u32 {
+pub fn combo_face_text_fit_width(rect: RectPx, scale: ShellScale) -> u32 {
     // The truncation test runs on gamemd's glyph metrics, so the stretched face's
     // width is taken back to the units the caption is centred in.
     let text = combo_text_rect(rect, scale);
     (text.w as f32 / scale.factor()).round().max(0.0) as u32
 }
 
-pub(super) fn combo_face_text_draw_rect(rect: RectPx, scale: ShellScale) -> RectPx {
+pub fn combo_face_text_draw_rect(rect: RectPx, scale: ShellScale) -> RectPx {
     scale.derive_rect(rect, |rect| {
         RectPx::new(
             rect.x + COMBO_TEXT_LEFT_INSET,
@@ -195,7 +198,7 @@ pub(super) fn combo_face_text_draw_rect(rect: RectPx, scale: ShellScale) -> Rect
 /// An owner-drawn label in `fit_width`: squeezed until it fits
 /// ([`BitFont::fit_line`]) and cut only as far as the tightest squeeze still
 /// leaves over. `draw` gets the text while the font draws at that squeeze.
-pub(super) fn fit_owner_draw_label<R>(
+pub fn fit_owner_draw_label<R>(
     font: &BitFont,
     label: &str,
     fit_width: u32,
@@ -226,43 +229,36 @@ pub(in crate::app::frontend) fn text_covered_by_overlay(rect: RectPx, overlays: 
 /// The texts `0x102` holds for its heading, game type and map name statics
 /// (`0x006AEC86`, `0x006AEC8D`; again after Use Map, `0x006ADA99`); its SHOW
 /// completion hands them to [`crate::ui::skirmish_shell::SkirmishStatics`].
-pub(crate) fn skirmish_right_panel_label_strings(
-    frontend: &FrontendState,
-    process_assets: &ProcessAssets,
+pub fn skirmish_right_panel_label_strings(
+    shell: &SkirmishShellState,
+    maps: &Maps,
+    strings: &Strings,
 ) -> (String, String, String) {
-    let shell = &frontend.skirmish_shell_state;
-    let title = process_assets.csf_label("GUI:SkirmishGame", "Skirmish Game");
+    let title = strings.label("GUI:SkirmishGame", "Skirmish Game");
     let game_type = shell
-        .selected_mode
-        .resolve(&frontend.skirmish_modes)
-        .map(|mode| process_assets.csf_label(&mode.ui_name_key, &mode.ui_name_key))
-        .unwrap_or_else(|| process_assets.csf_label("GUI:Battle", "Battle"));
-    // VERA: with no map files the list is empty and no map is selected. The
-    // online setup dialogs' map name static `0x5A8` has the template caption
-    // `GUI:None` (`tools/storage_oracle/wol_shell.json`), which the LAN and
-    // online setup also show with no map.
-    let map_label = skirmish_selected_map_name(frontend).map_or_else(
-        || process_assets.csf_label("GUI:None", "None"),
-        str::to_owned,
-    );
+        .selected_mode()
+        .resolve(maps.modes())
+        .map(|mode| strings.label(&mode.ui_name_key, &mode.ui_name_key))
+        .unwrap_or_else(|| strings.label("GUI:Battle", "Battle"));
+    let map_label = skirmish_selected_map_name(shell, maps)
+        .map_or_else(|| strings.label("GUI:None", "None"), str::to_owned);
     (title, game_type, map_label)
 }
 
-/// The Skirmish selection's scenario description, Session+0xEA
-/// (`0x00A8B322`): `MPGameOptions__SelectScenario` copies it from the chosen
-/// list entry (`0x005E7D2C`) and `MPDialog__SetMapNameStatic` shows it.
-pub(crate) fn skirmish_selected_map_name(frontend: &FrontendState) -> Option<&str> {
-    frontend
-        .scenario_catalog
+pub fn skirmish_selected_map_name<'a>(
+    shell: &SkirmishShellState,
+    maps: &'a Maps,
+) -> Option<&'a str> {
+    maps.catalog()
         .shell_maps()
-        .get(frontend.skirmish_shell_state.selected_map_idx)
+        .get(shell.selected_map_idx())
         .map(|map| map.display_name.as_str())
 }
 
 /// A kind-1 static's label: the Path-A reveal of its text in its window
 /// (kind-1 paint passes the window's horizontal alignment only,
 /// `0x00615A81`).
-pub(super) fn static_label(
+pub fn static_label(
     shown: StaticPaint<'_>,
     rect: RectPx,
     align: ShellAlign,
@@ -278,7 +274,7 @@ pub(super) fn static_label(
 
 /// A status line's label, top-left in its window and running on along the
 /// bar (`status_text_rect`); nothing while it is hidden or blank.
-pub(super) fn status_line_label(
+pub fn status_line_label(
     shown: Option<StaticPaint<'_>>,
     window: RectPx,
 ) -> Option<PaintLabel<'static>> {
@@ -291,13 +287,13 @@ pub(super) fn status_line_label(
 /// Paint `0x102`'s kind-1 statics for this recomposition. While a slide runs
 /// it blits the top panel over the heading, game type and map name; the
 /// status line keeps what it painted when the dialog showed.
-pub(super) fn paint_skirmish_statics(
+pub fn paint_skirmish_statics(
     skirmish_shell_state: &mut SkirmishShellState,
     layout: &SkirmishShellLayout,
     sliding: bool,
 ) -> Vec<PaintLabel<'static>> {
     let shown = skirmish_shell_state
-        .statics
+        .statics_mut()
         .paint(crate::util::time::Instant::now(), sliding);
     use crate::ui::skirmish_shell::{GAME_TYPE_STATIC, MAP_LABEL_STATIC, TITLE_STATIC};
     [
@@ -313,7 +309,7 @@ pub(super) fn paint_skirmish_statics(
 
 /// A family dialog's heading and status line for this recomposition
 /// ([`crate::ui::shell::static_reveal::DialogStatics::paint`]).
-pub(super) fn dialog_statics_labels(
+pub fn dialog_statics_labels(
     statics: &mut crate::ui::shell::static_reveal::DialogStatics,
     title: RectPx,
     status_line: RectPx,
@@ -331,7 +327,7 @@ pub(super) fn dialog_statics_labels(
 /// The dialog's text: the kind-1 statics (`statics`, from
 /// [`paint_skirmish_statics`]) and the widgets' texts, the name box's among
 /// them (`widgets`, [`super::gui_paint`]).
-pub(super) fn build_shell_text_draws(
+pub fn build_shell_text_draws(
     bit_font: &BitFont,
     layout: &SkirmishShellLayout,
     statics: &[PaintLabel<'_>],
@@ -363,6 +359,8 @@ fn label_items(
         SkirmishAiRowType::Normal,
         SkirmishAiRowType::Hard,
     ]
+    .into_iter()
+    .chain(shell.bots().row_types())
     .map(SkirmishComboItem::AiType);
     let starts = std::iter::once(LaunchStartPosition::Auto)
         .chain((0..SKIRMISH_MAX_SLOT_COUNT as u8).map(LaunchStartPosition::Position))
@@ -374,7 +372,9 @@ fn label_items(
         .into_iter()
         .flat_map(|menu| crate::ui::skirmish_shell::combo_items(shell, maps, menu));
     ai.into_iter()
-        .chain(shell.country_catalog.items().iter().copied())
+        .chain(shell.country_catalog().items().iter().copied())
+        // VERA: the player's own list ends with Observer.
+        .chain([SkirmishComboItem::Country(SkirmishCountryChoice::Observer)])
         .chain([SkirmishComboItem::ColorSentinel(-2)])
         .chain(starts)
         .chain(teams)
@@ -382,26 +382,36 @@ fn label_items(
         .collect()
 }
 
+/// A bot row's word (RFC 0001 6j): its file name without `.wasm`.
+fn bot_label(shell: &crate::ui::skirmish_shell::SkirmishShellState, n: u8) -> String {
+    let name = shell.bots().get(n).map_or("", |bot| {
+        let stem = bot.file.len().saturating_sub(".wasm".len());
+        bot.file.get(..stem).unwrap_or(&bot.file)
+    });
+    crate::i18n::tr_fill("VERA:BotChoice", &[("name", &name)])
+}
+
 /// The words `0x102`'s widgets show ([`crate::ui::skirmish_shell::page::sync`]).
-pub(crate) fn skirmish_labels(
-    frontend: &FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+pub fn skirmish_labels(
+    shell: &SkirmishShellState,
+    maps: &Maps,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
 ) -> crate::ui::skirmish_shell::page::SkirmishLabels {
-    let shell = &frontend.skirmish_shell_state;
-    let maps = frontend.scenario_catalog.shell_maps();
-    let items = label_items(shell, maps)
+    let entries = maps.catalog().shell_maps();
+    let items = label_items(shell, entries)
         .into_iter()
         .map(|item| {
-            (
-                item,
-                combo_item_label(frontend, match_state, process_assets, item),
-            )
+            let label = match item {
+                SkirmishComboItem::AiType(SkirmishAiRowType::Bot(n)) => bot_label(shell, n),
+                item => combo_item_label(rules, strings, item),
+            };
+            (item, label)
         })
         .collect();
     crate::ui::skirmish_shell::page::SkirmishLabels {
         items,
-        random_country: process_assets.csf_label("GUI:RandomEx", "Random"),
+        random_country: strings.label("GUI:RandomEx", "Random"),
         menus: [
             crate::ui::team_tools::TEAM_MENU_KEY,
             crate::ui::team_tools::SEAT_MENU_KEY,
@@ -412,15 +422,16 @@ pub(crate) fn skirmish_labels(
         // the settings Game Options keeps.
         buttons: [
             ("GUI:StartGame", "Start Game"),
+            ("VERA:ChooseMap", ""),
             (
                 crate::ui::skirmish_shell::game_options::GAME_OPTIONS_LABEL,
                 "Game Options",
             ),
-            ("VERA:ChooseMap", ""),
             ("VERA:Setups", ""),
+            ("VERA:SwitchLayout", ""),
             ("GUI:Back", "Back"),
         ]
-        .map(|(key, fallback)| process_assets.csf_label(key, fallback)),
+        .map(|(key, fallback)| strings.label(key, fallback)),
         headings: [
             ("GUI:Players", "Players"),
             ("GUI:Side", "Side"),
@@ -431,7 +442,7 @@ pub(crate) fn skirmish_labels(
             ("GUI:Credits", "Credits"),
             ("GUI:UnitCount", "Unit Count"),
         ]
-        .map(|(key, fallback)| process_assets.csf_label(key, fallback)),
+        .map(|(key, fallback)| strings.label(key, fallback)),
         checkboxes: [
             SkirmishCheckboxId::ShortGame0x54e,
             SkirmishCheckboxId::McvRepacks0x693,
@@ -441,7 +452,7 @@ pub(crate) fn skirmish_labels(
         ]
         .map(|id| {
             let (key, fallback) = checkbox_label(id);
-            process_assets.csf_label(key, fallback)
+            strings.label(key, fallback)
         }),
     }
 }
@@ -449,12 +460,14 @@ pub(crate) fn skirmish_labels(
 /// The random-map dialog `0x105`'s widgets
 /// ([`crate::ui::skirmish_shell::random_map_page`]) with their words, an
 /// open list over the dialog, then its heading and status line.
-pub(super) fn random_map_paint(
+pub fn random_map_paint(
     ime: &ImeState,
     bit_font: &BitFont,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+    shell_art: &ShellArt,
+    shell: &mut SkirmishShellState,
+    dialogs: &mut DialogController,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
     atlas: &crate::render::skirmish_shell_chrome::SkirmishShellChromeAtlas,
     layout: &RandomMapSetupLayout,
     sliding: bool,
@@ -464,16 +477,13 @@ pub(super) fn random_map_paint(
     // DrawFill (0x00643470) uses the DarkRed scheme for the dialog outline.
     let progress_outline = {
         use crate::rules::color_scheme::{hsv_to_rgb, scheme_entry_by_name, scheme_hsv_by_entry};
-        crate::app::state::active_rules(frontend, match_state).and_then(|rules| {
+        rules.and_then(|rules| {
             let schemes = &rules.color_schemes;
             let index = scheme_entry_by_name(schemes, "DarkRed")?;
             Some(hsv_to_rgb(scheme_hsv_by_entry(schemes, index)?).map(|v| f32::from(v) / 255.0))
         })
     };
-    let modal = frontend
-        .skirmish_shell_state
-        .random_map_setup_modal
-        .as_mut()?;
+    let modal = shell.random_map_setup_modal_mut()?;
     // The heading and status line, revealed from the entry slide's end.
     let statics = dialog_statics_labels(
         &mut modal.statics,
@@ -482,16 +492,13 @@ pub(super) fn random_map_paint(
         sliding,
     );
     let modal = &*modal;
-    let controller = &mut frontend.shell_controller;
+    let controller = &mut *dialogs;
     let root = random_map_page::sync_page(controller, modal, layout)?;
-    let csf = process_assets.csf.as_ref();
+    let csf = strings.table();
     random_map_page::show_texts(controller, modal, sliding, &|key, fallback| {
         crate::i18n::label(csf, key, fallback)
     });
-    let modal = frontend
-        .skirmish_shell_state
-        .random_map_setup_modal
-        .as_ref()?;
+    let modal = shell.random_map_setup_modal()?;
     let combo = |id: i32| {
         let control = match id {
             0x405 => C::MapType0x405,
@@ -507,7 +514,7 @@ pub(super) fn random_map_paint(
         let items = modal.combo_items(combo(id)?).iter();
         Some(
             items
-                .map(|item| (process_assets.csf_label(item.key, item.fallback), u32::MAX))
+                .map(|item| (strings.label(item.key, item.fallback), u32::MAX))
                 .collect(),
         )
     };
@@ -555,13 +562,14 @@ pub(super) fn random_map_paint(
         frame_of: Some(&frame_of),
         ..Default::default()
     };
-    let gui = frontend.shell_controller.gui();
+    let gui = dialogs.gui();
     let mut paint = paint_gui_with(
         ime,
         bit_font,
-        frontend,
-        match_state,
-        process_assets,
+        shell_art,
+        dialogs,
+        rules,
+        strings,
         atlas,
         gui,
         root,
@@ -571,7 +579,7 @@ pub(super) fn random_map_paint(
     );
     // The open list never covered Ares' Urban Areas caption: it still paints
     // over a list that reaches it.
-    let (open, _) = random_map_page::view(&frontend.shell_controller, modal);
+    let (open, _) = random_map_page::view(dialogs, modal);
     let list = open.map(|combo| {
         random_map_setup_dropdown_rect(layout, combo.row(), modal.combo_items(combo).len())
     });
@@ -584,9 +592,10 @@ pub(super) fn random_map_paint(
         let over = paint_gui_with(
             ime,
             bit_font,
-            frontend,
-            match_state,
-            process_assets,
+            shell_art,
+            dialogs,
+            rules,
+            strings,
             atlas,
             gui,
             urban,
@@ -607,18 +616,21 @@ pub(super) fn random_map_paint(
 /// Choose Map `0x6B`'s widgets
 /// ([`crate::ui::skirmish_shell::choose_map_page`]) with their words and
 /// rows, the search box's text, then its heading and status line.
-pub(super) fn choose_map_paint(
+pub fn choose_map_paint(
     ime: &ImeState,
     bit_font: &BitFont,
-    frontend: &mut FrontendState,
-    match_state: &MatchState,
-    process_assets: &ProcessAssets,
+    shell_art: &ShellArt,
+    shell: &mut SkirmishShellState,
+    dialogs: &mut DialogController,
+    maps: &Maps,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
     atlas: &crate::render::skirmish_shell_chrome::SkirmishShellChromeAtlas,
     layout: &ChooseMapModalLayout,
     sliding: bool,
 ) -> Option<HudPaint> {
     use crate::ui::skirmish_shell::choose_map_page;
-    let modal = frontend.skirmish_shell_state.choose_map_modal.as_mut()?;
+    let modal = shell.choose_map_modal_mut()?;
     // The heading and status line, revealed from the entry slide's end; a
     // hidden chooser shows neither.
     let statics = match modal.is_hidden() {
@@ -631,28 +643,14 @@ pub(super) fn choose_map_paint(
         ),
     };
     let modal = &*modal;
-    let controller = &mut frontend.shell_controller;
+    let controller = &mut *dialogs;
     let root = choose_map_page::sync_page(controller, modal, layout)?;
-    let csf = process_assets.csf.as_ref();
+    let csf = strings.table();
     let label = |key: &str, fallback: &str| crate::i18n::label(csf, key, fallback);
-    choose_map_page::show_texts(
-        controller,
-        modal,
-        frontend.scenario_catalog.records(),
-        sliding,
-        &label,
-    );
-    let frontend = &*frontend;
-    let modal = frontend.skirmish_shell_state.choose_map_modal.as_ref()?;
-    let rows_of = |id| {
-        Some(choose_map_rows(
-            frontend,
-            process_assets,
-            modal,
-            layout,
-            id == 0x6EB,
-        ))
-    };
+    choose_map_page::show_texts(controller, modal, maps.catalog().records(), sliding, &label);
+    let shell = &*shell;
+    let modal = shell.choose_map_modal()?;
+    let rows_of = |id| Some(choose_map_rows(maps, strings, modal, layout, id == 0x6EB));
     // VERA's search line over the map list shows the search with its
     // composition, or names itself while empty; an empty list says why.
     // The line takes its text once a frame: it moves in, not a copy.
@@ -678,7 +676,7 @@ pub(super) fn choose_map_paint(
     };
     let empty_of = |id: i32| {
         (id == i32::from(choose_map_page::MAP_LIST))
-            .then(|| choose_map_empty_text(frontend, modal))
+            .then(|| choose_map_empty_text(maps, modal))
             .flatten()
     };
     // Native owner-draw lists keep the composed backing; only the
@@ -699,13 +697,14 @@ pub(super) fn choose_map_paint(
         empty_of: Some(&empty_of),
         ..Default::default()
     };
-    let gui = frontend.shell_controller.gui();
+    let gui = dialogs.gui();
     let mut paint = paint_gui_with(
         ime,
         bit_font,
-        frontend,
-        match_state,
-        process_assets,
+        shell_art,
+        dialogs,
+        rules,
+        strings,
         atlas,
         gui,
         root,
@@ -724,8 +723,8 @@ pub(super) fn choose_map_paint(
 /// The chooser's game-type rows (`modes`) or map rows by their names; only
 /// the rows the list shows are named.
 fn choose_map_rows(
-    frontend: &FrontendState,
-    process_assets: &ProcessAssets,
+    maps: &Maps,
+    strings: &Strings,
     modal: &crate::ui::skirmish_shell::ChooseMapModalState,
     layout: &ChooseMapModalLayout,
     modes: bool,
@@ -754,8 +753,8 @@ fn choose_map_rows(
             } else if chosen.id == crate::ui::skirmish_shell::FAVORITES_ROW {
                 tr("VERA:Favorites")
             } else {
-                let mode = chosen.resolve(&frontend.skirmish_modes)?;
-                process_assets.csf_label(&mode.ui_name_key, &mode.ui_name_key)
+                let mode = chosen.resolve(maps.modes())?;
+                strings.label(&mode.ui_name_key, &mode.ui_name_key)
             });
         }
         // The Random Maps folder lists its saved seeds by description.
@@ -765,8 +764,8 @@ fn choose_map_rows(
         if let Some(labels) = &modal.row_labels {
             return labels.get(row).cloned();
         }
-        let record = frontend
-            .scenario_catalog
+        let record = maps
+            .catalog()
             .records()
             .get(*modal.filtered_record_indices.get(row)?)?;
         // Starred maps carry a star, except under Favorites, where every
@@ -792,7 +791,7 @@ fn choose_map_rows(
 /// VERA: why an empty Online Maps or Favorites list is empty, which it
 /// shows down the list.
 fn choose_map_empty_text(
-    frontend: &FrontendState,
+    maps: &Maps,
     modal: &crate::ui::skirmish_shell::ChooseMapModalState,
 ) -> Option<String> {
     if modal.map_row_count() > 0 {
@@ -800,7 +799,7 @@ fn choose_map_empty_text(
     } else if modal.random_maps_selected() && modal.search.is_empty() {
         Some(tr("VERA:NoRandomMaps"))
     } else if modal.online_maps_selected() {
-        Some(crate::app::map_library::empty_online_maps_text(frontend))
+        Some(maps.library().empty_online_maps_text())
     } else if modal.favorites_selected() && modal.search.is_empty() {
         Some(tr(if modal.favorites.is_empty() {
             "VERA:NoFavorites"
@@ -814,9 +813,9 @@ fn choose_map_empty_text(
 
 /// The committed query plus the currently composed IME text, for display
 /// only; filtering still uses the committed query.
-pub(super) fn map_search_display(ime: &ImeState, search: &str) -> String {
+pub fn map_search_display(ime: &ImeState, search: &str) -> String {
     #[cfg(not(target_os = "android"))]
-    let composition = ime.composition(crate::app::input::ime::ImeTarget::ChooseMapSearch);
+    let composition = ime.composition(crate::app::types::ImeTarget::ChooseMapSearch);
     // Android: the search line is the focused GUI edit (`ImeTarget::Gui`).
     #[cfg(target_os = "android")]
     let composition = ime.open_composition();
@@ -828,7 +827,7 @@ pub(super) fn map_search_display(ime: &ImeState, search: &str) -> String {
 
 /// Where the search caret goes: after the text, inside the box. `None`
 /// while the box is empty and shows its hint.
-pub(super) fn map_search_caret_rect(
+pub fn map_search_caret_rect(
     font: &BitFont,
     search: &str,
     map_search: RectPx,
@@ -841,7 +840,7 @@ pub(super) fn map_search_caret_rect(
     Some(super::gui_paint::search_line_tail(font, search, map_search, inset, scale).1)
 }
 
-pub(super) fn push_start_marker_labels(
+pub fn push_start_marker_labels(
     out: &mut Vec<SpriteInstance>,
     bit_font: &BitFont,
     projected_positions: &[(i32, i32)],
@@ -869,7 +868,7 @@ const START_MARKER_LABEL_OFFSET_Y: i32 = -6;
 
 /// The number sits on the marker's authored offset and draws at the preview's
 /// glyph scale, so it stays with the marker it labels.
-pub(super) fn start_marker_label_origin(
+pub fn start_marker_label_origin(
     anchor_x: i32,
     anchor_y: i32,
     scale: ShellScale,
@@ -882,19 +881,39 @@ pub(super) fn start_marker_label_origin(
 
 /// Chrome is drawn before text in this renderer: cut a message box's
 /// rectangle out of the text already queued so it cannot paint through the
-/// box's panel.
-pub(super) fn exclude_text_under(out: &mut Vec<ShellTextDraw>, dialog: RectPx) {
+/// box's panel. Both `dialog` and every queued `ShellTextDraw::scissor` must
+/// share the same `raster` pixel space (`ScissorRect::of`).
+pub fn exclude_text_under(out: &mut Vec<ShellTextDraw>, dialog: RectPx, raster: TextRaster) {
+    if dialog.w <= 0 || dialog.h <= 0 {
+        return;
+    }
+    let left = raster.origin[0] + dialog.x as f32 * raster.scale;
+    let top = raster.origin[1] + dialog.y as f32 * raster.scale;
+    let dx0 = left.round() as i64;
+    let dy0 = top.round() as i64;
+    let dx1 = (left + dialog.w as f32 * raster.scale).round() as i64;
+    let dy1 = (top + dialog.h as f32 * raster.scale).round() as i64;
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return;
+    }
     let underlying = std::mem::take(out);
     for draw in underlying {
         let clip = draw.scissor;
-        let x0 = clip.x as i32;
-        let y0 = clip.y as i32;
-        let x1 = x0 + clip.w as i32;
-        let y1 = y0 + clip.h as i32;
-        let cut_x0 = dialog.x.clamp(x0, x1);
-        let cut_x1 = (dialog.x + dialog.w).clamp(x0, x1);
-        let cut_y0 = dialog.y.clamp(y0, y1);
-        let cut_y1 = (dialog.y + dialog.h).clamp(y0, y1);
+        if clip.w == 0 || clip.h == 0 {
+            continue;
+        }
+        let x0 = i64::from(clip.x);
+        let y0 = i64::from(clip.y);
+        let x1 = x0 + i64::from(clip.w);
+        let y1 = y0 + i64::from(clip.h);
+        let cut_x0 = dx0.clamp(x0, x1);
+        let cut_x1 = dx1.clamp(x0, x1);
+        let cut_y0 = dy0.clamp(y0, y1);
+        let cut_y1 = dy1.clamp(y0, y1);
+        if cut_x0 == cut_x1 || cut_y0 == cut_y1 {
+            out.push(draw);
+            continue;
+        }
         for (left, top, right, bottom) in [
             (x0, y0, x1, cut_y0),
             (x0, cut_y1, x1, y1),
@@ -904,7 +923,7 @@ pub(super) fn exclude_text_under(out: &mut Vec<ShellTextDraw>, dialog: RectPx) {
             if right > left && bottom > top {
                 out.push(ShellTextDraw {
                     instances: draw.instances.clone(),
-                    scissor: crate::render::shell_text::ScissorRect {
+                    scissor: ScissorRect {
                         x: left as u32,
                         y: top as u32,
                         w: (right - left) as u32,
@@ -918,18 +937,18 @@ pub(super) fn exclude_text_under(out: &mut Vec<ShellTextDraw>, dialog: RectPx) {
 
 /// The body and first button of Use Map's box. The download and random-map
 /// failure texts are VERA's own; the retail string table has none.
-pub(super) fn choose_map_prompt_labels(
-    frontend: &FrontendState,
-    process_assets: &ProcessAssets,
+pub fn choose_map_prompt_labels(
+    maps: &Maps,
+    strings: &Strings,
     prompt: &crate::ui::skirmish_shell::ChooseMapPrompt,
 ) -> (String, String) {
     use crate::ui::skirmish_shell::ChooseMapPromptKind;
     let record = prompt
         .selection
         .record_index
-        .and_then(|index| frontend.scenario_catalog.records().get(index));
+        .and_then(|index| maps.catalog().records().get(index));
     let online = record.and_then(|record| {
-        let map = frontend.map_library.online_map(record)?;
+        let map = maps.library().online_map(record)?;
         Some((map.name.as_str(), record.player_capacity, map.byte_length))
     });
     // The map's name fills in last, so a `{...}` in it stays as written.
@@ -945,7 +964,7 @@ pub(super) fn choose_map_prompt_labels(
             &[("size", &bytes.div_ceil(1024)), ("name", &name)],
         ),
         (ChooseMapPromptKind::Downloading, Some((name, ..))) => {
-            match crate::app::map_library::download_progress(frontend) {
+            match maps.library().download_progress() {
                 Some((received, length)) => tr_fill(
                     "VERA:DownloadingMapPercent",
                     &[
@@ -963,21 +982,20 @@ pub(super) fn choose_map_prompt_labels(
             tr_fill("VERA:MapSaveFailed", &[("name", &name)])
         }
         (ChooseMapPromptKind::RandomMapFailed, _) => tr("VERA:RandomMapSaveFailed"),
-        _ => process_assets.csf_label("GUI:EjectAIPlayers", "GUI:EjectAIPlayers"),
+        _ => strings.label("GUI:EjectAIPlayers", "GUI:EjectAIPlayers"),
     };
     let ok = match prompt.kind {
         ChooseMapPromptKind::EjectAi
         | ChooseMapPromptKind::Downloaded
-        | ChooseMapPromptKind::RandomMapFailed => process_assets.csf_label("GUI:Ok", "OK"),
+        | ChooseMapPromptKind::RandomMapFailed => strings.label("GUI:Ok", "OK"),
         _ => tr("VERA:Download"),
     };
     (body, ok)
 }
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_frontend_render))]
 mod tests {
     use super::*;
-    use crate::ui::skirmish_shell::COMBO_DROPDOWN_ROW_H;
 
     /// `0x105` hides a text an open list touches; that is exact only while
     /// every list ends in the gap between rows.
@@ -1118,99 +1136,6 @@ mod tests {
     }
 
     #[test]
-    fn combodropwin_row_text_pretruncates_without_using_clip_width_as_rect_width() {
-        let font = crate::render::bit_font::tests::make_test_font(
-            &[
-                (b'a' as u16, 6),
-                (b'b' as u16, 6),
-                (b'c' as u16, 6),
-                (b'd' as u16, 6),
-                (b' ' as u16, 4),
-            ],
-            4,
-        );
-        let content = RectPx::new(100, 50, 40, COMBO_DROPDOWN_ROW_H);
-
-        assert_eq!(
-            combo_dropdown_text_fit_width(content, crate::ui::shell::geom::RETAIL_SCALE),
-            20
-        );
-
-        let label = fit_owner_draw_label(&font, "ab cd", 20, str::to_owned);
-        assert_eq!(label, "ab ");
-        assert!(font.text_width(&label) <= 20);
-    }
-
-    /// VERA's own: a combo caption too wide for its face is squeezed whole,
-    /// and loses its end only where the tightest squeeze is still too wide.
-    #[test]
-    fn an_owner_drawn_label_is_squeezed_before_it_is_cut() {
-        let font = crate::render::bit_font::tests::make_vector_test_font();
-        let label = "[Ŕåñðöɱ ~~~]";
-        let natural = font.text_width(label);
-        let squeezed = fit_owner_draw_label(&font, label, natural * 9 / 10, str::to_owned);
-        assert_eq!(squeezed, label);
-        let cut = fit_owner_draw_label(&font, label, natural / 3, str::to_owned);
-        assert!(label.starts_with(&cut) && cut.len() < label.len(), "{cut}");
-    }
-
-    #[test]
-    fn owner_draw_label_truncates_ascii_by_utf16_code_unit() {
-        let font = crate::render::bit_font::tests::make_test_font(
-            &[
-                (b'a' as u16, 6),
-                (b'b' as u16, 6),
-                (b'c' as u16, 6),
-                (b'd' as u16, 6),
-            ],
-            4,
-        );
-
-        let label = font.truncate_to_width("abcd", 14);
-
-        assert_eq!(label.as_ref(), "ab");
-        assert!(font.text_width(label.as_ref()) <= 14);
-    }
-
-    /// A search longer than its box keeps its end and the caret inside the
-    /// box; an empty box shows its hint and no caret.
-    #[test]
-    fn a_long_map_search_scrolls_to_keep_its_end_and_caret_in_the_box() {
-        let font = crate::render::bit_font::tests::make_test_font(&[(b'a' as u16, 6)], 4);
-        let field = RectPx::new(338, 119, 196, 17);
-        let long = "a".repeat(40);
-        // 196 less two 2 px insets and the 2 px caret leaves 190: 27 of the
-        // font's 7 px advances.
-        let inset = crate::ui::skirmish_shell::choose_map_page::MAP_SEARCH_INSET;
-        let scale = crate::ui::shell::geom::RETAIL_SCALE;
-        let (tail, _) =
-            super::super::gui_paint::search_line_tail(&font, &long, field, inset, scale);
-        assert_eq!(tail, &long[13..]);
-        let caret = map_search_caret_rect(&font, &long, field, scale).unwrap();
-        assert_eq!(caret, RectPx::new(529, 121, 2, 13));
-        assert!(caret.x + caret.w <= field.x + field.w - 2);
-        assert_eq!(
-            map_search_caret_rect(&font, "", field, crate::ui::shell::geom::RETAIL_SCALE),
-            None
-        );
-    }
-
-    /// VERA: Choose Map credits a map's author, and draws nothing for a map
-    /// whose `Author` is missing or blank.
-    #[test]
-    fn owner_draw_label_truncates_latin1_by_utf16_code_unit() {
-        let font = crate::render::bit_font::tests::make_test_font(
-            &[(b'a' as u16, 6), (0x00e9, 8), (b'b' as u16, 6)],
-            4,
-        );
-
-        let label = font.truncate_to_width("aéb", 16);
-
-        assert_eq!(label.as_ref(), "aé");
-        assert!(font.text_width(label.as_ref()) <= 16);
-    }
-
-    #[test]
     fn owner_draw_label_truncates_non_bmp_by_utf16_code_unit() {
         let font = crate::render::bit_font::tests::make_test_font(&[(b'a' as u16, 6)], 4);
 
@@ -1221,35 +1146,110 @@ mod tests {
         assert!(font.text_width(&label) <= 13);
     }
 
+    fn text_draw_for(rect: RectPx, raster: TextRaster) -> ShellTextDraw {
+        ShellTextDraw {
+            instances: vec![SpriteInstance::default()],
+            scissor: ScissorRect::of(TextRect::of(rect), raster),
+        }
+    }
+
     #[test]
-    fn collapsed_combo_face_text_pretruncates_to_arrow_reserved_width() {
-        let font = crate::render::bit_font::tests::make_test_font(
-            &[
-                (b'a' as u16, 6),
-                (b'b' as u16, 6),
-                (b'c' as u16, 6),
-                (b'd' as u16, 6),
-                (b' ' as u16, 4),
-            ],
-            4,
-        );
-        let combo = RectPx::new(423, 59, 44, 24);
+    fn exclude_text_under_projects_dialog_through_scaled_and_offset_raster() {
+        let raster = TextRaster {
+            scale: 2.0,
+            origin: [40.0, 20.0],
+            camera: [0.0, 0.0],
+        };
+        let dialog = RectPx::new(100, 100, 200, 100);
+        // Entirely covered by dialog in logical coordinates (and thus in window pixels).
+        let covered = RectPx::new(120, 120, 100, 20);
+        // Spans horizontally across the dialog's left and right edges.
+        let spanning = RectPx::new(60, 140, 280, 20);
+        // Completely outside the dialog.
+        let disjoint = RectPx::new(20, 20, 50, 20);
 
-        let draw_rect = combo_face_text_draw_rect(combo, crate::ui::shell::geom::RETAIL_SCALE);
-        assert_eq!(draw_rect, RectPx::new(425, 59, 42, 24));
+        let mut draws = vec![
+            text_draw_for(covered, raster),
+            text_draw_for(spanning, raster),
+            text_draw_for(disjoint, raster),
+        ];
+        exclude_text_under(&mut draws, dialog, raster);
+
+        let scissors: Vec<(u32, u32, u32, u32)> = draws
+            .iter()
+            .map(|d| (d.scissor.x, d.scissor.y, d.scissor.w, d.scissor.h))
+            .collect();
+        // Dialog in window pixels: x = 40 + 100*2 = 240..640, y = 20 + 100*2 = 220..420.
+        // Spanning row in window pixels: x = 160..720, y = 300..340 -> left 160..240, right 640..720.
+        // Disjoint row in window pixels: x = 80..180, y = 60..100 -> untouched.
         assert_eq!(
-            combo_face_text_fit_width(combo, crate::ui::shell::geom::RETAIL_SCALE),
-            24
+            scissors,
+            vec![(160, 300, 80, 40), (640, 300, 80, 40), (80, 60, 100, 40),]
         );
-        let label = font.truncate_to_width(
-            "ab cd",
-            combo_face_text_fit_width(combo, crate::ui::shell::geom::RETAIL_SCALE),
-        );
+    }
 
-        assert_eq!(label.as_ref(), "ab ");
-        assert!(
-            font.text_width(label.as_ref())
-                <= combo_face_text_fit_width(combo, crate::ui::shell::geom::RETAIL_SCALE)
+    #[test]
+    fn exclude_text_under_handles_fractional_scale_negative_origin_and_enclosing_rect() {
+        // Non-integer projection: left = 10.3 + 1 * 1.5 = 11.8 -> 12,
+        // right = 11.8 + 3 * 1.5 = 16.3 -> 16 (matches ScissorRect::of).
+        let fractional = TextRaster {
+            scale: 1.5,
+            origin: [10.3, 5.4],
+            camera: [0.0, 0.0],
+        };
+        let dialog = RectPx::new(1, 1, 3, 3);
+        let mut draws = vec![text_draw_for(dialog, fractional)];
+        exclude_text_under(&mut draws, dialog, fractional);
+        assert!(draws.is_empty());
+
+        // Negative raster origin (as SidebarFrame::layout_origin can produce):
+        // dialog x = 10, w = 50 at origin -20.0, scale 1.0 -> [-10, 40),
+        // cutting only [0, 40) from [0, 100) and leaving [40, 100) intact.
+        let neg_origin = TextRaster {
+            scale: 1.0,
+            origin: [-20.0, 0.0],
+            camera: [0.0, 0.0],
+        };
+        let mut overhanging = vec![text_draw_for(
+            RectPx::new(0, 0, 100, 20),
+            TextRaster::NATIVE,
+        )];
+        exclude_text_under(&mut overhanging, RectPx::new(10, 0, 50, 20), neg_origin);
+        let scissors: Vec<(u32, u32, u32, u32)> = overhanging
+            .iter()
+            .map(|d| (d.scissor.x, d.scissor.y, d.scissor.w, d.scissor.h))
+            .collect();
+        assert_eq!(scissors, vec![(40, 0, 60, 20)]);
+
+        // A large text rect enclosing a smaller dialog splits into 4 strips
+        // (top, bottom, left, right), and an empty dialog is a no-op.
+        let mut enclosing = vec![text_draw_for(
+            RectPx::new(0, 0, 100, 100),
+            TextRaster::NATIVE,
+        )];
+        exclude_text_under(
+            &mut enclosing,
+            RectPx::new(20, 30, 0, 10),
+            TextRaster::NATIVE,
+        );
+        assert_eq!(enclosing.len(), 1);
+        exclude_text_under(
+            &mut enclosing,
+            RectPx::new(20, 30, 40, 20),
+            TextRaster::NATIVE,
+        );
+        let quads: Vec<(u32, u32, u32, u32)> = enclosing
+            .iter()
+            .map(|d| (d.scissor.x, d.scissor.y, d.scissor.w, d.scissor.h))
+            .collect();
+        assert_eq!(
+            quads,
+            vec![
+                (0, 0, 100, 30),
+                (0, 50, 100, 50),
+                (0, 30, 20, 20),
+                (60, 30, 40, 20),
+            ]
         );
     }
 }

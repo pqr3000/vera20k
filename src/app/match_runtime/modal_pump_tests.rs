@@ -1,6 +1,6 @@
 use super::{
-    SessionMode, audio_pump_follows_main_tick, resolve_score_rows, score_title_key,
-    should_record_replay_tick, wall_clock_service_admission,
+    SessionMode, audio_pump_follows_main_tick, movie_owns_the_audio_pump, resolve_score_rows,
+    score_title_key, should_record_replay_tick, wall_clock_service_admission,
 };
 
 fn lend_plain_frame(host: &mut crate::app::match_runtime::sim_host::SimHost) {
@@ -44,7 +44,7 @@ fn replay_flush_drains_and_records_a_lent_frame() {
     let runtime = SimRuntime::from_simulation(sim);
     let mut diagnostics = MatchDiagnosticsState::default();
     let replay = diagnostics.get_or_begin_replay(&runtime).unwrap();
-    let mut host = SimHost::default();
+    let mut host = SimHost::new(vera20k_core::sim_drivers());
     host.install(Some(runtime));
     lend_plain_frame(&mut host);
 
@@ -61,89 +61,6 @@ fn replay_flush_drains_and_records_a_lent_frame() {
     assert_eq!(
         replay.ticks[0].state_hash,
         Some(runtime.simulation.state_hash())
-    );
-}
-
-#[test]
-#[ignore = "slow; verifies a lent frame's flushed replay against retail assets"]
-fn flushing_lent_frame_verifies_its_completed_replay() {
-    use super::{
-        FrameEffects, ReplayFlush, SIM_TICK_MS, TickLane, record_replay_frame, replay_flush_facts,
-    };
-    use crate::app::match_diagnostics::MatchDiagnosticsState;
-    use crate::app::match_runtime::sim_host::SimHost;
-    use crate::map::source::test_support::TestDirectory;
-    use crate::sim::replay::{ReplayLog, ReplayRunner};
-    use crate::sim::scenario_bootstrap::MatchLaunchDescriptor;
-    use crate::sim::scenario_session::ScenarioGameMode;
-
-    const MAP: &str = "XMP03T4.MAP";
-    let (retail, _) = crate::rules::retail_ini_fixture::retail_assets().expect("retail RA2_DIR");
-    let launch = crate::headless_scenario::battle_session(
-        MAP,
-        &[(
-            crate::skirmish_launch::LaunchCountry::Russia,
-            crate::skirmish_launch::AiDifficulty::Normal,
-        )],
-    );
-    let mut scene = crate::headless_scenario::load_with_launch_and_ini(
-        &retail,
-        MAP,
-        73,
-        MatchLaunchDescriptor::from_resolved(launch.clone()).unwrap(),
-        &Default::default(),
-        ScenarioGameMode::Skirmish,
-        None,
-        None,
-    )
-    .unwrap();
-    let sim = &mut scene.runtime.simulation;
-    sim.batch_path_searches();
-    sim.batch_target_scans();
-    sim.present_effect_anims();
-    sim.separate_turn_streams(true);
-    sim.sleep_idle_objects_in_match();
-    sim.hash_state_every(std::num::NonZeroU64::MIN);
-    let mut diagnostics = MatchDiagnosticsState::default();
-    diagnostics.get_or_begin_replay(&scene.runtime).unwrap();
-    diagnostics.retain_replay_startup(
-        &scene.runtime,
-        Some(crate::sim::replay::ReplayLaunchInput::Slots(&launch)),
-        Some(&scene.source),
-        Some(scene.map.ini.content_hash()),
-        Default::default(),
-    );
-    let mut first = scene
-        .runtime
-        .advance_frame(
-            &[],
-            SIM_TICK_MS,
-            TickLane::Ordinary,
-            &mut FrameEffects::empty(),
-        )
-        .unwrap();
-    record_replay_frame(diagnostics.replay_log.as_mut(), &mut first);
-    let mut host = SimHost::default();
-    host.install(Some(scene.runtime));
-    lend_plain_frame(&mut host);
-
-    let ReplayFlush::Sealed(tick) =
-        replay_flush_facts(&mut host, diagnostics.replay_log.as_mut(), false, false)
-    else {
-        panic!("offline flush must seal its completed worker frame");
-    };
-    let scratch = TestDirectory::new("lent-frame-replay");
-    let artifact = diagnostics
-        .flush_to(tick, scratch.path(), 1)
-        .unwrap()
-        .unwrap();
-    let replay = ReplayLog::load(&artifact.path).unwrap();
-    let verified = ReplayRunner::verify(&retail, &replay, None).unwrap();
-    assert_eq!(verified.final_tick, tick);
-    assert_eq!(verified.checked_hashes, 2);
-    assert_eq!(
-        verified.final_state_hash,
-        host.home_runtime().unwrap().simulation.state_hash()
     );
 }
 
@@ -251,22 +168,28 @@ fn offline_matches_leave_the_audio_pump_to_main_tick() {
 }
 
 #[test]
-fn retail_score_row_colours_match_the_retail_still() {
-    // Retail still at 800x600: the Easy AI (DarkRed) and the local player
-    // (DarkBlue, Color=2) rows, in RGB565 units.
-    let Some(rules) = crate::rules::retail_ini_fixture::retail_ini("rulesmd.ini") else {
-        return;
-    };
-    let schemes = crate::rules::color_scheme::parse_color_schemes(&rules);
-    for (name, units) in [("DarkRed", [31, 6, 3]), ("DarkBlue", [4, 26, 26])] {
-        let entry = crate::rules::color_scheme::scheme_entry_by_name(&schemes, name)
-            .unwrap_or_else(|| panic!("[Colors] {name}"));
-        let rgb = crate::rules::house_colors::house_text_rgb(
-            &schemes,
-            crate::rules::house_colors::HouseColorIndex(entry as u8),
-        );
-        assert_eq!([rgb[0] >> 3, rgb[1] >> 2, rgb[2] >> 3], units, "{name}");
+fn a_clip_that_outlived_its_screen_does_not_own_the_audio_pump() {
+    use crate::ui::game_screen::GameScreen;
+    // Play_Movie 0x005BED40's Bink loop 0x00432C70 never reaches
+    // Network_ServiceLoop, so a clip on the shell's screen keeps the pump to
+    // itself — including the campaign clip the shell shows over a world.
+    for screen in [
+        GameScreen::MainMenu,
+        GameScreen::Loading,
+        GameScreen::MissionResult {
+            title: String::new(),
+            detail: String::new(),
+        },
+    ] {
+        let label = format!("{screen:?}");
+        assert!(movie_owns_the_audio_pump(true, &screen), "{label}");
     }
+    // The quickplay shortcut loads a match under Init_Game's logo, which the
+    // shell would have finished first: the match's own pump serves the sound
+    // arbiter again, or every sound event of the match is never started.
+    assert!(!movie_owns_the_audio_pump(true, &GameScreen::InGame));
+    // No clip at all never owns it.
+    assert!(!movie_owns_the_audio_pump(false, &GameScreen::MainMenu));
 }
 
 #[test]

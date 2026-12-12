@@ -3,6 +3,11 @@
 //! Binaries route `log` records into a file under `logs/` in the current
 //! working directory, or to stderr. Each record is one line,
 //! `[2026-10-18T20:44:36Z INFO  module::path] message`, with the time in UTC.
+//! The live log stays at `logs/<name>.log`, like Forge's `latest.log`, so
+//! readers that follow one path keep working. Each start-up slices the
+//! previous run into `logs/<name>-<UTC stamp>.log.gz`; a log that grows past
+//! 10 MB is sliced the same way mid-run. Only a bounded number of archives
+//! is kept, and the oldest are deleted.
 //!
 //! `RUST_LOG` filters records as env_logger did: comma-separated directives,
 //! each a level (`warn`), a target prefix (`vera20k_core::sim`, all levels) or
@@ -11,11 +16,13 @@
 
 use crate::util::time::{SystemTime, UNIX_EPOCH};
 use std::backtrace::Backtrace;
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
 
 use log::{LevelFilter, Log, Metadata, Record};
 
@@ -47,75 +54,163 @@ pub fn init_file_logger(name: &str) -> io::Result<PathBuf> {
     log_dir.push("logs");
     fs::create_dir_all(&log_dir)?;
 
-    let mut log_path = log_dir;
-    log_path.push(format!("{name}.log"));
-    roll_over_large_log(&log_path, LOG_ROLL_OVER_BYTES);
+    // `ra2.log` is the live file, like Forge's `latest.log`: every reader in
+    // the game, the docs and the tooling follows this one path. Slice the
+    // previous run aside before opening a fresh one so the name is stable.
+    let log_path = log_dir.join(format!("{name}.log"));
+    if let Err(error) = archive_live_log(&log_path, name, SystemTime::now()) {
+        eprintln!("Could not archive the previous log: {error}");
+    }
+    prune_old_logs(&log_dir, name, KEPT_LOG_RUNS);
 
-    let file = RollingFile::open(log_path.clone(), LOG_ROLL_OVER_BYTES)?;
+    let file = RollingFile::open(log_path.clone(), name.to_owned(), LOG_ROLL_OVER_BYTES)?;
+    let writer = LineWriter::spawn(file)?;
 
     // Suppress wgpu_hal's per-frame "Suboptimal present" warnings which
     // flood the log (~100K+ lines per session on AMD Vulkan).
-    install("info,wgpu_hal=error", Destination::File(Mutex::new(file)))
+    install("info,wgpu_hal=error", Destination::File(writer))
         .map_err(|error| io::Error::other(error.to_string()))?;
 
     let _ = LOG_FILE.set(log_path.clone());
     Ok(log_path)
 }
 
-/// A log past this size, at start-up or while the game runs, becomes
-/// `<name>.log.1` and a new one starts, so the folder holds at most about
-/// twice this however much one session writes.
+/// A live log past this size is sliced aside and a fresh `<name>.log` starts.
 const LOG_ROLL_OVER_BYTES: u64 = 10 * 1024 * 1024;
+/// At most this many gzipped slices stay in `logs/`.
+const KEPT_LOG_RUNS: usize = 20;
 
-/// The open log, rolled over once a write takes it past `limit`.
+/// Slice the live `<name>.log` into `<name>-<UTC stamp>.log.gz`, the Forge
+/// `latest.log` rotation. A missing or empty log is left alone; a name
+/// collision adds `-n`. The clock is passed in so each slice carries the time
+/// it was closed, and a test can pin it.
+fn archive_live_log(path: &Path, name: &str, now: SystemTime) -> io::Result<Option<PathBuf>> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.len() > 0 => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let stamp: String = utc_timestamp(now)
+        .chars()
+        .filter(|character| *character != '-' && *character != ':')
+        .collect();
+    for attempt in 0..1000 {
+        let file = if attempt == 0 {
+            format!("{name}-{stamp}.log")
+        } else {
+            format!("{name}-{stamp}-{attempt}.log")
+        };
+        let archived = path.with_file_name(file);
+        if archived.exists() {
+            continue;
+        }
+        fs::rename(path, &archived)?;
+        return crate::util::gzip::gzip_file(&archived);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free log archive name",
+    ))
+}
+
+/// Whether a file name is one of our dated `<name>-...log[.gz]` slices.
+fn is_log_archive(file: &str, name: &str) -> bool {
+    let prefix = format!("{name}-");
+    if !file.starts_with(&prefix) {
+        return false;
+    }
+    file.strip_suffix(".gz").unwrap_or(file).ends_with(".log")
+}
+
+/// Delete the oldest slices past `keep`; the live `<name>.log` is never a
+/// candidate. Dated names sort in run order without relying on filesystem
+/// timestamps.
+fn prune_old_logs(dir: &Path, name: &str, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut runs: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|file| file.to_str())
+                .is_some_and(|file| is_log_archive(file, name))
+        })
+        .collect();
+    if runs.len() <= keep {
+        return;
+    }
+    runs.sort_by_key(|path| path.file_name().map(|name| name.to_owned()));
+    for path in &runs[..runs.len() - keep] {
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!("Could not remove old log {}: {error}", path.display());
+        }
+    }
+}
+
+/// The live `<name>.log`, sliced to a gz archive once a write passes `limit`.
 struct RollingFile {
-    file: File,
+    /// None while the old log is being closed and compressed.
+    file: Option<File>,
     path: PathBuf,
+    name: String,
     len: u64,
     limit: u64,
+    /// The clock used to stamp a slice; injectable so a test can pin the name.
+    clock: fn() -> SystemTime,
 }
 
 impl RollingFile {
-    fn open(path: PathBuf, limit: u64) -> io::Result<Self> {
+    fn open(path: PathBuf, name: String, limit: u64) -> io::Result<Self> {
+        Self::open_with_clock(path, name, limit, SystemTime::now)
+    }
+
+    fn open_with_clock(
+        path: PathBuf,
+        name: String,
+        limit: u64,
+        clock: fn() -> SystemTime,
+    ) -> io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let len = file.metadata().map_or(0, |meta| meta.len());
         Ok(Self {
-            file,
+            file: Some(file),
             path,
+            name,
             len,
             limit,
+            clock,
         })
     }
 
     fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
-        self.file.write_all(line)?;
-        self.len += line.len() as u64;
-        if self.len > self.limit {
-            let _ = self.file.flush();
-            roll_over_large_log(&self.path, self.limit);
-            // A failed reopen keeps appending to the file already open. The
-            // count restarts either way, so a refused rename is retried after
-            // another `limit` bytes, not on every line.
-            if let Ok(file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-            {
-                self.file = file;
+        if let Some(file) = self.file.as_mut() {
+            file.write_all(line)?;
+            self.len += line.len() as u64;
+            if self.len <= self.limit {
+                return Ok(());
             }
-            self.len = 0;
         }
+        // Close first: Windows refuses to rename a file still held open.
+        self.file = None;
+        if let Err(error) = archive_live_log(&self.path, &self.name, (self.clock)()) {
+            let _ = writeln!(io::stderr(), "Could not slice the live log: {error}");
+        }
+        // Reopen in append mode: a failed slice leaves the old bytes in place
+        // and they must not be lost; a successful one leaves a fresh file.
+        self.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .ok();
+        self.len = 0;
         Ok(())
     }
-}
 
-/// Move a log larger than `limit` to `<file>.1`, replacing the older copy.
-/// A failure keeps appending to the old file rather than stopping start-up.
-fn roll_over_large_log(log_path: &Path, limit: u64) {
-    if fs::metadata(log_path).is_ok_and(|meta| meta.len() > limit) {
-        let mut previous = log_path.as_os_str().to_owned();
-        previous.push(".1");
-        let _ = fs::rename(log_path, previous);
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), |file| file.flush())
     }
 }
 
@@ -134,19 +229,108 @@ fn install(default_filter: &str, destination: Destination) -> Result<(), log::Se
     let spec = std::env::var("RUST_LOG").unwrap_or_else(|_| default_filter.to_owned());
     let filter = Filter::parse(&spec);
     let max_level = filter.max_level();
-    log::set_logger(Box::leak(Box::new(Logger {
+    let logger = Box::leak(Box::new(Logger {
         filter,
         destination,
-    })))?;
+    }));
+    if let Err(error) = log::set_logger(logger) {
+        if let Destination::File(writer) = &logger.destination {
+            writer.stop();
+        }
+        return Err(error);
+    }
     log::set_max_level(max_level);
     Ok(())
 }
 
+/// How long the panic hook waits for queued log records to drain so a stalled
+/// disk or file scanner cannot hang crash reporting indefinitely.
+const PANIC_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// True on the `log-writer` thread itself so `flush()` never waits on itself.
+    static IN_LOG_WRITER: Cell<bool> = const { Cell::new(false) };
+}
+
 enum Destination {
     Stderr,
-    /// Locked because the `log` crate's logger is one process-wide `Sync`
-    /// value that every thread writes through `&self`.
-    File(Mutex<RollingFile>),
+    /// Written on the `log-writer` thread. Records arrive here through the
+    /// process-wide logger's `&self` from every thread, the simulation thread
+    /// included, and a file write on the caller's thread stalls whichever
+    /// thread logged.
+    File(LineWriter),
+}
+
+/// One record for the writer thread.
+enum LineMsg {
+    Line(String),
+    /// Everything sent before this has been written and flushed.
+    Flush(mpsc::SyncSender<()>),
+    /// Close the file and exit the writer thread.
+    Stop(mpsc::SyncSender<()>),
+}
+
+/// Writes the file log on its own thread, so `log!` never waits for the disk.
+struct LineWriter {
+    tx: mpsc::Sender<LineMsg>,
+}
+
+impl LineWriter {
+    fn spawn(mut file: RollingFile) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<LineMsg>();
+        std::thread::Builder::new()
+            .name("log-writer".to_owned())
+            .spawn(move || {
+                IN_LOG_WRITER.set(true);
+                while let Ok(message) = rx.recv() {
+                    match message {
+                        LineMsg::Line(line) => {
+                            let _ = file.write_line(line.as_bytes());
+                        }
+                        LineMsg::Flush(written) => {
+                            let _ = file.flush();
+                            let _ = written.send(());
+                        }
+                        LineMsg::Stop(stopped) => {
+                            drop(file);
+                            drop(rx);
+                            let _ = stopped.send(());
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { tx })
+    }
+
+    /// An unbounded channel never blocks; a closed one drops the line.
+    fn send(&self, line: String) {
+        let _ = self.tx.send(LineMsg::Line(line));
+    }
+
+    fn flush(&self) {
+        if IN_LOG_WRITER.get() {
+            return;
+        }
+        let (written, wait) = mpsc::sync_channel(1);
+        if self.tx.send(LineMsg::Flush(written)).is_ok() {
+            if EXCEPTION_DUMP_ACTIVE.load(Ordering::Acquire) {
+                let _ = wait.recv_timeout(PANIC_FLUSH_TIMEOUT);
+            } else {
+                let _ = wait.recv();
+            }
+        }
+    }
+
+    fn stop(&self) {
+        if IN_LOG_WRITER.get() {
+            return;
+        }
+        let (stopped, wait) = mpsc::sync_channel(1);
+        if self.tx.send(LineMsg::Stop(stopped)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
 }
 
 struct Logger {
@@ -154,13 +338,57 @@ struct Logger {
     destination: Destination,
 }
 
+/// The crates split out of `vera20k-core` and the client, by the target
+/// prefix their records carry, and the prefix they had as their modules. A record keeps its
+/// old target (`vera20k_util::util::logging` reads `vera20k_core::util::logging`),
+/// so `RUST_LOG` directives, log lines and the dashboard read as before.
+const SPLIT_CRATES: &[(&str, &str)] = &[
+    ("vera20k_util::", "vera20k_core::"),
+    ("vera20k_assets::", "vera20k_core::"),
+    ("vera20k_rules::", "vera20k_core::"),
+    ("vera20k_map::", "vera20k_core::"),
+    ("vera20k_i18n::", "vera20k::"),
+    ("vera20k_ui::", "vera20k::"),
+    ("vera20k_audio::", "vera20k::"),
+    ("vera20k_render::", "vera20k::"),
+    ("vera20k_app_leaf::", "vera20k::"),
+    ("vera20k_app_match::", "vera20k::"),
+    ("vera20k_app_services::", "vera20k::"),
+    ("vera20k_app_input::", "vera20k::"),
+    ("vera20k_app_presentation::", "vera20k::"),
+    ("vera20k_app_menus::", "vera20k::"),
+    ("vera20k_app_frontend::", "vera20k::"),
+    ("vera20k_app_online::", "vera20k::"),
+    ("vera20k_app_tactical_capture::", "vera20k::"),
+    ("vera20k_app_shell_capture::", "vera20k::"),
+    ("vera20k_asset_tools::", "vera20k::"),
+    (
+        "vera20k::app::in_game_dispatch::",
+        "vera20k::app::input::dispatch::",
+    ),
+];
+
+/// `target` as it read before the crates were split (see [`SPLIT_CRATES`]).
+fn canonical_target(target: &str) -> std::borrow::Cow<'_, str> {
+    if target == "vera20k::app::in_game_dispatch" {
+        return "vera20k::app::input::dispatch".into();
+    }
+    for (split, home) in SPLIT_CRATES {
+        if let Some(rest) = target.strip_prefix(split) {
+            return format!("{home}{rest}").into();
+        }
+    }
+    target.into()
+}
+
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.level() <= self.filter.level_for(metadata.target())
+        metadata.level() <= self.filter.level_for(&canonical_target(metadata.target()))
     }
 
     fn log(&self, record: &Record<'_>) {
-        if !self.enabled(record.metadata()) {
+        let target = canonical_target(record.target());
+        if record.level() > self.filter.level_for(&target) {
             return;
         }
         let message = record.args().to_string();
@@ -170,28 +398,29 @@ impl Log for Logger {
             return;
         }
         #[cfg(feature = "telemetry")]
-        telemetry::record(record.level(), record.target(), &message);
+        telemetry::record(record.level(), &target, &message);
         let line = format!(
-            "[{} {:<5} {}] {message}\n",
+            "[{} {:<5} {target}] {message}\n",
             utc_timestamp(SystemTime::now()),
             record.level(),
-            record.target()
         );
         // A failed log write has nowhere to be reported.
         let _ = match &self.destination {
             Destination::Stderr => io::stderr().lock().write_all(line.as_bytes()),
-            Destination::File(file) => match file.lock() {
-                Ok(mut file) => file.write_line(line.as_bytes()),
-                Err(_) => Ok(()),
-            },
+            Destination::File(writer) => {
+                writer.send(line);
+                Ok(())
+            }
         };
     }
 
     fn flush(&self) {
-        let _ = match &self.destination {
-            Destination::Stderr => io::stderr().flush(),
-            Destination::File(file) => file.lock().map_or(Ok(()), |mut file| file.file.flush()),
-        };
+        match &self.destination {
+            Destination::Stderr => {
+                let _ = io::stderr().flush();
+            }
+            Destination::File(writer) => writer.flush(),
+        }
     }
 }
 
@@ -332,6 +561,9 @@ pub fn install_panic_hook(
         // Capture while the panic stack is still live.
         let backtrace = Backtrace::force_capture();
 
+        // Records still queued for the writer thread would die with the process.
+        log::logger().flush();
+
         if let Some(log_path) = &log_path
             && let Ok(mut file) = OpenOptions::new().append(true).open(log_path)
         {
@@ -400,48 +632,182 @@ fn normalize_crlf(text: &str) -> String {
 #[cfg(all(test, tests_util))]
 mod tests {
     use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use log::LevelFilter;
 
-    use super::{Filter, RollingFile, claim_exception_dump, roll_over_large_log, utc_timestamp};
+    use super::{
+        Filter, RollingFile, archive_live_log, claim_exception_dump, prune_old_logs, utc_timestamp,
+    };
+
+    fn pinned_time() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_792_355_076)
+    }
 
     #[test]
-    fn a_log_past_the_limit_moves_aside_and_a_small_one_stays() {
-        let dir = std::env::temp_dir().join(format!("vera20k-log-roll-{}", std::process::id()));
+    fn the_live_log_is_sliced_to_a_dated_gz_and_old_slices_are_pruned() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("vera20k-log-archive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("ra2.log");
-        let previous = dir.join("ra2.log.1");
-        std::fs::write(&previous, b"oldest").unwrap();
+        let live = dir.join("ra2.log");
+        std::fs::write(&live, b"previous run").unwrap();
 
-        std::fs::write(&log, [0u8; 8]).unwrap();
-        roll_over_large_log(&log, 8);
-        assert!(log.exists(), "a log at the limit keeps growing");
+        let archived = archive_live_log(&live, "ra2", pinned_time())
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived, dir.join("ra2-20261018T202436Z.log.gz"));
+        assert!(!live.exists(), "the live path is freed for the new run");
+        let mut decoder = flate2::read::GzDecoder::new(std::fs::File::open(&archived).unwrap());
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, b"previous run");
 
-        std::fs::write(&log, [0u8; 9]).unwrap();
-        roll_over_large_log(&log, 8);
-        assert!(!log.exists());
-        assert_eq!(std::fs::read(&previous).unwrap().len(), 9);
+        // An empty or missing live log leaves no archive behind.
+        std::fs::write(&live, b"").unwrap();
+        assert_eq!(archive_live_log(&live, "ra2", pinned_time()).unwrap(), None);
+        assert!(live.exists());
+        std::fs::remove_file(&live).unwrap();
+        assert_eq!(archive_live_log(&live, "ra2", pinned_time()).unwrap(), None);
+
+        // Oldest slices go once there are more than `keep`; the live path is
+        // never a candidate.
+        let older = dir.join("ra2-20260101T000000Z.log.gz");
+        let newer = dir.join("ra2-20260102T000000Z.log.gz");
+        std::fs::write(&older, b"old").unwrap();
+        std::fs::write(&newer, b"new").unwrap();
+        std::fs::write(&live, b"live run").unwrap();
+        prune_old_logs(&dir, "ra2", 2);
+        assert!(!older.exists());
+        assert!(newer.exists());
+        assert!(archived.exists());
+        assert_eq!(std::fs::read(&live).unwrap(), b"live run");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_session_that_writes_past_the_limit_rolls_over_while_running() {
+    fn a_full_live_log_is_sliced_and_writing_continues_in_a_fresh_one() {
+        use std::io::Read;
         let dir = std::env::temp_dir().join(format!("vera20k-log-live-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("ra2.log");
-        let mut file = RollingFile::open(log.clone(), 8).unwrap();
+        let live = dir.join("ra2.log");
+        let mut file =
+            RollingFile::open_with_clock(live.clone(), "ra2".to_owned(), 8, pinned_time).unwrap();
         file.write_line(b"12345678").unwrap();
-        assert!(
-            !dir.join("ra2.log.1").exists(),
-            "a log at the limit keeps growing"
-        );
+        assert_eq!(std::fs::read(&live).unwrap(), b"12345678");
 
+        // The line that crossed the limit belongs to the archived slice; the
+        // fresh live log starts with the following line.
         file.write_line(b"9").unwrap();
+        let archive = dir.join("ra2-20261018T202436Z.log.gz");
+        assert!(archive.exists());
+        assert!(std::fs::read(&live).unwrap().is_empty());
         file.write_line(b"next").unwrap();
-        assert_eq!(std::fs::read(dir.join("ra2.log.1")).unwrap(), b"123456789");
-        assert_eq!(std::fs::read(&log).unwrap(), b"next");
+        assert_eq!(std::fs::read(&live).unwrap(), b"next");
+
+        let mut decoder = flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap());
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, b"123456789");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn split_crates_keep_the_targets_they_had_as_engine_modules() {
+        use super::canonical_target;
+        assert_eq!(
+            canonical_target("vera20k_util::util::logging"),
+            "vera20k_core::util::logging"
+        );
+        assert_eq!(
+            canonical_target("vera20k_core::sim::world"),
+            "vera20k_core::sim::world"
+        );
+        assert_eq!(
+            canonical_target("vera20k_rules::rules::ruleset"),
+            "vera20k_core::rules::ruleset"
+        );
+        assert_eq!(
+            canonical_target("vera20k_map::map::theater"),
+            "vera20k_core::map::theater"
+        );
+        assert_eq!(
+            canonical_target("vera20k_ui::ui::shell"),
+            "vera20k::ui::shell"
+        );
+        assert_eq!(canonical_target("vera20k_i18n::i18n"), "vera20k::i18n");
+        assert_eq!(
+            canonical_target("vera20k_audio::audio::sfx"),
+            "vera20k::audio::sfx"
+        );
+        assert_eq!(
+            canonical_target("vera20k_render::render::gpu"),
+            "vera20k::render::gpu"
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_leaf::app::config"),
+            "vera20k::app::config"
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_match::app::match_bootstrap"),
+            "vera20k::app::match_bootstrap"
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_services::app::shell_wol::live_service::http"),
+            "vera20k::app::shell_wol::live_service::http"
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_input::app::input::camera"),
+            "vera20k::app::input::camera"
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_presentation::app::presentation::render"),
+            "vera20k::app::presentation::render"
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_menus::app::input::pause_menu"),
+            "vera20k::app::input::pause_menu"
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_frontend::app::shell_skirmish"),
+            "vera20k::app::shell_skirmish"
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_online::app::shell_wol::lobby"),
+            "vera20k::app::shell_wol::lobby"
+        );
+        assert_eq!(
+            canonical_target("vera20k::app::in_game_dispatch"),
+            "vera20k::app::input::dispatch"
+        );
+        assert_eq!(
+            canonical_target("vera20k::app::in_game_dispatch::hotkeys"),
+            "vera20k::app::input::dispatch::hotkeys"
+        );
+        assert_eq!(
+            Filter::parse("warn,vera20k::app::input::dispatch=info")
+                .level_for(&canonical_target("vera20k::app::in_game_dispatch::hotkeys")),
+            LevelFilter::Info
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_tactical_capture::app::diagnostics::tactical_capture::session"),
+            "vera20k::app::diagnostics::tactical_capture::session"
+        );
+        assert_eq!(
+            canonical_target("vera20k_app_shell_capture::app::diagnostics::shell_capture::movies"),
+            "vera20k::app::diagnostics::shell_capture::movies"
+        );
+        assert_eq!(
+            canonical_target("vera20k_asset_tools::asset_tools::verb_ls"),
+            "vera20k::asset_tools::verb_ls"
+        );
+        assert_eq!(canonical_target("vera20k::app"), "vera20k::app");
+        assert_eq!(canonical_target("wgpu_hal::metal"), "wgpu_hal::metal");
+        // The crate's own records reach a directive written for the old path.
+        let filter = Filter::parse("warn,vera20k_core::util=debug");
+        assert_eq!(
+            filter.level_for(&canonical_target(module_path!())),
+            LevelFilter::Debug
+        );
     }
 
     #[test]
@@ -515,5 +881,73 @@ mod tests {
             claim_exception_dump(&active).is_some(),
             "a later independent handler entry must replace except.txt"
         );
+    }
+
+    #[test]
+    fn line_writer_writes_rolls_over_and_stops_cleanly() {
+        use super::{IN_LOG_WRITER, LineWriter};
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+
+        static SAW_WRITER_FLAG: AtomicBool = AtomicBool::new(false);
+        fn writer_clock() -> SystemTime {
+            SAW_WRITER_FLAG.store(IN_LOG_WRITER.get(), Ordering::Relaxed);
+            pinned_time()
+        }
+
+        let dir = std::env::temp_dir().join(format!("vera20k-log-writer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("ra2.log");
+        let file =
+            RollingFile::open_with_clock(live.clone(), "ra2".to_owned(), 8, writer_clock).unwrap();
+        let writer = LineWriter::spawn(file).unwrap();
+
+        writer.send("12345678".to_owned());
+        writer.flush();
+        assert_eq!(std::fs::read(&live).unwrap(), b"12345678");
+
+        writer.send("9".to_owned());
+        writer.send("next".to_owned());
+        writer.flush();
+        assert!(SAW_WRITER_FLAG.load(Ordering::Relaxed));
+
+        let archive = dir.join("ra2-20261018T202436Z.log.gz");
+        assert!(archive.exists());
+        let mut decoder = flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap());
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, b"123456789");
+        assert_eq!(std::fs::read(&live).unwrap(), b"next");
+
+        writer.stop();
+        writer.send("after-stop".to_owned());
+        writer.flush();
+        assert_eq!(std::fs::read(&live).unwrap(), b"next");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn line_writer_flush_does_not_deadlock_on_the_writer_thread() {
+        use super::{IN_LOG_WRITER, LineWriter};
+        use std::sync::mpsc::{self, TryRecvError};
+
+        struct ResetWriterFlag;
+        impl Drop for ResetWriterFlag {
+            fn drop(&mut self) {
+                IN_LOG_WRITER.set(false);
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let writer = LineWriter { tx };
+        let _reset = ResetWriterFlag;
+        IN_LOG_WRITER.set(true);
+
+        // With `rx` still alive and never drained, a self-flush would block
+        // forever if it waited on the channel.
+        writer.flush();
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 }

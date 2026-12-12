@@ -23,14 +23,14 @@
 use glam::IVec3;
 
 use super::helpers::{TacticalAdmission, projection_admitted};
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
+use crate::app::PlatformState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::render::draw_plan_lowering::{
     NativeDisplayOrder, ObjectPieceInstance, ObjectTexture, PlannedObjects,
 };
+use crate::app::presentation::world::PresentationMatch;
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
-use crate::app::state::PlatformState;
 use crate::map::houses::HouseColorMap;
 use crate::map::lighting::CellLightGrid;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
@@ -153,9 +153,9 @@ pub(crate) fn voxel_anim_visitor<'a>(
     platform: &'a PlatformState,
     renderer: &'a RendererState,
     screen: &'a GameScreen,
-    match_state: &'a MatchState,
+    match_state: PresentationMatch<'a>,
     process_assets: &'a ProcessAssets,
-    persistence: &'a PersistenceState,
+    settings: &'a RetailOptionsProfile,
     order: &'a NativeDisplayOrder,
 ) -> Option<impl FnMut(&mut PlannedObjects, u64) + 'a> {
     let (Some(rt), Some(assets)) = (
@@ -172,16 +172,10 @@ pub(crate) fn voxel_anim_visitor<'a>(
     let rules = &rt.resources.rules;
     let view = DebrisView {
         terrain,
-        admission: TacticalAdmission::of_state(
-            platform,
-            renderer,
-            screen,
-            match_state,
-            persistence,
-        ),
+        admission: TacticalAdmission::of_state(platform, renderer, screen, match_state, settings),
         axis: super::helpers::depth_axis(&match_state.match_presentation),
     };
-    let presentation = &match_state.match_presentation;
+    let presentation = match_state.match_presentation;
     Some(move |objects: &mut PlannedObjects, id: u64| {
         // A piece off the view is passed by before its type, palette and
         // floor are looked up.
@@ -189,7 +183,7 @@ pub(crate) fn voxel_anim_visitor<'a>(
             return;
         };
         let kind = rules.voxel_anim_type(piece.type_id());
-        // VERA-only, experimental (docs/picture-model-art.md): a type whose
+        // VERA-only, experimental (docs/en/picture-model-art.md): a type whose
         // own `Image=` art declares `Model=`, or that shares a part of a
         // type whose art does, draws the model and its shadow and has no
         // VXL; a refused model draws nothing.
@@ -202,7 +196,7 @@ pub(crate) fn voxel_anim_visitor<'a>(
                 kind,
                 sim,
                 presentation.effective_house_color_map(),
-                presentation.lighting.grid(),
+                presentation.effects().lighting().grid(),
             );
             let remap_row = palette.0;
             voxel_anim_draw_instance(
@@ -215,7 +209,7 @@ pub(crate) fn voxel_anim_visitor<'a>(
                 objects,
                 |section, matrix| {
                     super::model_art::voxel_anim_model_entry(
-                        &renderer.model_frame,
+                        renderer.unit_frame.models(),
                         rules,
                         declared,
                         debris.shared,
@@ -235,7 +229,7 @@ pub(crate) fn voxel_anim_visitor<'a>(
             kind,
             sim,
             presentation.effective_house_color_map(),
-            presentation.lighting.grid(),
+            presentation.effects().lighting().grid(),
         );
         voxel_anim_draw_instance(
             id,
@@ -248,8 +242,8 @@ pub(crate) fn voxel_anim_visitor<'a>(
             // VoxelAnimClass draws uncached in the style 0xB43180 holds: its
             // shadow renders, then its body (`0x00749CBE`, `0x00749DA8`).
             |section, matrix| {
-                let mut images = presentation.voxel_images.borrow_mut();
-                let mut cache = renderer.vxl_pose_frame_cache.borrow_mut();
+                let mut images = presentation.voxel_images_mut();
+                let mut cache = renderer.unit_frame.poses().borrow_mut();
                 let depth_tested = images.part_style(false);
                 let (body, shadow) =
                     cache.render_tumble(assets, model, section, matrix, depth_tested, None)?;
@@ -278,7 +272,7 @@ pub(crate) fn voxel_anim_visitor<'a>(
 /// admission: storage alone never draws a piece. `render` rasterizes the
 /// bound physical model at the drawing matrix and places its body and shadow
 /// on a texture of its choosing: the pose page for a VXL, the model page for
-/// a declared model (`docs/picture-model-art.md`), which samples its RGBA
+/// a declared model (`docs/en/picture-model-art.md`), which samples its RGBA
 /// texels (`source_palette` 0). Plans the draw into `objects`; `None` when it
 /// draws nothing.
 fn voxel_anim_draw_instance(
@@ -307,7 +301,7 @@ fn voxel_anim_draw_instance(
     let shadow = shadow.map(|shadow| {
         // `0x2001`: the shadow blitter darkens what lies beneath. A model's
         // shadow mask is an SHP shadow edit, whose darkening is its target's
-        // (docs/picture-model-art.md).
+        // (docs/en/picture-model-art.md).
         let draw_state = match shadow.0 {
             ObjectTexture::SpriteAtlasEdit(..) => DrawState::default(),
             _ => DrawState {

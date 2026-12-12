@@ -5,41 +5,32 @@
 //! the language it was asked for is still the chosen one.
 
 use super::{WolProvider, WolServiceRequest};
-use crate::app::PlatformState;
-use crate::app::diagnostics::state::DiagnosticsState;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::match_runtime::session::{MatchSession, SessionMode};
 use crate::app::persistence::options_profile::RetailOptionsProfile;
-use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
+use crate::app::shell_lan::ChatTargets;
 use crate::app::shell_wol::WolVisit;
-use crate::audio::sfx::SfxPlayer;
 use crate::ui::chat_translation::{ChatLanguage, ChatReply, MARKER, without_note};
 use crate::ui::lan_shell::LanChatLine;
+use crate::ui::shell::controller::DialogController;
+
+/// In-match chat translation ready for the Entry driver to post into the HUD.
+pub struct TranslatedMatchLine {
+    pub name: String,
+    pub text: String,
+    pub color: i32,
+}
 
 /// Where a translation is shown: under a WOL transcript line, with that
 /// line's prefix and colour, or as a match message row from its sender.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) enum TranslatedLine {
-    /// `visit`: a line of the public lobby a visitor looks round from their
-    /// room, which goes to the lobby page while they still do.
-    Wol {
-        prefix: Vec<u16>,
-        color: u32,
-        visit: bool,
-    },
-    Match {
-        name: String,
-        color: i32,
-    },
-}
+pub use crate::app::services_protocol::TranslatedLine;
 
 /// A line another player wrote reached the screen; `localized` says it is
 /// the lobby's own line, shown from its phrases in the interface language.
 /// If the chosen language needs it translated, and it was not said in a
 /// match while Translate in Matches is off, ask the online service.
-pub(crate) fn received(
+pub fn received(
     mut wol: Option<&mut WolVisit>,
     options_profile: &RetailOptionsProfile,
     text: &[u16],
@@ -49,7 +40,7 @@ pub(crate) fn received(
     let shown_in = localized
         .then(|| ChatLanguage::of_interface(&crate::i18n::selected_language()))
         .flatten();
-    let chat = options_profile.chat_translation;
+    let chat = options_profile.chat_translation();
     let in_match = matches!(line, TranslatedLine::Match { .. });
     let Some(target) = chat.target(text, in_match, shown_in) else {
         return;
@@ -74,25 +65,25 @@ pub(crate) fn received(
 /// in one; a translation that outlived its screen is dropped, and so is one
 /// that arrives after the chosen language changed or that the translator
 /// says was already in it.
-pub(super) fn show(
-    frontend: &mut FrontendState,
-    platform: &PlatformState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
+pub fn show(
     renderer: &RendererState,
-    diag: &DiagnosticsState,
-    sfx_player: &mut Option<SfxPlayer>,
-    persistence: &PersistenceState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    window: &crate::app::state::PlatformWindow,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    settings: &RetailOptionsProfile,
     line: TranslatedLine,
     target: ChatLanguage,
     reply: &ChatReply,
-) {
-    let chat = persistence.options_profile.chat_translation;
+) -> Option<TranslatedMatchLine> {
+    let chat = settings.chat_translation();
     if !chat.shows(target, reply) {
-        return;
+        return None;
     }
     let translated = without_note(&reply.text);
-    let in_match = super::in_match(frontend.wol.as_ref());
+    let in_match = super::in_match(targets.wol.as_ref());
     match line {
         TranslatedLine::Wol {
             mut prefix,
@@ -107,40 +98,24 @@ pub(super) fn show(
             if !visit {
                 crate::app::shell_lan::append_room_chat(
                     renderer,
-                    frontend,
-                    match_state,
-                    process_assets,
+                    targets,
+                    dialogs,
+                    shell_layout,
+                    session,
+                    session_mode,
                     line,
                 );
-            } else if super::lobby::visiting(frontend.wol.as_ref()) {
-                crate::app::shell_lan::append_wol_lobby_chat(
-                    renderer,
-                    frontend,
-                    match_state,
-                    process_assets,
-                    line,
-                    None,
-                );
+            } else if super::lobby::visiting(targets.wol.as_ref()) {
+                crate::app::shell_lan::append_wol_lobby_chat(renderer, targets.wol, line, None);
             }
-            platform.window.request_redraw();
+            window.request_redraw();
+            None
         }
-        TranslatedLine::Match { name, color } if in_match => {
-            let rgb =
-                crate::app::input::messages::packet_player_line_rgb(frontend, match_state, color);
-            crate::app::input::messages::post_chat_line(
-                platform,
-                renderer,
-                diag,
-                frontend,
-                match_state,
-                process_assets,
-                sfx_player,
-                persistence,
-                &name,
-                &format!("{MARKER}{translated}"),
-                rgb,
-            );
-        }
-        _ => {}
+        TranslatedLine::Match { name, color } if in_match => Some(TranslatedMatchLine {
+            name,
+            text: format!("{MARKER}{translated}"),
+            color,
+        }),
+        _ => None,
     }
 }

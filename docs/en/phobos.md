@@ -1,0 +1,269 @@
+# Optional Phobos compatibility
+
+VERA20K can build in partial, Rust-native support for some Phobos extensions. It does not load the
+Phobos DLL and is not general mod support.
+
+## The Phobos switch
+
+These extensions are in every build, the release build too, and play in a game whose rules,
+mode or map hold one of their keys. Such a key turns Phobos on for that game, as loading Phobos.dll
+would, and the game's log names it, e.g.
+`Phobos plays in this game: [GlobalControls] ForbidParallelAIQueues.Building is a Phobos key`.
+`AllowParallelAIQueues`, which Ares reads too, turns neither extension on. Retail data holds no
+such key, so a retail game plays as the original. A save, a replay and every player in an online
+match reach the same answer from the same rules, mode and map
+([Networking](Networking.md)). Examples of the switch-opening pieces are:
+
+- [Parallel AI queue limits](phobos-parallel-ai-queues.md)
+- [Skirmish AI dehardcoding](phobos-ai-dehardcode.md)
+- [AI base building keys](phobos-ai-base-building.md)
+- [AI spare power](phobos-power-surplus.md)
+- [Unit power](phobos-unit-power.md)
+- [Target zone scan](phobos-target-zone.md)
+- [Target scan and guard ranges](phobos-guard-range.md)
+- [Team-member considered-as types](phobos-team-member-considered-as.md)
+- [Harvester controls](phobos-harvester.md) (`Harvester.CanGuardArea`, `HarvesterDumpAmount`, `HarvesterDumpRate`, `HarvesterLoadRate` and `HarvesterScanAfterUnload`)
+- [Global default values](phobos-global-defaults.md) (`[CombatDamage] Warhead.PreventScatter`, `[AudioVisual] LeptonMindControlOffset` and `MindControlRingOffset`)
+- [Subterranean travel height and speed](phobos-subterranean.md) (`[General]` and per-type `SubterraneanHeight` / `SubterraneanSpeed`)
+- [Power plant enhancers](phobos-power-plant-enhancer.md)
+- [The image swap](phobos-art-image-swap.md) (`[General] ArtImageSwap`)
+- [Damaged speed](phobos-damaged-speed.md) (`[General]`/`[TechnoType] DamagedSpeed`)
+- [Airstrike flare](phobos-airstrike-flare.md)
+- [Airstrike target eligibility](phobos-airstrike-targets.md)
+- [Alternate fire FLH](phobos-alternate-flh.md)
+- [Building-provided self-heal](phobos-self-heal.md)
+- [Custom pip sizes and frames](phobos-pip-scale.md)
+- [Warhead self-damage](phobos-allow-damage-on-self.md)
+- [Type select for buildings](phobos-building-type-selectable.md)
+- [Infantry auto deploy](phobos-infantry-auto-deploy.md)
+- [Ammo on a simple deployer's deploy and undeploy](phobos-ammo-add-on-deploy.md)
+- [Spawner blackout and missile destination](phobos-spawner-controls.md) (`Powered.KillSpawns` and `MissileSpawnAttackCell`)
+- [Turret and barrel recoil suppression](phobos-turret-recoil.md) (`TurretRecoil.Suppress` on a weapon)
+
+The rest is not ported yet, so no build has it. Its code is still behind
+`cfg(feature = "phobos")`, which is no Cargo feature any more; each piece moves into every build
+behind the Phobos switch as it is ported. That switch has NPatch's three layers: the keys above,
+the game's data master switch and the launch setting.
+
+```ini
+[General]
+Phobos=yes
+```
+
+`[General] Phobos=` is the data master switch. `yes` plays the Phobos pieces every build has,
+their default values included, even when no Phobos key is present; `no` keeps them off even when
+one is; absent leaves the answer to the keys. The key is a plain read, so its own presence never
+turns Phobos on, and the log names the deciding input.
+
+**Options → Game Options → Extensions → Phobos** (`[VERA] Phobos=` in VERA.INI) is the
+stronger, outer answer for a whole launch: **On** plays every such piece, its default values
+included, **Off** plays none, so a Phobos mod reads as the original game, and **Auto**, the
+default, leaves the answer to the data. The processed rules carry the setting and the pass reads,
+so a save, a replay and every peer decide the same answer, and the effective switch is part of the
+network agreement (`settings.phobos`, `[VERA] Phobos=` in the agreed INI). On reaches only the
+pieces every build compiles: the code still behind the build feature runs without asking the
+switch.
+
+Phobos is independent of Ares and NPatch and needs neither, since both are
+in every build and a game's data switches them on ([Ares](ares.md),
+[NPatch](npatch.md)). Every implemented Phobos chain must keep working when Ares or NPatch
+plays, or the other capabilities are compiled in — the compatibility rule and the pattern for two
+extensions touching one native site are in
+[NPatch](npatch.md#cross-extension-compatibility).
+
+The build description is drawn at the tactical view's top right while Phobos plays in a game.
+That description is Phobos's own text: the product name, the version and the build-type warning
+derived exactly as `Phobos.version.h` derives them, so a Phobos game prints
+
+```
+Phobos v0.5.0.0-alpha1. Please test the build before shipping.
+```
+
+in red on black, ten pixels in from the view's right edge — the same string, site and colors as
+Phobos's `GScreenClass::DrawText` hook. The window title and startup log still come from the
+unported code; a game with Phobos off keeps the retail screen. Saves retain the build capability
+and cannot load in the other mode, even with identical retail INIs.
+
+Supported extensions:
+
+- [Custom radiation types](phobos-custom-radiation.md)
+- [Shields](phobos-shields.md) (damage absorption, shield bar, shield tint, break, respawn and self-healing)
+- [Custom ore spawners](phobos-ore-spawners.md)
+- [Custom gather animations](phobos-harvester-gather-animations.md)
+- [Custom paradrop missions](phobos-paradrop-missions.md) (`ParadropMission` and `AIParadropMission` for Infantry and Units)
+- [Ore-stage animation hiding](phobos-hide-if-no-ore-threshold.md)
+- [Refinery active animations](phobos-refinery-active-anims.md) (`Refinery.UseNormalActiveAnim` fills the ordinary building slots)
+- [Veinholes and weeds](phobos-veins-weeds.md) (`Weeder=` harvesting and storage, the sidebar weed total, `UseWeeds` Supers, and TS veinhole growth, shrink, mouth states, gas puffs and attack animations)
+- [RevealToAll radius](phobos-reveal-to-all-radius.md) (`RevealToAll.Radius` sets the radius its reveal shows)
+- [Carryall pickup voice](phobos-voice-pickup.md) (`VoicePickup` replaces VoiceMove when a carryall lifts a vehicle)
+- [Superweapon techno gates](phobos-superweapon-technos.md)
+- [Digital display](phobos-digital-display.md) (numeric health/ammo/cargo/timer values near the health bar)
+- [Placement preview](phobos-placement-preview.md) (building artwork and grid translucency while placing)
+- [Custom insignia](phobos-custom-insignia.md) (`[InsigniaTypes]`, per-type shapes and frames, turret/passenger variants and draw offsets)
+- [Falling damage](phobos-falling-damage.md) (`FallingDownDamage` for bridge falls, with land/water and EMP variants)
+- [Sidebar positions](phobos-sidebar-gdi.md) (per-side GDI/NOD sidebar coordinates)
+- [Infantry auto deploy](phobos-infantry-auto-deploy.md) (`InfantryAutoDeploy` for AI GI-like infantry)
+- [Ammo on a simple deployer's deploy and undeploy](phobos-ammo-add-on-deploy.md) (`Ammo.AddOnDeploy` changes a VehicleType's ammo when a simple deploy or undeploy completes)
+- [Permanently stationary vehicles](phobos-fixed-vehicles.md) (`Speed=0` makes a Vehicle type refuse movement and hull rotation)
+- [Turretless vehicles tracking while rearming](phobos-no-turret-track-target.md) (`NoTurret.TrackTarget` turns a turretless hull during the weapon cooldown)
+- [Fly wobble switch](phobos-fly-no-wobbles.md) (`FlyNoWobbles` for `Locomotor=Fly`, per type and globally)
+- [Reinforcement aircraft spawn settings](phobos-reinforcement-aircraft-spawn.md) (`SpawnDistanceFromTarget` and `SpawnHeight` for spy planes, paradrops and airstrikes)
+- [Sinking rules](phobos-sinking.md) (`Sinkable`, `SinkSpeed` and `Sinkable.SquidGrab` for dying surface vehicles)
+- [DestroyAnim pick](phobos-destroy-anim-random.md) (`DestroyAnim.Random` chooses a destroyed vehicle's death animation by facing or by one Scenario draw)
+- [Repair step cost](phobos-fix-repair-step-cost.md) (`FixRepairStepCost` shares a repair step's cost over the fractional `Strength / RepairStep` count)
+- [Ready-to-next-mission moving check](phobos-ready-to-next-mission-moving-check.md) (`ReadyToNextMission.MovingCheck` lets a moving unit take its next mission)
+- [Centred pause-menu background](phobos-center-pause-menu.md) (`uimd.ini [Sidebar] CenterPauseMenuBackground`)
+- [Building production queue](phobos-building-queue.md) (queue buildings and start the next after placement)
+- [Skirmish AI dehardcoding](phobos-ai-dehardcode.md) (last-legs sale/hunt switches and MCV deploy regroup)
+- [Parallel AI queue limits](phobos-parallel-ai-queues.md) (per-category and per-type AI clone forbids)
+- [AI spare power](phobos-power-surplus.md) (`[AI] EnablePowerSurplus` keeps `PowerSurplus` power spare in AI base planning)
+- [Unit power](phobos-unit-power.md) (`UnitPowerDrain` lets present infantry, vehicles and aircraft contribute their `Power=` to house power)
+- [Target zone scan](phobos-target-zone.md) (`TargetZoneScanType` lets hunting units and Phobos' attack script actions pick targets outside their movement zone)
+- [Target scan and guard ranges](phobos-guard-range.md) (`AreaGuardRange` replaces `GuardRange` on Area Guard, and `MaxGuardRange` caps the doubled scan range)
+- [Team-member considered-as types](phobos-team-member-considered-as.md) (`TeamMember.ConsideredAs` lets an existing unit fill a listed type's TaskForce slot in AI and `Create Team` recruitment)
+- [Harvester controls](phobos-harvester.md) (`Harvester.CanGuardArea`, `HarvesterDumpAmount`, `HarvesterDumpRate`, `HarvesterLoadRate` and `HarvesterScanAfterUnload` for harvesters)
+- [Deploy direction and animation](phobos-deploy-direction.md) (`DeployDir`, `DeployingAnims`, `DeployingAnim.*` and `IsSimpleDeployer.*` for vehicles)
+- [Spawner blackout and missile destination](phobos-spawner-controls.md) (`Powered.KillSpawns` clears and kills a blacked-out spawner's children; `MissileSpawnAttackCell` aims a launched missile at the target's cell)
+- [Global default values for some vanilla/Ares keys](phobos-global-defaults.md) (`[CombatDamage] Warhead.PreventScatter=` and `[AudioVisual] LeptonMindControlOffset=` / `MindControlRingOffset=` back up the per-type keys)
+- [Subterranean travel height and speed](phobos-subterranean.md) (`SubterraneanHeight` and `SubterraneanSpeed` globally and per TechnoType)
+- [Turret and barrel recoil suppression](phobos-turret-recoil.md) (`TurretRecoil.Suppress` keeps a fired weapon out of the native recoil arm; the recoil keys themselves are native)
+- [Unlimited skirmish colours](phobos-skirmish-unlimited-colors.md) (spawner colour indices address any `[Colors]` entry)
+- [Superweapon sidebar](phobos-superweapon-sidebar.md) (left-edge superweapon cameos, toggle and positional hotkeys)
+- [Prone movement speed](phobos-prone-speed.md) (`ProneSpeed` for crawling and non-crawling prone infantry)
+- [Land-only secondary-fire sequences](phobos-wet-secondary-fire.md) (`SecondaryFireSequenceLandOnly` keeps `SecondaryFire`/`SecondaryProne` off the water)
+- [Type select for buildings](phobos-building-type-selectable.md) (`BuildingTypeSelectable` for every building type)
+- [Per-mode IFV type selection](phobos-ifv-type-select.md) (`TypeSelectUseIFVMode` globally and in the client, and `WeaponGroupAsN` per vehicle)
+- [Timer blink colour](phobos-timer-blink-color.md) (`[AudioVisual] TimerBlinkColorScheme=` names a `[Colors]` entry)
+- [Missing cameo](phobos-missing-cameo.md) (`[AudioVisual] MissingCameo=` for types with no cameo art)
+- [Power plant enhancers](phobos-power-plant-enhancer.md) (`PowerPlantEnhancer.*` output boosts, `PowerPlant.DamageFactor` and placement range rings)
+- [Warhead self-damage](phobos-allow-damage-on-self.md) (`AllowDamageOnSelf` per warhead and globally, and the airborne `DamageSelf` fix)
+- [Projectile gravity](phobos-projectile-gravity.md) (`Gravity=` in a `[Projectiles]` entry)
+- [Custom explosion behaviour](phobos-explodes-customization.md) (`Explodes.KillPassengers` and `Explodes.DuringBuildup`, globally and per type)
+- [Parasite water exit](phobos-parasite-water-exit.md) (`Parasite.AllowWaterExit` globally and per TechnoType)
+- [Crush tilt and slowdown](phobos-crush-tilt.md) (`TiltsWhenCrushes.*`, `CrushForwardTiltPerFrame`, `CrushOverlayExtraForwardTilt`, `CrushSlowdownMultiplier` and `SkipCrushSlowdown`)
+- [Airburst, splits and shrapnel](phobos-airburst-splits.md) (`Splits.*`, `Airburst.*`, `ClusterScatter.*`, `BallisticScatter.*` and `Shrapnel.*`)
+- [Warhead decloaking](phobos-decloak-damaged-targets.md) (`DecloakDamagedTargets` per warhead and globally)
+- [Airstrike flare](phobos-airstrike-flare.md) (`LaserTargetColor` and `AirstrikeLineColor` per TechnoType, and the line depth fix)
+- [AttachEffect](phobos-attach-effect.md) (`[AttachEffectTypes]` catalog, warhead and TechnoType attach lists, stat multipliers, tint, discard conditions, expire/revenge/reflect weapons and the weapon-side gates)
+- [Critical hits](phobos-critical-hit.md) (per-warhead `Crit.*` chance, extra damage, second warhead and animations, `ImmuneToCrit`, rank abilities)
+- [Selection flash](phobos-selection-flash.md) (`[AudioVisual] SelectionFlashDuration` behind `[Phobos] ShowFlashOnSelecting`)
+- [Semantic locomotor aliases](phobos-locomotor-aliases.md) (`Locomotor=Drive` and friends beside the braced CLSIDs)
+- [Airstrike target eligibility](phobos-airstrike-targets.md) (`AllowAirstrike` per TechnoType, `AirstrikeTargets` per warhead, and object targets for non-buildings)
+- [Alternate fire FLH](phobos-alternate-flh.md) (Phobos' port list with `AlternateFLH5` and up, `AlternateFLH.OnTurret`/`ApplyVehicle`, Unit `ExtraTurretCount`/`ExtraTurretOffsetN`/`BurstPerTurret`, and nested open-topped passengers)
+- [Building-provided self-heal](phobos-self-heal.md) (caps, player-control/ally sharing, `SelfHealGainType` and custom `Pips.SelfHeal.*` frames/offsets)
+- [Radar invisibility by house](phobos-radar-invisible-to-house.md) (`RadarInvisibleToHouse` limits stock `RadarInvisible`'s hidden pixels to chosen house buckets)
+- [Building start facing](phobos-building-start-facing.md) (`BuildingStartFacing`/`BuildingStartFacing.Random` globally and `StartFacing`/`StartFacing.Random` per building type)
+- [Crate improvements](phobos-crate-improvements.md) (`CrateOnlyOnLand`, `UnitCrateVehicleCap`, `FreeMCV.CreditsThreshold` and a vehicle type's `CrateGoodie.RerollChance`)
+- [Targeting over-optimization switch](phobos-disable-targeting-overoptimization.md) (`DisableOveroptimizationInTargeting` makes a ring scan visit every ring instead of stopping at `radius/4` or `radius/2`)
+- [Pursuing the target during ApproachTarget](phobos-approach-target-pursuit.md) (`ApproachTarget.PursuitTarget` makes the Target itself the destination and `ApproachTarget.StopWhenInRange` stops in range, with their legacy aliases)
+
+## Original project and authors
+
+VERA20K implements the behavior in Rust. It does not load `Phobos.dll`, import
+Phobos C++ source or redistribute Phobos binaries; the native identities cited
+by these pages are the Phobos sources named in each page.
+
+This product includes software developed by the Phobos Developers.
+
+Phobos was founded by **Belonit** (Gluk-v48) and **Kerbiter** (Metadorius) in
+2020 and is developed by the
+[Phobos Developers](https://github.com/Phobos-developers/Phobos#credits):
+
+- Maintainers: **Kerbiter** (lead), **Starkku** (co-lead), **CrimRecya**,
+  **ZivDero**, **Ollerus**, **NetsuNegi**, **TaranDahl** and **Noble_Fish**
+  (also documentation and triage).
+- Triage: **FlyStar** and **Fryone**.
+- Inactive maintainers: **Belonit** (past lead), **Uranusian** (also Chinese
+  community ambassador), **secsome**, **Otamaa**, **FS-21**, **Morton** and
+  **Trsdy**.
+
+The features ported here originate with:
+
+- Custom radiation types - **Otamaa**, who ported and fixed the **Ares
+  developers**' unfinished RadTypes code.
+- Shields - **Uranusian**, **secsome**, **Belonit**; shield warhead
+  modifications **Starkku**; absorption/passthrough **Morton**; respawn
+  animation and weapon **Ollerus**.
+- Custom ore spawners - **Kerbiter**.
+- Custom gather animations - **secsome**, **Uranusian**.
+- Ore-stage animation hiding (`HideIfNoOre` threshold) - **Otamaa**.
+- Superweapon techno gates (`SW.AuxTechnos`, `SW.NegTechnos`,
+  `SW.TechLevel`) - **NetsuNegi**; their building-upgrade counts -
+  **NetsuNegi**, **Ollerus**.
+- Digital display - **ststl**, **FlyStar**, **NaotoYuuki**, **Saigyouji**,
+  **JunJacobYoung**, **CrimRecya**.
+- Placement preview - **Otamaa**, **Belonit**.
+- Sidebar GDI/NOD positions - **Belonit**.
+- Infantry auto deploy - **TaranDahl**.
+- Fly wobble switch (`FlyNoWobbles`) - **Noble_Fish**.
+- Centred pause-menu background - **Starkku**.
+- Unhardcoded timer blinking colour scheme - **Starkku**.
+- Semantic locomotor aliases (`Locomotor=Drive` and the like) - **Belonit**.
+- Missing cameo - **Uranusian**.
+- Power plant enhancers - **secsome**, **NetsuNegi** (range), **Ollerus**
+  (`MaxCount`), **Trsdy** (EMP).
+- Power plant damage factor - **Otamaa**, **Ollerus**.
+- Building production queue - **CrimRecya**.
+- INI `$Include` / `$Inherits` - **Morton**.
+- Skirmish AI dehardcoding (last-legs sale/hunt, MCV deploy regroup) -
+  **TaranDahl**.
+- Parallel AI queue forbids - **Trsdy**, **NetsuNegi** (by category),
+  **Starkku** (by TechnoType).
+- Target evaluation map zone check (`TargetZoneScanType`) - **Starkku**.
+- Target scan and guard range customization (`AreaGuardRange`, `MaxGuardRange`) -
+  **Starkku**.
+- Team-member considered-as types (`TeamMember.ConsideredAs`) - **NetsuNegi**.
+- Harvester controls (`Harvester.CanGuardArea`, `HarvesterDumpAmount`, `HarvesterDumpRate`, `HarvesterLoadRate`, `HarvesterScanAfterUnload`) - **Noble Fish**.
+- Global default values for `PreventScatter`, `LeptonMindControlOffset` and
+  `MindControlRingOffset` - **Noble_Fish**.
+- Unlimited skirmish colours - **Morton**.
+- Superweapon sidebar - **NetsuNegi**, **CrimRecya**.
+- Prone speed customization - **TaranDahl**.
+- Land-only secondary-fire sequences - **TaranDahl**.
+- Type select for buildings - **TaranDahl** (code), **Ollerus** (doc).
+- Flashing Technos on selecting - **Fryone**.
+- Warhead self-damaging toggle (`AllowDamageOnSelf`) - **Starkku**; its and
+  `DamageSelf`'s airborne fix - **NetsuNegi**.
+- Custom gravity for projectiles - **secsome**.
+- Warhead decloaking toggle (`DecloakDamagedTargets`) - **Starkku**.
+- Airstrike flare visual customizations and fixes - **Starkku**.
+- AttachEffect - **Starkku**, with target filtering **Flactine** and
+  attach-event 606 **FS-21**.
+- Critical hits - **Starkku** (logic), **AutoGavy** (warhead crit), and
+  **Trsdy** (shield `ImmuneToCrit`).
+- Alternate FLH gating (`AlternateFLH.OnTurret`) - **Starkku**;
+  `AlternateFLH.ApplyVehicle` - **Trsdy**, **NetsuNegi**.
+- Building-provided self-heal customization - **Starkku**; sharing with
+  allied or `PlayerControl` houses - **Ollerus**.
+- Targeting over-optimization switch (`DisableOveroptimizationInTargeting`) -
+  **TaranDahl**.
+
+## VERA20K porting credits
+
+The Rust ports are individual VERA20K contributions; GitHub usernames name
+the merged pull requests that carried each chain:
+
+- **1372704087** — the Phobos chains named here: shields, custom
+  radiation types, the three ore chains, superweapon techno gates, digital
+  display, placement preview, sidebar GDI/NOD positions, infantry auto
+  deploy, `FlyNoWobbles`, the centred pause-menu background, building
+  production queue, skirmish AI dehardcoding, parallel AI queue forbids,
+  unlimited skirmish colours, the superweapon sidebar, prone speed, type
+  select for buildings, timer blink colour, missing cameo, power plant
+  enhancers, semantic locomotor aliases, selection flash,
+  `AllowDamageOnSelf`, `DecloakDamagedTargets`, projectile gravity, custom
+  explosion behaviour, the airstrike flare colours, AttachEffect with the
+  critical-hit chain, the building-provided self-heal chain, the team-member
+  considered-as chain, the global default-value chain, the target
+  scan/guard range chain, the `DisableOveroptimizationInTargeting` switch, and
+  the `$Include`/`$Inherits` native hooks.
+- **Krisztiaan** — the shield damage/recovery hook-ordering fix.
+- **CCDawn** — the Phobos build description drawn at the tactical view's
+  top right.
+
+The project's full contributor list is in
+[Phobos CREDITS.md](https://github.com/Phobos-developers/Phobos/blob/develop/CREDITS.md).
+VERA's include and inheritance traversal also adapts ra2-mono's `IniFile`;
+see [INI directives](ini-directives.md#source-mapping).
+
+简体中文：[扩展支持与原作者](../zh-CN/credits.md)。

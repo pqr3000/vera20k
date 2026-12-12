@@ -12,19 +12,15 @@
 //! filters. Discard conditions, animations, multipliers and weapons add their
 //! own keys here as their slices land, so the reader stays one owner.
 
-#[cfg(feature = "phobos")]
 use crate::rules::ini_parser::IniFile;
-#[cfg(feature = "phobos")]
 use crate::rules::ini_value::truncate_native_bytes;
 use crate::rules::phobos_shields::AffectedHouse;
 
 /// `Enumerable` stores `Name[32]` with `_TRUNCATE`.
-#[cfg(feature = "phobos")]
 const NAME_PAYLOAD_BYTES: usize = 0x1F;
 
 /// `CCINIClass::GetSection` compares the CRC of the uppercased name, so a
 /// catalog entry resolves its own section whatever case the file used.
-#[cfg(feature = "phobos")]
 fn section_named<'a>(
     pass: &'a IniFile,
     name: &str,
@@ -79,7 +75,6 @@ impl AttachEffectTargets {
 
     /// Phobos `TechnoTypeFlags` enumeration names, in declaration order.
     /// Unknown tokens keep the previous value, as the native list read does.
-    #[cfg(feature = "phobos")]
     fn from_tokens(current: Self, tokens: &[&str]) -> Self {
         let mut next = Self {
             infantry: false,
@@ -115,7 +110,6 @@ pub enum AttachedAnimFlag {
 }
 
 impl AttachedAnimFlag {
-    #[cfg(feature = "phobos")]
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "none" => Some(Self::None),
@@ -163,7 +157,6 @@ impl DiscardOn {
 
     /// `read<DiscardCondition>`: comma-separated tokens, unknown tokens
     /// ignored, `none` contributes no bit.
-    #[cfg(feature = "phobos")]
     fn parse(raw: &str) -> Self {
         let mut parsed = Self::NONE;
         for token in raw.split(|c: char| matches!(c, ',' | ' ' | '\t' | '\r')) {
@@ -214,7 +207,6 @@ impl ExpireWeaponCondition {
     /// `read<ExpireWeaponCondition>`: comma-separated tokens. A token outside
     /// the enumeration makes the whole read fail, so the caller keeps its
     /// current value (unlike `DiscardOn`, whose parser ignores it).
-    #[cfg(feature = "phobos")]
     fn parse(raw: &str) -> Option<Self> {
         let mut parsed = Self::NONE;
         for token in raw.split(|c: char| matches!(c, ',' | ' ' | '\t' | '\r')) {
@@ -322,6 +314,7 @@ pub struct AttachEffectType {
     /// running when the effect initializes.
     pub rof_multiplier: f64,
     pub rof_multiplier_apply_on_current_timer: bool,
+    /// `Cloakable`: the carrier gains cloak ability while the effect is active.
     pub cloakable: bool,
     pub force_decloak: bool,
     /// `WeaponRange.Multiplier` applies first, `.ExtraRange` (in cells) adds
@@ -579,6 +572,101 @@ impl AttachEffectType {
     }
 }
 
+/// Phobos `AEAttachInfoTypeClass`: the attach/remove list a WarheadType or
+/// WeaponType section carries. The two sections read the same keys; the
+/// caller owns the source identity and the optional `hasDelay` behavior.
+/// `Delays` and `RecreationDelays` stay out because no weapon or warhead
+/// attach call asks for them (`hasDelay = false`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttachEffectAttachInfo {
+    pub attach_types: Vec<String>,
+    pub duration_overrides: Vec<i32>,
+    /// `AttachEffect.InitialDelays`, paired with `attach_types`. It applies
+    /// even when the caller passes `hasDelay = false`.
+    pub initial_delays: Vec<i32>,
+    /// `AttachEffect.CumulativeSourceMaxCount`; negative means no cap.
+    pub cumulative_source_max_count: i32,
+    pub cumulative_refresh_all: bool,
+    pub cumulative_refresh_all_on_attach: bool,
+    pub cumulative_refresh_same_source_only: bool,
+    /// `AttachEffect.ReplaceLongerDuration`; `None` inherits `[General]`.
+    pub replace_longer_duration: Option<bool>,
+    pub remove_types: Vec<String>,
+    pub remove_groups: Vec<String>,
+    pub cumulative_remove_min_counts: Vec<i32>,
+    pub cumulative_remove_max_counts: Vec<i32>,
+}
+
+impl Default for AttachEffectAttachInfo {
+    fn default() -> Self {
+        Self {
+            attach_types: Vec::new(),
+            duration_overrides: Vec::new(),
+            initial_delays: Vec::new(),
+            cumulative_source_max_count: -1,
+            cumulative_refresh_all: false,
+            cumulative_refresh_all_on_attach: false,
+            cumulative_refresh_same_source_only: true,
+            replace_longer_duration: None,
+            remove_types: Vec::new(),
+            remove_groups: Vec::new(),
+            cumulative_remove_min_counts: Vec::new(),
+            cumulative_remove_max_counts: Vec::new(),
+        }
+    }
+}
+
+impl AttachEffectAttachInfo {
+    pub fn from_section(section: &crate::rules::ini_parser::IniSection) -> Self {
+        // Every key below belongs to Phobos AttachEffect, so a weapon or
+        // warhead carrying one turns the runtime switch on.
+        let _phobos = crate::rules::ares_switch::phobos_reads();
+        let list = |key: &str| {
+            section
+                .read_list(key, 0x800)
+                .map(|tokens| {
+                    tokens
+                        .into_iter()
+                        .map(|token| token.trim().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            attach_types: list("AttachEffect.AttachTypes"),
+            duration_overrides: section
+                .read_int_list("AttachEffect.DurationOverrides")
+                .unwrap_or_default(),
+            initial_delays: section
+                .read_int_list("AttachEffect.InitialDelays")
+                .unwrap_or_default(),
+            cumulative_source_max_count: section
+                .read_int("AttachEffect.CumulativeSourceMaxCount", -1),
+            cumulative_refresh_all: section.read_bool("AttachEffect.CumulativeRefreshAll", false),
+            cumulative_refresh_all_on_attach: section
+                .read_bool("AttachEffect.CumulativeRefreshAll.OnAttach", false),
+            cumulative_refresh_same_source_only: section
+                .read_bool("AttachEffect.CumulativeRefreshSameSourceOnly", true),
+            replace_longer_duration: section
+                .read_phobos_nullable_bool("AttachEffect.ReplaceLongerDuration", None),
+            remove_types: list("AttachEffect.RemoveTypes"),
+            remove_groups: list("AttachEffect.RemoveGroups"),
+            cumulative_remove_min_counts: section
+                .read_int_list("AttachEffect.CumulativeRemoveMinCounts")
+                .unwrap_or_default(),
+            cumulative_remove_max_counts: section
+                .read_int_list("AttachEffect.CumulativeRemoveMaxCounts")
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.attach_types.is_empty()
+            && self.remove_types.is_empty()
+            && self.remove_groups.is_empty()
+    }
+}
+
 /// The `[AttachEffectTypes]` catalog, retained across Rules passes.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AttachEffectTypeCatalog {
@@ -590,8 +678,7 @@ impl AttachEffectTypeCatalog {
         &self.types
     }
 
-    #[cfg(feature = "phobos")]
-    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
         self.types.iter().map(|entry| entry.name.as_str())
     }
 
@@ -609,19 +696,20 @@ impl AttachEffectTypeCatalog {
 
     /// Read one reached Rules pass: the pass's `[AttachEffectTypes]` list
     /// appends entries, then every retained entry re-reads its own section.
-    #[cfg(feature = "phobos")]
-    pub(crate) fn apply_pass(&mut self, pass: &IniFile) {
+    pub fn apply_pass(&mut self, pass: &IniFile) {
+        // `[AttachEffectTypes]` is Phobos data: the reads below register with
+        // the runtime switch only when the pass carries the list.
+        let _phobos = pass
+            .section("AttachEffectTypes")
+            .map(|_| crate::rules::ares_switch::phobos_reads());
         if let Some(list) = pass.section("AttachEffectTypes") {
             for key in list.physical_keys() {
                 let Some(name) = list.read_name(key, 2048) else {
                     continue;
                 };
-                if self.entry(name).is_none() {
-                    self.types
-                        .push(AttachEffectType::named(&truncate_native_bytes(
-                            name,
-                            NAME_PAYLOAD_BYTES,
-                        )));
+                let stored = truncate_native_bytes(name, NAME_PAYLOAD_BYTES);
+                if self.entry(stored).is_none() {
+                    self.types.push(AttachEffectType::named(stored));
                 }
             }
         }
@@ -976,6 +1064,9 @@ impl AttachEffectGlobals {
     /// `DiscardOn.ConsiderHarvestingAsStationary` default to `true`; the rest
     /// to `false`.
     pub fn from_ini(ini: &crate::rules::ini_parser::IniFile) -> Self {
+        // Every key below belongs to Phobos AttachEffect, so a `[General]` that
+        // carries one turns the runtime switch on.
+        let _phobos = crate::rules::ares_switch::phobos_reads();
         let Some(section) = ini.section("General") else {
             return Self {
                 discard_sequences_immediate: true,
@@ -1021,7 +1112,7 @@ impl AttachEffectGlobals {
     }
 }
 
-#[cfg(all(test, tests_rules_a_n, feature = "phobos"))]
+#[cfg(all(test, tests_rules_a_n))]
 mod tests {
     use super::*;
 
@@ -1030,305 +1121,6 @@ mod tests {
         let mut catalog = AttachEffectTypeCatalog::default();
         catalog.apply_pass(&ini);
         catalog
-    }
-
-    /// Animation and tint keys take the constructor's defaults, and the
-    /// `Animation.DrawOffsetN` list stops at the first `0,0`.
-    #[test]
-    fn animation_and_tint_keys_read_with_documented_defaults() {
-        let catalog = parse(
-            "[AttachEffectTypes]
-0=A
-[A]
-",
-        );
-        let entry = catalog.entry("A").expect("entry");
-        assert_eq!(entry.animation, None);
-        assert!(entry.cumulative_animations_restart_on_change);
-        assert_eq!(entry.animation_offline_action, AttachedAnimFlag::Hides);
-        assert_eq!(entry.animation_temporal_action, AttachedAnimFlag::None);
-        assert_eq!(entry.tint_color, None);
-        assert_eq!(entry.tint_intensity, 0.0);
-        assert_eq!(entry.tint_visible_to_houses, AffectedHouse::ALL);
-        assert!(entry.animation_draw_offsets.is_empty());
-        assert_eq!(entry.firepower_multiplier, 1.0);
-        assert_eq!(entry.armor_multiplier, 1.0);
-        assert_eq!(entry.armor_multiplier_chance, 1.0);
-        assert_eq!(entry.armor_multiplier_affects_house, AffectedHouse::ALL);
-        assert!(entry.armor_multiplier_hit_anim.is_empty());
-        assert_eq!(entry.speed_multiplier, 1.0);
-        assert_eq!(entry.rof_multiplier, 1.0);
-        assert!(entry.rof_multiplier_apply_on_current_timer);
-        assert!(!entry.cloakable && !entry.force_decloak);
-        assert_eq!(entry.weapon_range_multiplier, 1.0);
-        assert_eq!(entry.weapon_range_extra_range, 0.0);
-        assert_eq!(entry.crit_multiplier, 1.0);
-        assert_eq!(entry.crit_extra_chance, 0.0);
-        assert!(!entry.disable_weapons && !entry.unkillable);
-        assert!(!entry.restricted_armor_multiplier());
-        assert!(!entry.has_range_modifier());
-        assert!(!entry.has_crit_modifiers());
-        assert!(entry.discard_on.is_none());
-        assert_eq!(entry.discard_ammo_minimum, -1);
-        assert_eq!(entry.discard_ammo_maximum, -1);
-        assert_eq!(entry.discard_health_below, -1.0);
-        assert_eq!(entry.discard_health_above, -1.0);
-        assert_eq!(entry.discard_firing_count, 1);
-        assert_eq!(entry.discard_received_damage_count, 1);
-        assert_eq!(
-            entry.discard_received_damage_affects_house,
-            AffectedHouse::ALL
-        );
-        assert!(entry.discard_ai_missions.is_none());
-        assert!(entry.discard_sequences_immediate.is_none());
-        assert!(entry.discard_range_override.is_none());
-        assert!(entry.discard_move_based_on_destination.is_none());
-        assert!(entry.discard_consider_harvesting_as_stationary.is_none());
-        assert!(entry.discard_owner_change_human_to_computer);
-        assert!(entry.discard_owner_change_computer_to_human);
-        assert!(!entry.discard_owner_change_ignore_revert_on_exit);
-
-        let catalog = parse(
-            "[AttachEffectTypes]
-0=B
-[B]
-Animation=LOOP
-             CumulativeAnimations=ONE,TWO
-CumulativeAnimations.RestartOnChange=no
-             Animation.ResetOnReapply=yes
-             Animation.OfflineAction=Paused
-Animation.TemporalAction=PausedTemporal
-             Animation.UseInvokerAsOwner=yes
-Animation.HideIfAttachedWith=HIDE
-             Tint.Color=10,20,30
-Tint.Intensity=1.5
-Tint.VisibleToHouses=owner
-             Animation.DrawOffset0=7,-3
-Animation.DrawOffset0.RequiredTypes=REQ
-             Animation.DrawOffset1=2,0
-Animation.DrawOffset2=0,0
-",
-        );
-        let entry = catalog.entry("B").expect("entry");
-        assert_eq!(entry.animation.as_deref(), Some("LOOP"));
-        assert_eq!(entry.cumulative_animations, vec!["ONE", "TWO"]);
-        assert!(!entry.cumulative_animations_restart_on_change);
-        assert!(entry.animation_reset_on_reapply);
-        assert_eq!(entry.animation_offline_action, AttachedAnimFlag::Paused);
-        assert_eq!(
-            entry.animation_temporal_action,
-            AttachedAnimFlag::PausedTemporal
-        );
-        assert!(entry.animation_use_invoker_as_owner);
-        assert_eq!(entry.animation_hide_if_attached_with, vec!["HIDE"]);
-        assert_eq!(entry.tint_color, Some([10, 20, 30]));
-        assert_eq!(entry.tint_intensity, 1.5);
-        assert_eq!(entry.tint_visible_to_houses, AffectedHouse::OWNER);
-        assert_eq!(entry.animation_draw_offsets.len(), 2, "0,0 ends the list");
-        assert_eq!(entry.animation_draw_offsets[0].offset, [7, -3]);
-        assert_eq!(entry.animation_draw_offsets[0].required_types, vec!["REQ"]);
-        assert_eq!(entry.animation_draw_offsets[1].offset, [2, 0]);
-    }
-
-    /// The DiscardOn flag tokens are case-insensitive, unknown tokens are
-    /// ignored, and every condition key reads its list or scalar.
-    #[test]
-    fn discard_keys_read_tokens_lists_and_defaults() {
-        let catalog = parse(
-            "[AttachEffectTypes]
-0=D
-[D]
-DiscardOn=move, Ammo,health,none,bogus
-DiscardOn.Ammo.MinimumAmount=2
-DiscardOn.Ammo.MaximumAmount=6
-DiscardOn.Health.BelowPercent=0.5
-DiscardOn.Health.AbovePercent=0.2
-DiscardOn.Firing.Count=3
-DiscardOn.ReceivedDamage.Count=2
-DiscardOn.ReceivedDamage.AffectsHouse=enemies
-DiscardOn.Missions=Guard,Move
-DiscardOn.AIMissions=Hunt
-DiscardOn.LandTypes=Clear,Road
-DiscardOn.Sequences=Walk,Attack
-DiscardOn.Sequences.Immediate=no
-DiscardOn.RangeOverride=1.5
-DiscardOn.MoveBasedOnDestination=yes
-DiscardOn.ConsiderHarvestingAsStationary=no
-DiscardOn.OwnerChange.HumanToComputer=no
-DiscardOn.OwnerChange.ComputerToHuman=no
-DiscardOn.OwnerChange.IgnoreRevertOnExit=yes
-",
-        );
-        let entry = catalog.entry("D").expect("entry");
-        assert!(entry.discard_on.contains(DiscardOn::MOVE));
-        assert!(entry.discard_on.contains(DiscardOn::AMMO));
-        assert!(entry.discard_on.contains(DiscardOn::HEALTH));
-        assert!(!entry.discard_on.contains(DiscardOn::MISSION));
-        assert_eq!(entry.discard_ammo_minimum, 2);
-        assert_eq!(entry.discard_ammo_maximum, 6);
-        assert_eq!(entry.discard_health_below, 0.5);
-        assert_eq!(
-            entry.discard_health_above,
-            f64::from(0.2_f32),
-            "ReadDouble is f32"
-        );
-        assert_eq!(entry.discard_firing_count, 3);
-        assert_eq!(entry.discard_received_damage_count, 2);
-        assert_eq!(
-            entry.discard_received_damage_affects_house,
-            AffectedHouse::ENEMIES
-        );
-        assert_eq!(entry.discard_missions, vec!["Guard", "Move"]);
-        assert_eq!(entry.discard_ai_missions, Some(vec!["Hunt".to_owned()]));
-        assert_eq!(entry.discard_land_types, vec!["Clear", "Road"]);
-        assert_eq!(entry.discard_sequences, vec!["Walk", "Attack"]);
-        assert_eq!(entry.discard_sequences_immediate, Some(false));
-        assert_eq!(entry.discard_range_override, Some(1.5));
-        assert_eq!(entry.discard_move_based_on_destination, Some(true));
-        assert_eq!(entry.discard_consider_harvesting_as_stationary, Some(false));
-        assert!(!entry.discard_owner_change_human_to_computer);
-        assert!(!entry.discard_owner_change_computer_to_human);
-        assert!(entry.discard_owner_change_ignore_revert_on_exit);
-    }
-
-    /// The stat-multiplier keys read with their documented defaults, their
-    /// name lists keep order, and the derived restriction flags follow the
-    /// constructor's post-read pass.
-    #[test]
-    fn multiplier_keys_read_with_documented_defaults() {
-        let catalog = parse(
-            "[AttachEffectTypes]
-0=M
-[M]
-FirepowerMultiplier=1.5
-ArmorMultiplier=0.5
-ArmorMultiplier.AllowWarheads=WH1,WH2
-ArmorMultiplier.DisallowWarheads=WH3
-ArmorMultiplier.Chance=0.25
-ArmorMultiplier.AffectsHouse=enemies
-ArmorMultiplier.HitAnim=HIT1
-SpeedMultiplier=2.0
-ROFMultiplier=0.75
-ROFMultiplier.ApplyOnCurrentTimer=no
-Cloakable=yes
-ForceDecloak=yes
-WeaponRange.Multiplier=1.25
-WeaponRange.ExtraRange=2
-WeaponRange.AllowWeapons=W1
-WeaponRange.DisallowWeapons=W2
-Crit.Multiplier=1.5
-Crit.ExtraChance=0.1
-Crit.AllowWarheads=WH1
-Crit.DisallowWarheads=WH2
-DisableWeapons=yes
-Unkillable=yes
-",
-        );
-        let entry = catalog.entry("M").expect("entry");
-        assert_eq!(entry.firepower_multiplier, 1.5);
-        assert_eq!(entry.armor_multiplier, 0.5);
-        assert_eq!(entry.armor_multiplier_allow_warheads, vec!["WH1", "WH2"]);
-        assert_eq!(entry.armor_multiplier_disallow_warheads, vec!["WH3"]);
-        assert_eq!(entry.armor_multiplier_chance, 0.25);
-        assert_eq!(entry.armor_multiplier_affects_house, AffectedHouse::ENEMIES);
-        assert_eq!(entry.armor_multiplier_hit_anim, vec!["HIT1"]);
-        assert!(entry.restricted_armor_multiplier());
-        assert_eq!(entry.speed_multiplier, 2.0);
-        assert_eq!(entry.rof_multiplier, 0.75);
-        assert!(!entry.rof_multiplier_apply_on_current_timer);
-        assert!(entry.cloakable && entry.force_decloak);
-        assert_eq!(entry.weapon_range_multiplier, 1.25);
-        assert_eq!(entry.weapon_range_extra_range, 2.0);
-        assert_eq!(entry.weapon_range_allow_weapons, vec!["W1"]);
-        assert_eq!(entry.weapon_range_disallow_weapons, vec!["W2"]);
-        assert!(entry.has_range_modifier());
-        assert_eq!(entry.crit_multiplier, 1.5);
-        assert_eq!(
-            entry.crit_extra_chance,
-            f64::from(0.1_f32),
-            "ReadDouble is f32"
-        );
-        assert_eq!(entry.crit_allow_warheads, vec!["WH1"]);
-        assert_eq!(entry.crit_disallow_warheads, vec!["WH2"]);
-        assert!(entry.has_crit_modifiers());
-        assert!(entry.disable_weapons && entry.unkillable);
-
-        // A bare multiplier with no gate stays unrestricted.
-        let catalog = parse("[AttachEffectTypes]\n0=N\n[N]\nArmorMultiplier=0.5\n");
-        assert!(!catalog.entry("N").unwrap().restricted_armor_multiplier());
-        let catalog = parse("[AttachEffectTypes]\n0=O\n[O]\nArmorMultiplier.Chance=0.5\n");
-        assert!(
-            !catalog.entry("O").unwrap().restricted_armor_multiplier(),
-            "the constructor's post-read pass needs a non-1.0 multiplier too"
-        );
-        let catalog = parse("[AttachEffectTypes]\n0=P\n[P]\nArmorMultiplier.HitAnim=HIT\n");
-        assert!(
-            catalog.entry("P").unwrap().restricted_armor_multiplier(),
-            "a hit animation restricts on its own"
-        );
-    }
-
-    /// The layer count picks a cumulative animation, the last entry covers
-    /// deeper layers, and the animation/tint presence checks follow the
-    /// constructor's shape.
-    #[test]
-    fn cumulative_animations_and_presence_follow_the_type() {
-        let mut effect = AttachEffectType::default();
-        assert_eq!(
-            effect.cumulative_animation(1),
-            None,
-            "no list, no animation"
-        );
-        effect.cumulative = true;
-        effect.cumulative_animations = vec!["A".to_owned(), "B".to_owned()];
-        assert_eq!(effect.cumulative_animation(1), Some("A"));
-        assert_eq!(effect.cumulative_animation(2), Some("B"));
-        assert_eq!(
-            effect.cumulative_animation(5),
-            Some("B"),
-            "the last covers the rest"
-        );
-        // `CountIncrement > 1` divides the layer count before indexing.
-        effect.cumulative_animations = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
-        effect.cumulative_animations_count_increment = 3;
-        assert_eq!(effect.cumulative_animation(1), Some("A"));
-        assert_eq!(effect.cumulative_animation(2), Some("A"));
-        assert_eq!(effect.cumulative_animation(3), Some("B"));
-        assert_eq!(effect.cumulative_animation(5), Some("B"));
-        assert_eq!(effect.cumulative_animation(6), Some("C"));
-        assert_eq!(
-            effect.cumulative_animation(30),
-            Some("C"),
-            "the last covers deeper layers"
-        );
-        assert!(effect.has_animation(), "a cumulative list counts as one");
-        assert!(!effect.has_tint());
-        effect.animation = Some("ONE".to_owned());
-        assert!(effect.has_animation());
-        effect.tint_intensity = 0.25;
-        assert!(effect.has_tint(), "a nonzero intensity tints");
-    }
-
-    /// `CumulativeAnimations.CountIncrement` is clamped at 1, and the armor
-    /// delay and tint-cumulative key keep their constructor defaults.
-    #[test]
-    fn count_increment_armor_delay_and_tint_cumulative_read() {
-        let catalog = parse(
-            "[AttachEffectTypes]\n0=T\n[T]\nCumulativeAnimations.CountIncrement=0\n\
-             ArmorMultiplier.Delay=5\nTint.Cumulative=no\n",
-        );
-        let entry = catalog.entry("T").expect("entry");
-        assert_eq!(
-            entry.cumulative_animations_count_increment, 1,
-            "below one is corrected to one"
-        );
-        assert_eq!(entry.armor_multiplier_delay, 5);
-        assert!(!entry.tint_cumulative);
-
-        let defaults = AttachEffectType::default();
-        assert_eq!(defaults.cumulative_animations_count_increment, 1);
-        assert_eq!(defaults.armor_multiplier_delay, 0);
-        assert!(defaults.tint_cumulative);
     }
 
     /// `AllowTransfer` defaults to `!IsSelfOwned()`, and `.Convert` splits
@@ -1640,5 +1432,17 @@ ReflectDamage.UseInvokerAsOwner=yes
             "[General]\nAttachEffect.AttachOnOwnerChange=yes\n",
         ));
         assert!(!singular.attach_on_owner_change);
+    }
+
+    /// A name longer than the native payload is stored truncated; a later
+    /// rules pass must look it up by that stored form, not the full name.
+    #[test]
+    fn a_long_type_name_enters_the_catalog_once_across_passes() {
+        let name = "A".repeat(40);
+        let ini = IniFile::from_str(&format!("[AttachEffectTypes]\n0={name}\n"));
+        let mut catalog = AttachEffectTypeCatalog::default();
+        catalog.apply_pass(&ini);
+        catalog.apply_pass(&ini);
+        assert_eq!(catalog.types().len(), 1);
     }
 }

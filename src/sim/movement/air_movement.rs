@@ -13,81 +13,13 @@ use crate::sim::components::DriveCoord;
 use crate::util::fixed_math::SimFixed;
 use crate::util::native_x87::{NativeF64Bits, X87Chop53 as X};
 
-/// Fly interface+84 /4CFE20 reads TYPE Speed, not Foot's adjusted speed.
-/// FILD signed type speed, FMUL retained binary64, then ftol's low EAX.
-/// Motion pays this old current before the late target writer and ramp.
-pub(crate) fn current_fly_speed(type_speed: i32, fraction: NativeF64Bits) -> i32 {
-    X::ftol_i32_low_masked(X::mul(
-        X::load_i32(type_speed),
-        X::load_f64(fraction).expect("constructor-owned Fly speed is finite"),
-    ))
-}
-
-/// The 0.05 current speed of Process's creep (`0x004CE2D1`) and of
-/// Horizontal_Step's landing test (`0x007E8AE8`).
-pub(crate) const MIN_CREEP_SPEED: NativeF64Bits = NativeF64Bits::from_bits(0x3fa9_9999_9999_999a);
+pub use vera20k_sim_world::sim::movement::state::{
+    FlySlowFacts, FlySpeedFacts, MIN_CREEP_SPEED, current_fly_speed, fly_may_slow,
+};
 
 /// `TechnoTypeClass` constructor `SlowdownDistance` (`0x00710BB2`), for a
 /// mover without a resolved type.
 const DEFAULT_SLOWDOWN_DISTANCE: i32 = 500;
-
-/// What `0x004D0180` reads to decide whether a Fly slows for its destination.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct FlySlowFacts {
-    /// The owner is an Aircraft: only an Aircraft has the IFlyControl
-    /// subobject (`+0x6C0`, found through QueryInterface `0x00414290`) and a
-    /// FlyBy type.
-    pub aircraft: bool,
-    /// IFlyControl `+0x20` (`0x0041B860`): the release latch, Aircraft `+0x6D2`.
-    pub locked: bool,
-    /// AircraftType `FlyBy=` (`+0xE0B`).
-    pub fly_by: bool,
-    /// IFlyControl `+0x18` Is_Strafe (`0x0041B7F0`) or `+0x1C` Is_Fighter
-    /// (`0x0041B840`).
-    pub strafe_or_fighter: bool,
-    /// Techno Ammo (`+0x2FC`), signed.
-    pub ammo: i32,
-}
-
-/// Fly `0x004D0180`: no while an aircraft's release latch holds; yes while
-/// landing or out of cruise mode (`+0x5C`); otherwise no for a FlyBy, yes for
-/// an aircraft that neither strafes nor fights, and for the rest (strafers,
-/// fighters, non-aircraft owners) only at Ammo 0. Horizontal_Step's arrival
-/// arm reads the same gate (`0x004CF4DC`).
-pub(crate) fn fly_may_slow(landing: bool, cruise: bool, facts: &FlySlowFacts) -> bool {
-    if facts.aircraft && facts.locked {
-        return false;
-    }
-    if landing || !cruise {
-        return true;
-    }
-    if facts.aircraft && facts.fly_by {
-        return false;
-    }
-    if facts.aircraft && !facts.strafe_or_fighter {
-        return true;
-    }
-    facts.ammo == 0
-}
-
-/// Everything Process's target-speed writer reads besides the Fly state.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct FlySpeedFacts {
-    /// Owner Health (`+0x6C`).
-    pub health: i32,
-    /// Owner GetHeight after the vertical step; read only while taking off.
-    pub height: i32,
-    /// The `0x004CDDD3` local: XY leptons from the owner to the retained
-    /// destination after this frame's paid step.
-    pub distance: i32,
-    pub slow: FlySlowFacts,
-    /// TechnoType `HunterSeeker=` (`+0xD27`).
-    pub hunter_seeker: bool,
-    /// Techno Target (`+0x2B4`) is set.
-    pub target: bool,
-    /// TechnoType `SlowdownDistance=` (`+0x2F8`).
-    pub slowdown_distance: i32,
-}
 
 /// The facts [`FlyRuntime::write_target_speed`] reads from a live mover. Ammo is
 /// represented on Aircraft only; no stock non-aircraft owner flies. Native reads
@@ -266,7 +198,7 @@ pub(crate) fn is_low_flying_in_query(
 /// missile aircraft ask their Rocket interface+80 instead of Mark/GetHeight.
 /// Existing native comparisons: tools/spatial_oracle/foot_neighbors and
 /// object_flight_height. Missing Rules context cannot dispatch named types.
-pub(crate) fn is_high_flying(
+pub fn is_high_flying(
     entity: &crate::sim::game_entity::GameEntity,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     rules_context: Option<(
@@ -301,14 +233,48 @@ fn query_flight_predicate(
     high: bool,
 ) -> bool {
     if let Some(moving) = missile_flight_override(entity, rules_context) {
+        return moving == high;
+    }
+    if !entity.lifecycle.cell_marked() {
+        return false;
+    }
+    // Fast path: when exact Z is in `[0, HIGH_FLIGHT_THRESHOLD_LEPTONS)`, off a
+    // bridge, on a grid whose signed cell levels are all non-negative (so any
+    // real cell's ground height is >= 0), and `find_world` confirms a real cell
+    // (so `lookup_world` would not stamp `SharedCellDummy`), `z - surface <= z
+    // < HIGH_FLIGHT_THRESHOLD_LEPTONS` holds without loading the cell array.
+    if let Some(z) = entity.position.exact_z_leptons()
+        && (0..crate::util::lepton::HIGH_FLIGHT_THRESHOLD_LEPTONS as i32).contains(&z)
+        && !entity.on_bridge()
+        && let Some(cells) = cells
+        && cells.terrain().level_span_min() >= 0
+    {
+        let xy = super::ground_pose::position_world_xy(&entity.position);
+        if cells.find_world(xy[0], xy[1]).is_some() {
+            return !high;
+        }
+    }
+    let height = queried_flight_height(entity, cells);
+    (height >= crate::util::lepton::HIGH_FLIGHT_THRESHOLD_LEPTONS as i32) == high
+}
+
+/// [`is_high_flying_in_query`] (`high`) or [`is_low_flying_in_query`] with
+/// the height [`queried_flight_height`] gives from `height`, which runs only
+/// when the predicate reads it: a caller asking again may keep the height.
+pub(crate) fn flight_predicate_with(
+    entity: &crate::sim::game_entity::GameEntity,
+    rules_context: Option<(
+        &crate::rules::ruleset::RuleSet,
+        &crate::sim::intern::StringInterner,
+    )>,
+    high: bool,
+    height: impl FnOnce() -> i32,
+) -> bool {
+    if let Some(moving) = missile_flight_override(entity, rules_context) {
         // Aircraft41B920 returns moving; Aircraft41B980 returns !moving.
         return moving == high;
     }
-    object_flight_predicate(
-        entity.lifecycle.cell_marked(),
-        || queried_flight_height(entity, cells),
-        high,
-    )
+    object_flight_predicate(entity.lifecycle.cell_marked(), height, high)
 }
 
 /// Shared Object virtual+50/+54 (5F6B60/5F6B90), after class overrides.
@@ -429,6 +395,17 @@ pub(crate) fn update_fly_height(
     output
 }
 
+/// Fly `+0x34`: the Fly holds a move request. MoveTo sets it; only a
+/// landing at its destination (`0x004CEF5F`) and Stop clear it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fly_moving(entity: &crate::sim::game_entity::GameEntity) -> bool {
+    entity
+        .locomotor
+        .as_ref()
+        .and_then(|locomotor| locomotor.fly_runtime())
+        .is_some_and(crate::sim::movement::fly_height::FlyRuntime::moving)
+}
+
 #[cfg(all(test, any(tests_sim_movement, tests_sim_a_b)))]
 pub(crate) mod tests {
     use super::*;
@@ -436,16 +413,6 @@ pub(crate) mod tests {
     use crate::sim::game_entity::GameEntity;
     use crate::sim::movement::locomotor::{AirMovePhase, LocomotorState};
     use crate::util::fixed_math::SIM_ONE;
-
-    /// Fly `+0x34`: the Fly holds a move request. MoveTo sets it; only a
-    /// landing at its destination (`0x004CEF5F`) and Stop clear it.
-    pub(crate) fn fly_moving(entity: &GameEntity) -> bool {
-        entity
-            .locomotor
-            .as_ref()
-            .and_then(|locomotor| locomotor.fly_runtime())
-            .is_some_and(crate::sim::movement::fly_height::FlyRuntime::moving)
-    }
 
     #[test]
     fn unit_over_a_depressed_lane_is_grounded_on_the_bridge() {
@@ -478,14 +445,14 @@ pub(crate) mod tests {
         let mut entity = GameEntity::test_default(1, "ORCA", "Americans", 10, 10);
         entity.locomotor = Some(make_fly_loco());
         sim.substrate.entities.insert(entity);
-        *sim.interner = crate::sim::intern::test_interner();
+        sim.interner = crate::sim::intern::test_interner();
 
         let ok = crate::sim::world::Simulation::move_air_coordinate(
             &mut sim.interner,
             &sim.session,
             &mut sim.substrate,
             &mut sim.sound_events,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             1,
             crate::sim::movement::target_cell_coord(20, 15, None),
             None,
@@ -508,7 +475,7 @@ pub(crate) mod tests {
         // Should trigger ascending.
         let loco = e.locomotor.as_ref().expect("has loco");
         assert_eq!(
-            loco.air_phase(current_fly_height(e, sim.resolved_terrain.as_ref())),
+            loco.air_phase(current_fly_height(e, sim.map.resolved_terrain.as_ref())),
             AirMovePhase::Ascending
         );
     }
@@ -571,7 +538,7 @@ pub(crate) mod tests {
             e.locomotor
                 .as_ref()
                 .unwrap()
-                .air_phase(current_fly_height(e, sim.resolved_terrain.as_ref())),
+                .air_phase(current_fly_height(e, sim.map.resolved_terrain.as_ref())),
             AirMovePhase::Landed
         );
     }
@@ -582,14 +549,14 @@ pub(crate) mod tests {
         let mut entity = GameEntity::test_default(1, "ORCA", "Americans", 10, 10);
         entity.locomotor = Some(make_fly_loco());
         sim.substrate.entities.insert(entity);
-        *sim.interner = crate::sim::intern::test_interner();
+        sim.interner = crate::sim::intern::test_interner();
 
         let ok = crate::sim::world::Simulation::move_air_coordinate(
             &mut sim.interner,
             &sim.session,
             &mut sim.substrate,
             &mut sim.sound_events,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             1,
             crate::sim::movement::target_cell_coord(10, 10, None),
             None,

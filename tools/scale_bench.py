@@ -8,7 +8,7 @@ Usage (from the checkout root, Python >= 3.12, `RA2_DIR` set):
     python -m tools.scale_bench hashes           # equal state hashes across thread counts and runs
     python -m tools.scale_bench --runs 5 --json target/scale/bench.json
 
-docs/scale-benchmark.md defines the battle and what is timed. In short: the
+docs/en/scale-benchmark.md defines the battle and what is timed. In short: the
 battle is a map (`tools.scale_map --battle`), played as an ordinary skirmish of
 one local house and 29 computer houses; `sim-bench --scenario battle` plays it
 without a window and times every simulation tick, and the game itself plays it
@@ -92,9 +92,11 @@ def write_map() -> Path:
 
 @contextmanager
 def quiet_machine(wait_seconds: float) -> Iterator[None]:
-    """Hold the shared build lock, taken once no Cargo or rustc is running."""
+    """Drain compilations and the test executables released by their runners."""
     store, _ = cargo_run.build_store(ROOT)
+    deadline = time.monotonic() + wait_seconds
     with cargo_run.build_lock(store / 'cargo.lock', wait_seconds):
+        cargo_run.drain_recorded_tests(store, deadline)
         yield
 
 

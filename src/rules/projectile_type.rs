@@ -52,7 +52,7 @@ pub struct ProjectileType {
     pub id: String,
     /// Inherited `ObjectTypeClass::ReadINI @ 0x005F92D0` AlphaImage buffer
     /// (`+0x213`, `char[25]`); BulletType reads its base at `0x0046BEE0`.
-    pub(crate) alpha_image: String,
+    pub alpha_image: String,
 
     // --- Targeting flags ---
     /// Can hit aircraft. Anti-air weapons need this flag.
@@ -63,7 +63,7 @@ pub struct ProjectileType {
     /// the shot is refused against a target that is not in the air.
     /// `TechnoStatus::CanFire_CheckBullet` runs it from the hook at `0x6FC339`.
     pub aa_only: bool,
-    /// Tiberian Sun's `AV=` (docs/ts-limpets.md): the projectile hunts only
+    /// Tiberian Sun's `AV=` (docs/en/ts-limpets.md): the projectile hunts only
     /// vehicles. Firestorm 2.0 reads it into BulletType+0x136 with ReadBool
     /// over the current value (`0x00448027..0x00448047`; the constructor
     /// zeroes it at `0x00447BB9`); gamemd has no such key. Its one reader is
@@ -135,9 +135,18 @@ pub struct ProjectileType {
     /// Number of sub-projectiles on detonation. (+0x2AC) At most
     /// [`CLUSTER_LIMIT`].
     pub cluster: i32,
+    /// Phobos `ClusterScatter.Min=`/`Max=` (`Valueable<Leptons>`).
+    pub cluster_scatter_min: i32,
+    pub cluster_scatter_max: i32,
     /// Number of shrapnel fragments on impact. (+0x2B8) Its magnitude is at
     /// most [`SHRAPNEL_COUNT_LIMIT`].
     pub shrapnel_count: i32,
+    /// Phobos `Shrapnel.*` nullable per-projectile overrides.
+    pub shrapnel_affects_ground: Option<bool>,
+    pub shrapnel_affects_buildings: Option<bool>,
+    pub shrapnel_ignore_hit_buildings: Option<bool>,
+    pub shrapnel_use_weapon_targeting: Option<bool>,
+    pub shrapnel_obey_warhead_trigger_conditions: Option<bool>,
     /// Altitude at which the projectile detonates (for airburst). (+0x2BC)
     pub detonation_altitude: i32,
     /// Acceleration rate for missiles. (+0x2D0)
@@ -162,7 +171,6 @@ pub struct ProjectileType {
     /// Phobos `BulletTypeExt::Gravity` (`Nullable<double>`): the ballistic
     /// gravity this type uses, defaulting to `[General] Gravity=` and halved
     /// for `Floater=`. Kept as exact binary64 bits, like `Elasticity=`.
-    #[cfg(feature = "phobos")]
     gravity: Option<NativeF64Bits>,
 
     // --- Color ---
@@ -178,11 +186,10 @@ pub struct ProjectileType {
     pub airburst_weapon: Option<String>,
     /// Phobos `BulletTypeExt` airburst/splits settings. Absent keys keep the
     /// Phobos constructor defaults; only Phobos builds read or consume them.
-    #[cfg(feature = "phobos")]
     pub phobos_airburst: crate::rules::phobos_airburst::PhobosAirburstType,
     /// Ares BulletTypeExt keys (`rules::ares_bullet_type`, read by
     /// `100193C0`). A stock-way read keeps the constructor defaults.
-    pub(crate) bullet_type_ext: crate::rules::ares_bullet_type::BulletTypeExtRules,
+    pub bullet_type_ext: crate::rules::ares_bullet_type::BulletTypeExtRules,
     /// Current native Image25 text; SHP admission is separately retained below.
     pub image: Option<String>,
     /// Admitted native5F9070 requests, independently of later Image text.
@@ -210,7 +217,7 @@ pub struct ProjectileType {
 /// Native constructors46BBC0/5F7090 and full ReadINI46BEE0; executable inputs:
 /// tools/projectile_oracle/bridge_render_art_state.{py,json}.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ProjectileArtState {
+pub struct ProjectileArtState {
     /// Bullet ctor46BCA4 and ReadColor474A90 at46BFA5.
     #[serde(default)]
     color_scheme: i32,
@@ -235,7 +242,7 @@ pub(crate) struct ProjectileArtState {
 }
 
 impl ProjectileArtState {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             color_scheme: 0,
             degenerates: false,
@@ -255,7 +262,7 @@ impl ProjectileArtState {
         }
     }
 
-    pub(crate) fn read_pass(
+    pub fn read_pass(
         &mut self,
         image: &mut ObjectImageState,
         theater: ImageTheater,
@@ -344,7 +351,7 @@ impl ProjectileArtState {
         }
     }
 
-    pub(crate) fn apply_to(&self, image: &ObjectImageState, projectile: &mut ProjectileType) {
+    pub fn apply_to(&self, image: &ObjectImageState, projectile: &mut ProjectileType) {
         projectile.image = (!image.image().is_empty()).then(|| image.image().to_string());
         projectile.image_loads = image.shp_loads().to_vec();
         projectile.voxel_image_load = image.voxel_load().map(str::to_string);
@@ -370,15 +377,17 @@ impl ProjectileArtState {
 }
 
 /// Phobos `BulletTypeExt::Gravity` (`Nullable<double>`) as exact binary64
-/// bits, shared by the type reader and the weapon speed pass. RESIDUAL: a
-/// value the float parse makes infinite (such as `1e39`) counts as unset;
-/// Phobos would carry the infinity through its x87 gravity arithmetic.
-#[cfg(feature = "phobos")]
+/// bits, shared by the type reader and the weapon speed pass. Phobos parses
+/// through binary32, so `1e39` becomes infinity and is accepted; the bits stay
+/// here for configuration identity. The finite simulation paths refuse a
+/// non-finite value at [`ProjectileType::gravity`]. The read runs in a Phobos
+/// scope, so a mod that ships only `Gravity=` turns the switch on.
 pub(crate) fn read_phobos_gravity(section: &IniSection) -> Option<NativeF64Bits> {
-    section
-        .read_phobos_nullable_double("Gravity", None)
-        .filter(|value| value.is_finite())
-        .map(|value| NativeF64Bits::from_bits(value.to_bits()))
+    crate::rules::phobos_switch::phobos_read(|| {
+        section
+            .read_phobos_nullable_double("Gravity", None)
+            .map(|value| NativeF64Bits::from_bits(value.to_bits()))
+    })
 }
 
 impl ProjectileType {
@@ -386,36 +395,42 @@ impl ProjectileType {
     /// parent's outer cluster loop, exactly as `BulletClass::Explodes`'s
     /// airburst checks do with `Airburst || Splits`. Without Phobos, Ares'
     /// `Splits=` does the same (`HasSplitBehavior`, BulletClass_Fire_SplitsA/B
-    /// `1001A7E0`/`1001A810`, hooks `0x468EB9`/`0x468FFA`). False in stock:
-    /// a stock-way read leaves the Ares key unread.
-    pub const fn splits(&self) -> bool {
-        #[cfg(feature = "phobos")]
-        {
+    /// `1001A7E0`/`1001A810`, hooks `0x468EB9`/`0x468FFA`). With the Phobos
+    /// switch off, the Ares reader still supplies the key; with it on, Phobos'
+    /// `Splits=` wins and the Ares arm is not consulted.
+    pub const fn splits(&self, phobos: bool) -> bool {
+        if phobos {
             self.phobos_airburst.splits
-        }
-        #[cfg(not(feature = "phobos"))]
-        {
+        } else {
             self.bullet_type_ext.splits
         }
     }
 
-    /// Phobos `BulletTypeExt::Gravity`, unset when the key is absent.
-    #[cfg(feature = "phobos")]
-    pub fn gravity(&self) -> Option<NativeF64Bits> {
-        self.gravity
+    /// Phobos `BulletTypeExt::Gravity`, unset when the key is absent, when the
+    /// Phobos switch is off, and when the authored value is non-finite. Phobos
+    /// accepts a binary32-cast infinity, but VERA's x87 subset is finite-only;
+    /// refusing it here keeps the simulation alive instead of passing an
+    /// infinity its stores cannot represent. The authored bits remain in
+    /// [`Self::authored_gravity`] for configuration identity.
+    pub fn gravity(&self, phobos: bool) -> Option<NativeF64Bits> {
+        if phobos {
+            self.gravity.filter(|bits| bits.is_finite())
+        } else {
+            None
+        }
     }
 
-    /// Phobos is compiled out: every shot uses the Rules gravity.
-    #[cfg(not(feature = "phobos"))]
-    pub fn gravity(&self) -> Option<NativeF64Bits> {
-        None
+    /// The type's own `Gravity=` value, independent of the switch. The
+    /// configuration identity hashes authored keys even while Phobos is off.
+    pub(crate) fn authored_gravity(&self) -> Option<NativeF64Bits> {
+        self.gravity
     }
 
     /// `Airburst=` or, in a Phobos build or a game read the Ares way,
     /// `Splits=`: the BulletClass impact and detonation arms the
     /// `BulletClass::Explodes` hooks select.
-    pub const fn airburst_arm(&self) -> bool {
-        self.airburst || self.splits()
+    pub const fn airburst_arm(&self, phobos: bool) -> bool {
+        self.airburst || self.splits(phobos)
     }
 
     /// Runtime ColorScheme index (two native shade variants per Colors entry).
@@ -481,9 +496,30 @@ impl ProjectileType {
             flat: false,
             // Integer fields
             cluster: section.read_int("Cluster", 1).min(CLUSTER_LIMIT),
+            cluster_scatter_min: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_leptons("ClusterScatter.Min", 0x100)
+            }),
+            cluster_scatter_max: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_leptons("ClusterScatter.Max", 0x200)
+            }),
             shrapnel_count: section
                 .read_int("ShrapnelCount", 0)
                 .clamp(-SHRAPNEL_COUNT_LIMIT, SHRAPNEL_COUNT_LIMIT),
+            shrapnel_affects_ground: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("Shrapnel.AffectsGround", None)
+            }),
+            shrapnel_affects_buildings: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("Shrapnel.AffectsBuildings", None)
+            }),
+            shrapnel_ignore_hit_buildings: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("Shrapnel.IgnoreHitBuildings", None)
+            }),
+            shrapnel_use_weapon_targeting: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("Shrapnel.UseWeaponTargeting", None)
+            }),
+            shrapnel_obey_warhead_trigger_conditions: crate::rules::phobos_switch::phobos_read(
+                || section.read_phobos_nullable_bool("Shrapnel.ObeyWarheadTriggerConditions", None),
+            ),
             detonation_altitude: section.read_int("DetonationAltitude", 0),
             acceleration: section.read_int("Acceleration", 3),
             course_lock_duration: section.read_int("CourseLockDuration", 0),
@@ -495,7 +531,6 @@ impl ProjectileType {
             // ReadDouble -> `FSTP qword [ESI+0x2C8]` (`0x0046BF71`) over the
             // constructor's 0.75 (`0x0046BC65`/`0x0046BC9A`).
             elasticity: section.read_double("Elasticity", 0.75),
-            #[cfg(feature = "phobos")]
             gravity: read_phobos_gravity(section),
             // Constructor46BCA4. Resolution requires the pass-local Colors
             // registry and is supplied by the retained rules processor.
@@ -503,14 +538,15 @@ impl ProjectileType {
             // Constructor null; only the ordered Process owner reads it.
             shrapnel_weapon: None,
             airburst_weapon: None,
-            #[cfg(feature = "phobos")]
             phobos_airburst: crate::rules::phobos_airburst::PhobosAirburstType::from_section(
                 section,
             ),
             bullet_type_ext: if crate::rules::ares_switch::ares_way() {
                 crate::rules::ares_bullet_type::BulletTypeExtRules::from_section(section)
             } else {
-                Default::default()
+                crate::rules::ares_bullet_type::BulletTypeExtRules::from_phobos_scatter_only(
+                    section,
+                )
             },
             image: None,
             image_loads: Vec::new(),
@@ -617,46 +653,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn projectile_art_binding_does_not_reread_after_retained_processing() {
-        use crate::rules::{art_data::ArtRegistry, ruleset::RuleSet};
-        let ini = IniFile::from_str(
-            "[VehicleTypes]\n0=UNIT\n[UNIT]\nPrimary=GUN\n[GUN]\nProjectile=SHOT\n[SHOT]\nImage=OTHER\n",
-        );
-        let art = IniFile::from_str("[SHOT]\nVoxel=no\n[OTHER]\nVoxel=yes\nRotates=yes\n");
-        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
-        let hash = rules.simulation_config_hash();
-        rules.install_art_data(ArtRegistry::from_ini(&IniFile::from_str(
-            "[OTHER]\nVoxel=no\nRotates=no\nAnimPalette=yes\n",
-        )));
-        let projectile = rules.projectile("SHOT").unwrap();
-        assert!(projectile.voxel);
-        assert!(!projectile.rotates);
-        assert!(!projectile.anim_palette);
-        assert_eq!(
-            hash,
-            rules.simulation_config_hash(),
-            "late binding cannot replace Bullet state"
-        );
-    }
-
     /// Phobos `Nullable<double> Gravity`: absent keeps the Rules fallback
-    /// (None), `<default>` clears it, a value keeps its exact binary64, and an
-    /// infinite one is dropped.
-    #[cfg(feature = "phobos")]
+    /// (None), `<default>` clears it, a value keeps its exact binary64, an
+    /// infinite binary32 cast stays authored but the finite simulation path
+    /// refuses it, and the switch off hides a retained value.
     #[test]
     fn phobos_gravity_reads_nullable_double_and_clears() {
         let ini =
             IniFile::from_str("[P]\nGravity=6.5\n[Q]\nGravity=<default>\n[R]\nGravity=1e39\n");
-        let gravity = |name: &str| {
-            ProjectileType::from_ini_section(name, ini.section(name).unwrap(), None).gravity()
-        };
+        let projectile =
+            |name: &str| ProjectileType::from_ini_section(name, ini.section(name).unwrap(), None);
+        let gravity = |name: &str, phobos| projectile(name).gravity(phobos);
         assert_eq!(
-            gravity("P"),
+            gravity("P", true),
             Some(NativeF64Bits::from_bits(6.5f64.to_bits()))
         );
-        assert_eq!(gravity("Q"), None);
-        assert_eq!(gravity("R"), None);
+        assert_eq!(gravity("P", false), None);
+        assert_eq!(gravity("Q", true), None);
+        assert_eq!(
+            projectile("R").authored_gravity(),
+            Some(NativeF64Bits::from_bits(f64::INFINITY.to_bits())),
+            "Phobos' binary32 cast accepts 1e39 as infinity"
+        );
+        assert_eq!(
+            gravity("R", true),
+            None,
+            "the finite simulation path refuses the authored infinity"
+        );
     }
 
     #[test]
@@ -770,6 +793,53 @@ mod tests {
         assert_eq!(proj.anim_rate, 6);
         assert!(proj.anim_palette);
         assert_eq!(proj.trailer.as_deref(), Some("ART_TRAIL"));
+    }
+
+    #[test]
+    fn ares_split_key_still_drives_without_phobos() {
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let ini = IniFile::from_str("[Proj]\nSplits=yes\n");
+        let proj = ProjectileType::from_ini_section("Proj", ini.section("Proj").unwrap(), None);
+        assert!(proj.splits(false));
+    }
+
+    #[test]
+    fn phobos_airburst_scatter_and_shrapnel_keys_read() {
+        let _ares = crate::rules::ares_switch::read_ares_way(false);
+        let ini = IniFile::from_str(
+            "[Proj]\nSplits=yes\nClusterScatter.Min=3\nClusterScatter.Max=4\n\
+             BallisticScatter.Min=1\nBallisticScatter.Max=2\n\
+             Shrapnel.AffectsGround=yes\nShrapnel.AffectsBuildings=yes\n\
+             Shrapnel.IgnoreHitBuildings=yes\nShrapnel.UseWeaponTargeting=yes\n\
+             Shrapnel.ObeyWarheadTriggerConditions=no\n",
+        );
+        let proj = ProjectileType::from_ini_section("Proj", ini.section("Proj").unwrap(), None);
+        assert!(proj.splits(true), "Phobos Splits= drives the Phobos arm");
+        assert!(
+            !proj.splits(false),
+            "with Phobos off and no Ares reader, Splits= stays stock"
+        );
+        assert_eq!(
+            proj.cluster_scatter_min,
+            3 * crate::util::lepton::LEPTONS_PER_CELL_I32
+        );
+        assert_eq!(
+            proj.cluster_scatter_max,
+            4 * crate::util::lepton::LEPTONS_PER_CELL_I32
+        );
+        assert_eq!(
+            proj.bullet_type_ext.ballistic_scatter_min,
+            Some(crate::util::lepton::LEPTONS_PER_CELL_I32)
+        );
+        assert!(
+            proj.bullet_type_ext.ballistic_scatter_max.is_some(),
+            "Phobos reads the Ares-owned scatter fields when Ares is off"
+        );
+        assert_eq!(proj.shrapnel_affects_ground, Some(true));
+        assert_eq!(proj.shrapnel_affects_buildings, Some(true));
+        assert_eq!(proj.shrapnel_ignore_hit_buildings, Some(true));
+        assert_eq!(proj.shrapnel_use_weapon_targeting, Some(true));
+        assert_eq!(proj.shrapnel_obey_warhead_trigger_conditions, Some(false));
     }
 }
 

@@ -6,7 +6,9 @@
 //! the line. Rows hold the `[Skirmish] SlotNN` codes, then a start and a team:
 //! `Player=side,colour,start,team`, and `Slot01=type,side,colour,start,team`
 //! for each computer row the map shows, -2 standing for Random and for no
-//! team. The options keep their `[Skirmish]` key names.
+//! team, and the player's side -3 for Observer. The options keep their `[Skirmish]` key names. `[Last Setup]` also
+//! says whether RA2 Mode left it (`RA2Mode=`): the two editions seat their
+//! computers on different teams, and one file serves both.
 //!
 //! The Setups page keeps each setup the player names in a `[Setup <name>]`
 //! section of the same format, with `Mode=` (the game mode's id) and
@@ -34,6 +36,10 @@ use super::{
 };
 
 pub(super) const FILE_NAME: &str = "SkirmishSetups.ini";
+/// `Player=`'s side when the player watches: the network rooms' Observer
+/// item data. Only the player's row takes it; a build from before Observer
+/// reads it as Random.
+const OBSERVER_ITEM_DATA: i32 = -3;
 const LAST_SETUP_SECTION: &str = "Last Setup";
 const NAMED_SETUP_PREFIX: &str = "Setup ";
 
@@ -41,6 +47,9 @@ const NAMED_SETUP_PREFIX: &str = "Setup ";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LastSetup {
     pub(super) map: String,
+    /// Whether RA2 Mode left it; a file from before `RA2Mode=` reads as
+    /// Yuri's Revenge, whose team defaults both editions used then.
+    pub(super) ra2: bool,
     pub(super) setup: SkirmishSavedSetup,
 }
 
@@ -63,13 +72,17 @@ pub(super) fn read_last_setup(bytes: &[u8]) -> Option<LastSetup> {
     let section = ini.section(LAST_SETUP_SECTION)?;
     Some(LastSetup {
         map: section.read_string("Map", "", 0x400),
+        ra2: section.read_bool("RA2Mode", false),
         setup: read_setup(section)?,
     })
 }
 
 /// The file with `[Last Setup]` holding `last` and every other section kept.
 pub(super) fn write_last_setup(file: &[u8], last: &LastSetup) -> Vec<u8> {
-    let mut values = vec![("Map".to_owned(), last.map.clone())];
+    let mut values = vec![
+        ("Map".to_owned(), last.map.clone()),
+        ("RA2Mode".to_owned(), yes_no(last.ra2).to_owned()),
+    ];
     values.extend(setup_values(&last.setup));
     replace_section(file, LAST_SETUP_SECTION, values)
 }
@@ -216,6 +229,18 @@ fn setup_values(setup: &SkirmishSavedSetup) -> Vec<(String, String)> {
             "HarvesterTruce",
             yes_no(setup.session.harvester_truce).to_owned(),
         ),
+        (
+            "NoHarvesterAutoAttack",
+            yes_no(setup.session.no_harvester_auto_attack).to_owned(),
+        ),
+        (
+            "UpgradeCrateLimit",
+            setup.session.upgrade_crate_limit.to_string(),
+        ),
+        (
+            "ExtraUpgradeCrates",
+            yes_no(setup.session.extra_upgrade_crates).to_owned(),
+        ),
     ] {
         values.push((key.to_owned(), value));
     }
@@ -260,6 +285,15 @@ fn read_setup(section: &IniSection) -> Option<SkirmishSavedSetup> {
             fog_of_war: section.read_bool("FogOfWar", session.fog_of_war),
             multi_engineer: section.read_bool("MultiEngineer", session.multi_engineer),
             harvester_truce: section.read_bool("HarvesterTruce", session.harvester_truce),
+            no_harvester_auto_attack: section
+                .read_bool("NoHarvesterAutoAttack", session.no_harvester_auto_attack),
+            upgrade_crate_limit: crate::sim::game_options::admitted_upgrade_crate_limit(
+                section
+                    .read_int("UpgradeCrateLimit", i32::from(session.upgrade_crate_limit))
+                    .into(),
+            ),
+            extra_upgrade_crates: section
+                .read_bool("ExtraUpgradeCrates", session.extra_upgrade_crates),
         },
     })
 }
@@ -272,10 +306,13 @@ fn read_seat(tokens: &[&str]) -> SkirmishSetupSeat {
             .map_or(RANDOM_ITEM_DATA, |token| crt_atoi(token))
     };
     SkirmishSetupSeat {
-        country: menu_country_from_item_data(number(0)).map_or(
-            SkirmishCountryChoice::Random,
-            SkirmishCountryChoice::Country,
-        ),
+        country: match number(0) {
+            OBSERVER_ITEM_DATA => SkirmishCountryChoice::Observer,
+            side => menu_country_from_item_data(side).map_or(
+                SkirmishCountryChoice::Random,
+                SkirmishCountryChoice::Country,
+            ),
+        },
         color: usize::try_from(number(1)).ok(),
         start: u8::try_from(number(2))
             .map_or(LaunchStartPosition::Auto, LaunchStartPosition::Position),
@@ -287,6 +324,7 @@ fn seat_value(seat: SkirmishSetupSeat) -> String {
     let country = match seat.country {
         SkirmishCountryChoice::Random => RANDOM_ITEM_DATA,
         SkirmishCountryChoice::Country(country) => menu_country_item_data(country),
+        SkirmishCountryChoice::Observer => OBSERVER_ITEM_DATA,
     };
     let color = seat
         .color
@@ -299,7 +337,7 @@ fn seat_value(seat: SkirmishSetupSeat) -> String {
     )
 }
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
     use crate::skirmish_launch::LaunchCountry;
@@ -359,6 +397,7 @@ mod tests {
         };
         let last = LastSetup {
             map: map_key("[TW] Death Trap;2.MAP"),
+            ra2: true,
             setup: SkirmishSavedSetup {
                 player: seat(
                     SkirmishCountryChoice::Country(LaunchCountry::from_country_index(8)),
@@ -400,6 +439,9 @@ mod tests {
                     fog_of_war: true,
                     multi_engineer: false,
                     harvester_truce: true,
+                    no_harvester_auto_attack: true,
+                    upgrade_crate_limit: 8,
+                    extra_upgrade_crates: true,
                 },
             },
         };
@@ -414,5 +456,8 @@ mod tests {
         let text = String::from_utf8(file).unwrap();
         assert_eq!(text.matches("[Last Setup]").count(), 1, "{text}");
         assert!(text.contains("[xmp27t8.map]"), "{text}");
+        // A file from before `RA2Mode=` was left in Yuri's Revenge.
+        let older = text.replace("RA2Mode=yes", "");
+        assert!(!read_last_setup(older.as_bytes()).unwrap().ra2);
     }
 }

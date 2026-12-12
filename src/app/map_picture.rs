@@ -1,7 +1,9 @@
 //! HD map previews: a sharp picture of the whole map in the Skirmish, LAN and
 //! online setup screens' preview boxes, drawn by VERA's own tactical renderer.
-//! VERA-only; gamemd shows the map's own `[PreviewPack]` picture, which stays
-//! when Options' HD Map Previews is off and while a map has no picture yet.
+//! VERA-only; gamemd shows the map's own `[PreviewPack]` picture, which shows
+//! when Options' HD Map Previews is off or a map's picture cannot be drawn.
+//! While the picture is drawn the box shows the map's own preview, or black
+//! in the picture's place for a map without one.
 //!
 //! The first time a map is shown, the menus start a hidden run of this
 //! executable (`--map-picture`, [`session`]) that loads the map as a quiet
@@ -9,13 +11,15 @@
 //! ([`placement`]), marks its ore yellow and its gems purple as map library
 //! previews do, and writes a PNG to `MapPreviews/<generation>/<sha256>.png`
 //! in the settings folder ([`pictures`]). The picture is kept by the map's
-//! SHA-256, so every map with the same bytes, under any name, shares it.
+//! SHA-256, so every map with the same bytes, under any name, shares it; one
+//! that does not decode is removed ([`read_kept_png`]), so a run can draw it
+//! again.
 //! Every later build shows it until the pictures' version changes, so a new
 //! build never waits for it; each game folder keeps its own
 //! ([`generation_folder`]). Showing the
 //! preview's place in the preview's shape lets the menus fit the picture in
-//! the very rectangle the preview filled, so the map and its start markers
-//! stay put when the picture replaces it.
+//! the very rectangle the preview fills, so the map and its start markers
+//! stay put when the picture replaces the preview there.
 //!
 //! The run is a separate process because loading a map changes process-wide
 //! tables a live game must not see, and it keeps the menus responsive.
@@ -25,15 +29,23 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
-pub(crate) mod canvas;
+pub mod canvas;
 mod pictures;
-mod placement;
-pub(crate) mod session;
+pub mod placement;
 
-pub(crate) use pictures::{MapPictures, picture_for_map, poll, stop_for_exit};
+pub use pictures::{MapPictures, drawing_map, stop_for_exit};
 
 /// The switch that starts a hidden map-picture run.
 const FLAG: &str = "--map-picture";
+/// Android: where the menus leave a request for the `:mappic` helper,
+/// relative to the app's folder, which both processes take as their working
+/// directory (`entry::adopt_android_data_dir`): the arguments a desktop run is
+/// started with ([`MapPictureRequest::run_args`]), one to a line. The helper
+/// deletes it once it holds its lock ([`take_request_file`]).
+pub const HELPER_REQUEST: &str = "tmp/mappic-request";
+/// Android: the lock a helper holds until its process ends
+/// ([`hold_helper_lock`]).
+const HELPER_LOCK: &str = "tmp/mappic.lock";
 /// The longest a run lives, however it hangs: past it the run ends itself,
 /// so no run outlives the game that started it for long.
 const LIFETIME: std::time::Duration = std::time::Duration::from_secs(150);
@@ -62,12 +74,12 @@ pub struct MapPictureRequest {
     /// Where the start markers' JSON goes, when asked ([`session`]).
     markers: Option<PathBuf>,
     /// The parent game's temporary mod files, borrowed for this picture.
-    pub(crate) prepared_mod: Option<PathBuf>,
+    pub prepared_mod: Option<PathBuf>,
 }
 
 /// The world rectangle a picture shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PictureArea {
+pub enum PictureArea {
     /// Where the map's own preview shows the map ([`placement`]), in the
     /// preview's shape; when it matches no place, `[Header]`'s preview
     /// rectangle, over which the setup screens place the start markers, or
@@ -92,6 +104,138 @@ impl MapPictureRequest {
     }
 }
 
+impl MapPictureRequest {
+    /// The map as the menus name it.
+    pub fn map(&self) -> &str {
+        &self.map
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn area(&self) -> PictureArea {
+        self.area
+    }
+
+    pub fn max_size(&self) -> (u32, u32) {
+        self.max_size
+    }
+
+    pub fn output(&self) -> &Path {
+        &self.output
+    }
+
+    pub fn markers(&self) -> Option<&Path> {
+        self.markers.as_deref()
+    }
+
+    /// The mod a run draws with: the switch it was started with, or with
+    /// `--prepared-mod` the selected mod's files its parent game prepared,
+    /// borrowed for this picture.
+    pub fn take_mod_switch(
+        &mut self,
+        switch: Option<crate::app::mods::ModSwitch>,
+    ) -> Result<Option<crate::app::mods::ModSwitch>> {
+        use crate::app::mods::ModSwitch;
+        let Some(prepared) = self.prepared_mod.take() else {
+            return Ok(switch);
+        };
+        let Some(ModSwitch::Use(folder)) = switch else {
+            bail!("--prepared-mod needs a selected mod");
+        };
+        Ok(Some(ModSwitch::Picture { folder, prepared }))
+    }
+}
+
+/// Android: draw `request` with the `:mappic` helper process, which reads it
+/// from [`HELPER_REQUEST`] with the game's mod switch (`Mods::child_args`) and
+/// runs the hidden map-picture run.
+pub fn start_helper(request: &MapPictureRequest, mod_args: &[OsString]) -> Result<()> {
+    let path = Path::new(HELPER_REQUEST);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let ra2 = crate::util::ra2_launch::enabled();
+    write_request_file(path, &request.run_args(mod_args, ra2))?;
+    ensure!(
+        crate::util::mappic::start(),
+        "the map-picture helper could not be started"
+    );
+    Ok(())
+}
+
+/// A run's arguments for the Android helper, one to a line.
+fn write_request_file(path: &Path, args: &[OsString]) -> Result<()> {
+    let mut text = String::new();
+    for arg in args {
+        let arg = arg
+            .to_str()
+            .context("a map-picture argument is not valid UTF-8")?;
+        ensure!(
+            !arg.contains(['\n', '\r']),
+            "a map-picture argument holds a line break"
+        );
+        text.push_str(arg);
+        text.push('\n');
+    }
+    std::fs::write(path, text).with_context(|| format!("write {}", path.display()))
+}
+
+/// Take the arguments the menus left for the helper ([`write_request_file`]):
+/// read them and delete the file, so the menus can tell this helper's end
+/// ([`helper_done_with_request`]). The helper holds its lock first.
+pub fn take_request_file(path: &Path) -> Result<Vec<OsString>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if let Err(error) = std::fs::remove_file(path) {
+        // The menus then see this helper's end only by its picture or their
+        // time limit.
+        log::warn!(
+            "The map-picture helper cannot take {}: {error}",
+            path.display()
+        );
+    }
+    Ok(text.lines().map(OsString::from).collect())
+}
+
+/// Android: hold the helper lock for the rest of this process's life. The
+/// system lets go of it when the process ends, and only then do the menus
+/// start the next helper ([`helper_ended`]): a start that reached this process
+/// while it ended would run in it and be lost with it.
+pub fn hold_helper_lock() {
+    match open_helper_lock().and_then(|file| file.lock().map(|()| file)) {
+        // Never closed: the lock lasts as long as the process.
+        Ok(file) => std::mem::forget(file),
+        Err(error) => log::warn!("The map-picture helper cannot hold {HELPER_LOCK}: {error}"),
+    }
+}
+
+/// Android: whether the helper started for the last request is over, with or
+/// without a picture: it took the request ([`take_request_file`]) while it
+/// held its lock, and the lock is free again.
+pub fn helper_done_with_request() -> bool {
+    !Path::new(HELPER_REQUEST).exists() && helper_ended()
+}
+
+/// Android: whether no helper process lives, so a start makes a fresh one
+/// ([`hold_helper_lock`]).
+pub fn helper_ended() -> bool {
+    match open_helper_lock() {
+        Ok(file) => !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        // No helper made it yet; and a lock that fails otherwise must not stop
+        // the pictures for good.
+        Err(_) => true,
+    }
+}
+
+fn open_helper_lock() -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(HELPER_LOCK)
+}
+
 /// Whether these process arguments start a map-picture run. Checked before
 /// anything else so the run logs to its own file.
 pub fn is_invocation<I>(args: I) -> bool
@@ -113,7 +257,7 @@ pub fn watch_lifetime() {
 }
 
 /// The run's arguments, flag first, as the menus write them.
-pub(crate) fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
+pub fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
     let mut args = args.into_iter();
     ensure!(
         args.next().as_deref() == Some(OsStr::new(FLAG)),
@@ -213,6 +357,20 @@ impl MapPictureRequest {
         }
         args
     }
+
+    /// The whole run the menus start: its own arguments, by which it is known
+    /// ([`is_invocation`]), then the switch that gives it the game's mod
+    /// (`Mods::child_args`), which start-up takes out first, and with `ra2`
+    /// the game's edition (`util::ra2_launch::enabled`): RA2 Mode reads other
+    /// rules and theaters.
+    pub fn run_args(&self, mod_args: &[OsString], ra2: bool) -> Vec<OsString> {
+        let mut args = self.args();
+        args.extend_from_slice(mod_args);
+        if ra2 {
+            args.push("-ra2".into());
+        }
+        args
+    }
 }
 
 /// Where a map's picture is kept in its build's folder.
@@ -252,7 +410,7 @@ fn generation_folder(pictures: &Path, ra2_dir: &Path, mod_dir: Option<&Path>) ->
 }
 
 /// Write packed RGB as a PNG, whole or not at all.
-fn write_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<()> {
+pub fn write_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<()> {
     use image::ImageEncoder;
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png).write_image(
@@ -276,7 +434,29 @@ fn write_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<()> {
 /// A kept picture as RGBA, or None when it is missing or unreadable.
 fn read_png(path: &Path) -> Option<crate::map::preview::DecodedPreview> {
     let bytes = std::fs::read(path).ok()?;
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+    decode_png(path, &bytes)
+}
+
+/// [`read_png`] for the menus' look at a map's kept picture, which removes a
+/// file that does not decode, so it is read, and warned about, once: a run the
+/// menus ask for next starts without it, and neither the Android helper's
+/// polls nor the menus' later looks find it. Runs write whole pictures or none
+/// ([`write_png`]), so such a file is never one a run is writing.
+fn read_kept_png(path: &Path) -> Option<crate::map::preview::DecodedPreview> {
+    let bytes = std::fs::read(path).ok()?;
+    let picture = decode_png(path, &bytes);
+    if picture.is_none() {
+        match std::fs::remove_file(path) {
+            Ok(()) => log::info!("Removed the unreadable map picture {}", path.display()),
+            Err(error) => log::debug!("Could not remove {}: {error}", path.display()),
+        }
+    }
+    picture
+}
+
+/// `bytes`, read from the picture at `path`, as RGBA.
+fn decode_png(path: &Path, bytes: &[u8]) -> Option<crate::map::preview::DecodedPreview> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .inspect_err(|error| log::warn!("Unreadable map picture {}: {error}", path.display()))
         .ok()?
         .into_rgba8();
@@ -287,9 +467,26 @@ fn read_png(path: &Path) -> Option<crate::map::preview::DecodedPreview> {
     })
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_picture_that_does_not_decode_is_removed_and_a_good_one_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let corrupt = root.path().join("corrupt.png");
+        std::fs::write(&corrupt, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(read_kept_png(&corrupt).is_none());
+        assert!(!corrupt.exists(), "removed, so not read again");
+
+        let good = root.path().join("good.png");
+        write_png(&good, 1, 1, &[10, 20, 30]).unwrap();
+        let picture = read_kept_png(&good).expect("a whole picture reads");
+        assert_eq!((picture.width, picture.height), (1, 1));
+        assert!(good.exists());
+
+        assert!(read_kept_png(&root.path().join("missing.png")).is_none());
+    }
 
     #[test]
     fn run_arguments_round_trip_and_refuse_a_bad_digest() {
@@ -302,7 +499,7 @@ mod tests {
         assert_eq!(args.len(), 6, "the menus ask for nothing more");
         assert!(is_invocation(args.clone()));
         assert_eq!(parse_args(args.clone()).unwrap(), menus);
-        // A parent in RA2 Mode adds its switch (`pictures::start`).
+        // A parent in RA2 Mode adds its switch (`MapPictureRequest::run_args`).
         let mut ra2 = args.clone();
         ra2.push("-ra2".into());
         assert_eq!(parse_args(ra2).unwrap(), menus);
@@ -323,6 +520,63 @@ mod tests {
         let mut bad = args;
         bad[3] = "not-a-digest".into();
         assert!(parse_args(bad).is_err());
+    }
+
+    /// The Android helper reads the run the menus asked for with their mod's
+    /// prepared files and in their edition, as a desktop run gets them.
+    #[test]
+    fn a_helper_request_keeps_the_menus_mod_and_edition() {
+        use crate::app::mods::ModSwitch;
+        let folder =
+            std::env::temp_dir().join(format!("vera20k-mappic-request-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("mappic-request");
+        let menus = MapPictureRequest::for_menus(
+            "8_Normandy_2054.yrm".into(),
+            "a".repeat(64),
+            PathBuf::from("MapPreviews").join("x.png"),
+        );
+        let prepared = PathBuf::from("files/Mods/prepared");
+        let asked = MapPictureRequest {
+            prepared_mod: Some(prepared.clone()),
+            ..menus.clone()
+        };
+        let args = asked.run_args(&["--mod".into(), "Big Mod".into()], true);
+        write_request_file(&path, &args).unwrap();
+
+        let read = take_request_file(&path).unwrap();
+        assert!(read.iter().any(|arg| arg == "-ra2"), "RA2 Mode was lost");
+        let (switch, rest) = crate::app::mods::take_switch(read).unwrap();
+        let mut request = parse_args(rest).unwrap();
+        assert_eq!(
+            request.take_mod_switch(switch).unwrap(),
+            Some(ModSwitch::Picture {
+                folder: "Big Mod".into(),
+                prepared,
+            })
+        );
+        assert_eq!(request, menus);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The helper deletes the request it takes: a request gone and the lock
+    /// free is how the menus tell a helper that ended without a picture from
+    /// one not started yet.
+    #[test]
+    fn the_helper_takes_its_request() {
+        let folder =
+            std::env::temp_dir().join(format!("vera20k-mappic-take-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("mappic-request");
+        let args = vec![OsString::from(FLAG), OsString::from("a.map")];
+        write_request_file(&path, &args).unwrap();
+
+        assert_eq!(take_request_file(&path).unwrap(), args);
+        assert!(
+            !path.exists(),
+            "the request stayed for the menus to wait on"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

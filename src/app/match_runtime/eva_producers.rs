@@ -86,7 +86,7 @@
 //!   three sections, so they resolve to silence, as natively.
 //! - `BuildingClass::ReadFromINI 0x0044FD1A`, `GoOnline 0x00452355`,
 //!   `GoOffline 0x004523DE` (`EVA_BuildingOnLine/OffLine`, human house only):
-//!   `sim::building_power::go_building_online` / `go_building_offline`, called
+//!   `Simulation::go_building_online` / `go_building_offline`, called
 //!   for map-placed buildings (`sim::world::world_spawn`), `EventClass::Execute`
 //!   (`Command::SetBuildingOnLine`, queued by Ares' power mode,
 //!   `app::input::power_mode`; YR has no UI that queues it) and
@@ -124,7 +124,7 @@ use crate::rules::superweapon_type::SuperWeaponKind;
 use crate::sim::spy_infiltration::InfiltrationEffect;
 
 #[derive(Clone, Copy)]
-pub(crate) enum SuperWeaponEvaStage {
+pub enum SuperWeaponEvaStage {
     Ready,
     Activated,
     Detected,
@@ -134,7 +134,7 @@ pub(crate) enum SuperWeaponEvaStage {
 /// Launch10032FC3 select the retained EVA ordinal, when the Rules were read
 /// the Ares way (`ares`, `RuleSet::ares_form`). New handlers suppress stock
 /// fallbacks even for -1; unported stock redirects keep their old owner.
-pub(crate) fn resolved_superweapon_eva<'a>(
+pub fn resolved_superweapon_eva<'a>(
     sw: &'a crate::rules::superweapon_type::SuperWeaponType,
     stage: SuperWeaponEvaStage,
     stock: Option<&'static str>,
@@ -152,17 +152,17 @@ pub(crate) fn resolved_superweapon_eva<'a>(
 
 /// `EVA_NewRallyPointEstablished` (string `0x00818E58`), spoken at
 /// `0x00443A69` by the click handler.
-pub(crate) const EVA_NEW_RALLY_POINT_ESTABLISHED: &str = "EVA_NewRallyPointEstablished";
+pub const EVA_NEW_RALLY_POINT_ESTABLISHED: &str = "EVA_NewRallyPointEstablished";
 /// String `0x00819030`.
-pub(crate) const EVA_STRUCTURE_SOLD: &str = "EVA_StructureSold";
+pub const EVA_STRUCTURE_SOLD: &str = "EVA_StructureSold";
 /// String `0x00818F18`.
-pub(crate) const EVA_REPAIRING: &str = "EVA_Repairing";
+pub const EVA_REPAIRING: &str = "EVA_Repairing";
 /// String `0x00818FAC`.
-pub(crate) const EVA_BUILDING_CAPTURED: &str = "EVA_BuildingCaptured";
+pub const EVA_BUILDING_CAPTURED: &str = "EVA_BuildingCaptured";
 /// String `0x00818FC4` (a game Ares plays in plays the type's `LostEvaEvent`).
-pub(crate) const EVA_TECH_BUILDING_LOST: &str = "EVA_TechBuildingLost";
+pub const EVA_TECH_BUILDING_LOST: &str = "EVA_TechBuildingLost";
 /// String `0x00824B70`.
-pub(crate) const EVA_PLAYER_DEFEATED: &str = "EVA_PlayerDefeated";
+pub const EVA_PLAYER_DEFEATED: &str = "EVA_PlayerDefeated";
 /// String `0x008191E4`.
 const EVA_RADAR_SABOTAGED: &str = "EVA_RadarSabotaged";
 /// String `0x008191C4`.
@@ -189,7 +189,7 @@ const EVA_NEW_TECHNOLOGY_ACQUIRED: &str = "EVA_NewTechnologyAcquired";
 /// 7 → `0x842470`, 8 → `0x84242C`, 9 → `0x842414`, 10 → `0x8424A4`,
 /// 11 → `0x8423FC`. `SuperClass::AI_Charging` (call site `0x006CC179`)
 /// shares the same case → string map.
-pub(crate) fn super_weapon_ready_event(kind: SuperWeaponKind) -> Option<&'static str> {
+pub fn super_weapon_ready_event(kind: SuperWeaponKind) -> Option<&'static str> {
     Some(match kind {
         SuperWeaponKind::MultiMissile => "EVA_NuclearMissileReady",
         SuperWeaponKind::IronCurtain => "EVA_IronCurtainReady",
@@ -229,7 +229,7 @@ pub(crate) fn super_weapon_ready_event(kind: SuperWeaponKind) -> Option<&'static
 /// `[SuperWeaponTypes]` order puts NukeSpecial, IronCurtainSpecial,
 /// LightningStormSpecial, ChronoSphereSpecial, ..., PsychicDominatorSpecial
 /// (7), ..., GeneticConverterSpecial (9) on exactly those slots.
-pub(crate) fn super_weapon_detected_event(
+pub fn super_weapon_detected_event(
     kind: SuperWeaponKind,
     list_index: usize,
 ) -> Option<&'static str> {
@@ -262,7 +262,7 @@ pub(crate) fn super_weapon_detected_event(
 /// - `0x004468E7 MOV EAX,[0xA8B238]` — `GameMode == 0` (campaign) → silent;
 /// - `0x004468FA..0x00446935` — the superweapon's `AuxBuilding=` is set and
 ///   the building's owner owns none of it → silent.
-pub(crate) fn super_weapon_detected_allowed(
+pub fn super_weapon_detected_allowed(
     alliances: &HouseAllianceMap,
     owner_name: &str,
     local_name: &str,
@@ -286,7 +286,7 @@ pub(crate) fn super_weapon_detected_allowed(
 /// any other building says `EVA_BuildingCaptured` once the radar event was
 /// accepted (`0x0044847C`) — for whichever side is local (the outer gate
 /// `0x004483C6/0x004483D1` already required one of them to be).
-pub(crate) fn capture_eva_events(
+pub fn capture_eva_events(
     tech_building: bool,
     radar_accepted: bool,
     capture_eva_event: Option<&str>,
@@ -317,7 +317,7 @@ pub(crate) fn capture_eva_events(
 /// (`0x0045722F CreateRadarEvent(9)`), created only when the owner or the
 /// spy's house is local (`0x004571FE`, `0x0045720E`). The owner's Spy
 /// Satellite silences both radar lines (`0x0045726C`, `0x004572A2`).
-pub(crate) fn infiltration_eva_events(
+pub fn infiltration_eva_events(
     effect: InfiltrationEffect,
     radar_accepted: bool,
     local_is_owner: bool,
@@ -439,7 +439,7 @@ pub(crate) fn infiltration_eva_events(
 /// a `ResourceDestination=` (`Type+0x5ED`, stored by
 /// `TechnoTypeClass::ReadINI 0x007143FE`; stock refineries). The owner gate
 /// (`0x00443A3C CALL 0x0050B6F0`) is the caller's — the click is local.
-pub(crate) fn rally_point_announces(obj: &ObjectType) -> bool {
+pub fn rally_point_announces(obj: &ObjectType) -> bool {
     !obj.construction_yard && !obj.resource_destination
 }
 
@@ -711,348 +711,6 @@ mod tests {
         assert!(!rally_point_announces(
             rules.object("GAREFN").expect("GAREFN")
         ));
-    }
-
-    /// Supplied clear terrain, a stock ore patch and an idle healthy Yuri
-    /// base, with actual layered Battle/XMP03T4 rules and fixed retail art.
-    /// No type/weapon or Temporal state is patched; the attack reaches its
-    /// ordinary projectile.
-    fn retail_temporal_warning_runtime(
-        target_type: &str,
-    ) -> Option<(
-        crate::sim::runtime::SimRuntime,
-        crate::sim::intern::InternedId,
-        crate::sim::intern::InternedId,
-        u64,
-        u64,
-    )> {
-        use crate::sim::house_state::HouseState;
-        use crate::sim::overlay_grid::OverlayGrid;
-        use crate::sim::runtime::{SimResources, SimRuntime};
-        use crate::sim::world::Simulation;
-
-        let retail = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")?;
-        let rules = retail.rules;
-        let mut sim = Simulation::with_seed(0x4F93_E000);
-        sim.intern_rule_type_ids(&rules);
-        sim.resolve_type_handles(&rules);
-        sim.session_mut_for_test().set_game_mode(
-            crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
-        );
-        sim.session_mut_for_test()
-            .game_options_mut_for_test()
-            .short_game = false;
-        let local = sim.intern("YuriCountry");
-        let enemy = sim.intern("Americans");
-        for owner in [local, enemy] {
-            let side = rules
-                .country_side_index(sim.interner().resolve(owner))
-                .expect("the stock country has a Side")
-                .0;
-            let mut house = HouseState::new(owner, side, Some(owner), true, 50_000, 10);
-            house.project_country_mults(&rules, sim.interner());
-            sim.houses_mut_for_test().register(house);
-        }
-        sim.session_mut_for_test()
-            .set_current_house_for_test(Some(local));
-        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-        // A stock deployed Slave Miner packs up when its short scan finds
-        // no ore (SlaveManager6B0062). Supply map-like ore east of the
-        // target's 2x2 foundation, through the shared overlay/recalc owner,
-        // so ordinary slaves work while the real attacker closes in.
-        let ore_id = rules
-            .overlay_registry()
-            .id_for_name("TIB01")
-            .expect("stock ore overlay");
-        let mut ore = OverlayGrid::new(32, 32);
-        for ry in 19..=21 {
-            for rx in 23..=25 {
-                ore.place_overlay(rx, ry, ore_id, 11);
-                ore.recalculate_runtime_cell(
-                    sim.resolved_terrain_mut_for_test()
-                        .as_mut()
-                        .expect("arena terrain"),
-                    rules.overlay_registry(),
-                    (rx, ry),
-                );
-            }
-        }
-        *sim.overlay_grid_mut_for_test() = Some(ore);
-        *sim.fog_mut_for_test() = crate::sim::vision::FogState::new(32, 32);
-        sim.fog_mut_for_test().reveal_all_for_owner(local);
-        for (kind, rx) in [("YACNST", 4), ("YAPOWR", 12)] {
-            sim.spawn_object_at_height(kind, "YuriCountry", rx, 4, 0, 0, &rules)
-                .unwrap_or_else(|| panic!("healthy stock base prerequisite {kind}"));
-        }
-        let target = sim
-            .spawn_object_at_height(target_type, "YuriCountry", 20, 20, 0, 0, &rules)
-            .unwrap_or_else(|| panic!("healthy stock target {target_type}"));
-        // Outside the supplied base/target's sight during settlement. The
-        // real Attack command must bring this stock Teleport locomotor in.
-        let attacker = sim
-            .spawn_object_at_height("CLEG", "Americans", 6, 20, 0, 0, &rules)
-            .expect("stock hostile Chrono Legionnaire");
-        let resources = SimResources::new(rules);
-        Some((
-            SimRuntime {
-                simulation: sim,
-                resources: resources.into(),
-            },
-            local,
-            enemy,
-            target,
-            attacker,
-        ))
-    }
-
-    /// Original Temporal71B0CA -> House4F9491..4F9500 selects a deployed
-    /// Slave Miner's ore-miner line and skips the base siren. The ordinary
-    /// YAPOWR control keeps its base line/siren. This tests real attack/frame
-    /// producers and the existing app dispatcher; native movement cadence,
-    /// radar-array dedupe and physical audio output are separate evidence.
-    #[test]
-    fn retail_temporal_deployed_miner_warning_and_release_use_the_miner_cue() {
-        use crate::app::match_runtime::sound_dispatch::dispatch_sim_sound_events;
-        use crate::audio::events::{GameSoundEvent, SoundEventQueue};
-        use crate::sim::command::{Command, CommandEnvelope};
-        use crate::sim::radar::{RadarEventRequest, RadarEventType};
-        use crate::sim::world::{FrameEffects, SimSoundEvent, TickLane};
-
-        for (target_type, expected_miner, expected_radar, expected_eva, expected_siren) in [
-            (
-                "YAREFN",
-                true,
-                RadarEventType::HarvesterUnderAttack,
-                "EVA_OreMinerUnderAttack",
-                false,
-            ),
-            (
-                "YAPOWR",
-                false,
-                RadarEventType::BaseUnderAttack,
-                "EVA_OurBaseIsUnderAttack",
-                true,
-            ),
-        ] {
-            let Some((mut runtime, local, enemy, target, attacker)) =
-                retail_temporal_warning_runtime(target_type)
-            else {
-                return;
-            };
-            let health = runtime
-                .simulation
-                .entities()
-                .get(target)
-                .unwrap()
-                .health
-                .current();
-            for _ in 0..8 {
-                let due = runtime.simulation.take_due_commands();
-                let frame = runtime
-                    .advance_frame(&due, 67, TickLane::Ordinary, &mut FrameEffects::default())
-                    .expect("settled retail base frame");
-                assert!(
-                    frame
-                        .sound_events
-                        .iter()
-                        .all(|event| { !matches!(event, SimSoundEvent::UnderAttack { .. }) })
-                );
-            }
-            assert!(
-                !runtime
-                    .simulation
-                    .entities()
-                    .get(target)
-                    .unwrap()
-                    .is_warped_out()
-            );
-            let attack = CommandEnvelope::new(
-                enemy,
-                runtime.simulation.session().tick() + 1,
-                Command::Attack {
-                    attacker_id: attacker,
-                    target_id: target,
-                },
-            );
-            runtime.simulation.queue_command(attack.clone());
-            let mut attack_dispatched = false;
-            let mut notice_seen = false;
-            for _ in 0..1024 {
-                let due = runtime.simulation.take_due_commands();
-                let mut frame = runtime
-                    .advance_frame(&due, 67, TickLane::Ordinary, &mut FrameEffects::default())
-                    .expect("ordinary retail Temporal attack frame");
-                attack_dispatched |= frame
-                    .take_admitted_commands()
-                    .iter()
-                    .any(|command| command.payload == attack.payload);
-                let Some((miner, radar)) = frame.sound_events.iter().find_map(|event| {
-                    if let SimSoundEvent::UnderAttack {
-                        owner,
-                        miner,
-                        radar,
-                        ..
-                    } = event
-                        && *owner == local
-                    {
-                        Some((*miner, *radar))
-                    } else {
-                        None
-                    }
-                }) else {
-                    continue;
-                };
-                assert!(
-                    attack_dispatched,
-                    "the real Attack event must reach its receiver"
-                );
-                let victim = runtime.simulation.entities().get(target).unwrap();
-                assert_eq!(victim.temporal.chain_head(), Some(attacker));
-                assert_eq!(victim.health.current(), health);
-                assert_eq!(victim.owner(), local);
-                assert_eq!(
-                    (miner, radar.event_type),
-                    (expected_miner, expected_radar),
-                    "{target_type}: the actual first-head notice must use HouseNotify's stock subtype"
-                );
-
-                // Use the native control's accepted first-event outcome at
-                // this app boundary. The real requests are recorded below;
-                // this does not substitute another radar/dedupe algorithm.
-                let radar_accepted = true;
-                let mut admitted = Vec::<RadarEventRequest>::new();
-                let mut output = SoundEventQueue::new();
-                dispatch_sim_sound_events(
-                    frame.sound_events.iter().cloned(),
-                    &runtime.simulation,
-                    &runtime.resources.rules,
-                    Some("YuriCountry"),
-                    &mut |request| {
-                        admitted.push(request);
-                        radar_accepted
-                    },
-                    &mut output,
-                    None,
-                );
-                assert_eq!(admitted, [radar], "one real local radar admission request");
-                let sounds = output.drain();
-                assert!(sounds.iter().any(|event| {
-                    matches!(event, GameSoundEvent::Eva { event, .. } if event == expected_eva)
-                }));
-                let wrong_eva = if expected_miner {
-                    "EVA_OurBaseIsUnderAttack"
-                } else {
-                    "EVA_OreMinerUnderAttack"
-                };
-                assert!(!sounds.iter().any(|event| {
-                    matches!(event, GameSoundEvent::Eva { event, .. } if event == wrong_eva)
-                }));
-                assert_eq!(
-                    sounds.iter().any(|event| {
-                        matches!(event, GameSoundEvent::BaseUnderAttackSfx { .. })
-                    }),
-                    expected_siren,
-                    "{target_type}: the ore-miner jump must skip the shared base siren"
-                );
-                notice_seen = true;
-                break;
-            }
-            assert!(
-                notice_seen,
-                "the stock {target_type} must receive the real beam"
-            );
-
-            // A retained first head does not announce again on each warped
-            // object visit. Stop releases through the ordinary Attack idle
-            // transition, before the victim can be erased.
-            for _ in 0..4 {
-                let due = runtime.simulation.take_due_commands();
-                let frame = runtime
-                    .advance_frame(&due, 67, TickLane::Ordinary, &mut FrameEffects::default())
-                    .expect("held first-head frame");
-                assert!(
-                    frame
-                        .sound_events
-                        .iter()
-                        .all(|event| { !matches!(event, SimSoundEvent::UnderAttack { .. }) })
-                );
-                assert!(
-                    runtime
-                        .simulation
-                        .entities()
-                        .get(target)
-                        .unwrap()
-                        .is_warped_out()
-                );
-            }
-            runtime.simulation.queue_command(CommandEnvelope::new(
-                enemy,
-                runtime.simulation.session().tick() + 1,
-                Command::Stop {
-                    entity_id: attacker,
-                },
-            ));
-            let mut released = false;
-            for _ in 0..128 {
-                let due = runtime.simulation.take_due_commands();
-                let frame = runtime
-                    .advance_frame(&due, 67, TickLane::Ordinary, &mut FrameEffects::default())
-                    .expect("ordinary Stop/release frame");
-                assert!(
-                    frame
-                        .sound_events
-                        .iter()
-                        .all(|event| { !matches!(event, SimSoundEvent::UnderAttack { .. }) })
-                );
-                let victim = runtime
-                    .simulation
-                    .entities()
-                    .get(target)
-                    .expect("not erased");
-                assert_eq!(victim.owner(), local);
-                assert_eq!(victim.health.current(), health);
-                if !victim.is_warped_out() {
-                    assert!(victim.building_online());
-                    released = true;
-                    break;
-                }
-            }
-            assert!(
-                released,
-                "Stop must release and preserve the stock {target_type}"
-            );
-        }
-    }
-
-    /// Ares `InfiltratedBy @ 10012000`: each applied arm speaks its lines in
-    /// order, all behind the radar event.
-    #[test]
-    fn ares_infiltration_lines_follow_each_applied_arm() {
-        let _ares = crate::rules::ares_switch::read_ares_way(true);
-        use crate::sim::spy_infiltration::{AresInfiltrationArms, InfiltrationEffect};
-        let effect = InfiltrationEffect::Ares(AresInfiltrationArms {
-            radar_reset: Some(false),
-            super_granted: true,
-            cash_stolen: true,
-            ..Default::default()
-        });
-        assert_eq!(
-            infiltration_eva_events(effect, true, false, true),
-            [
-                "EVA_BuildingInfRadarSabotaged",
-                "EVA_BuildingInfiltrated",
-                "EVA_BuildingInfCashStolen"
-            ]
-        );
-        assert_eq!(
-            infiltration_eva_events(effect, true, true, false),
-            [
-                "EVA_RadarSabotaged",
-                "EVA_BuildingInfiltrated",
-                "EVA_CashStolen"
-            ]
-        );
-        assert!(infiltration_eva_events(effect, false, true, false).is_empty());
     }
 
     /// The StolenTech arm (`10012000`) plays the owner's

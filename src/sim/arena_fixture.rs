@@ -9,6 +9,9 @@ use crate::sim::pathfinding::PathGrid;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::install_fixture_path_grid;
+use crate::sim::world::path_grid_snapshot;
 use std::sync::Arc;
 
 /// Explicit rules prior for a synthetic clear-ground component scene.
@@ -23,7 +26,7 @@ pub fn clear_ground_ini(source: &str) -> crate::rules::ini_parser::IniFile {
 
 /// The arena's playfield, wide enough to hold every arena cell (and the shared
 /// dummy just past its edge).
-pub(crate) const OPEN_PLAYFIELD: crate::sim::cell_rect::PlayfieldBounds =
+pub const OPEN_PLAYFIELD: crate::sim::cell_rect::PlayfieldBounds =
     crate::sim::cell_rect::PlayfieldBounds {
         base: 20,
         off_fc: -128,
@@ -157,15 +160,15 @@ fn flat_ground_with_size(sim: &mut Simulation, rules: &RuleSet, size: u16) -> Pa
     sim.set_playfield_size_height_for_test(Some(20));
     install_empty_arena_navigation(
         &sim.substrate,
-        &mut sim.zone_grid,
-        &mut sim.path_grid,
-        &sim.resolved_terrain,
-        &sim.bridge_state,
+        &mut sim.map.zone_grid,
+        &mut sim.map.path_grid,
+        &sim.map.resolved_terrain,
+        &sim.map.bridge_state,
         rules,
         size,
     );
     assert!(sim.rebuild_dynamic_navigation(rules));
-    sim.path_grid_snapshot()
+    path_grid_snapshot(&sim.map.path_grid)
         .map(|grid| (*grid).clone())
         .expect("navigation grid")
 }
@@ -201,12 +204,12 @@ fn install_empty_arena_navigation(
             let mut probe = Simulation::with_seed(0);
             probe.install_resolved_terrain_for_new_map(clear_ground(size));
             probe.set_playfield_bounds_for_test(Some(OPEN_PLAYFIELD));
-            let probe_dummy = probe.resolved_terrain.as_ref()?.shared_cell_dummy();
+            let probe_dummy = probe.map.resolved_terrain.as_ref()?.shared_cell_dummy();
             probe_dummy.adopt_prepared_load_state(&dummy);
             assert!(probe.rebuild_dynamic_navigation(rules));
             Some((
-                probe.zone_grid.into_inner()?,
-                probe.path_grid.into_inner()?,
+                probe.map.zone_grid?,
+                probe.map.path_grid?,
                 probe_dummy.fork_query_identity(),
             ))
         })
@@ -253,21 +256,21 @@ fn clear_ground(size: u16) -> crate::map::resolved_terrain::ResolvedTerrainGrid 
 pub fn supply_native_map(sim: &mut Simulation) {
     use crate::sim::pathfinding::zone_map::ZoneGrid;
 
-    let supplies_ground = sim.resolved_terrain.is_none();
+    let supplies_ground = sim.map.resolved_terrain.is_none();
     if supplies_ground {
         // A newly supplied map also owns its saved real CellClass values.
         // Keep already installed terrain and deliberate native priors intact.
         sim.install_resolved_terrain_for_new_map(clear_ground(64));
     }
-    let terrain = sim.resolved_terrain.as_ref().unwrap();
+    let terrain = sim.map.resolved_terrain.as_ref().unwrap();
     let (width, height) = (terrain.width(), terrain.height());
     let grid = PathGrid::from_resolved_terrain(terrain);
     let size = (i32::from(width), i32::from(height));
-    if sim.zone_grid.is_none() {
+    if sim.map.zone_grid.is_none() {
         // Every supplied clear ground has the same zones; a fixture builds
         // them once per test process and installs a copy.
         static CLEAR_GROUND_ZONES: std::sync::OnceLock<ZoneGrid> = std::sync::OnceLock::new();
-        *sim.zone_grid = Some(
+        sim.map.zone_grid = Some(
             if supplies_ground {
                 CLEAR_GROUND_ZONES
                     .get_or_init(|| native_zones(&grid, terrain))
@@ -290,7 +293,7 @@ pub fn supply_native_map(sim: &mut Simulation) {
     }
     sim.playfield_size_height_mut_for_test()
         .get_or_insert(size.1);
-    sim.install_fixture_path_grid(Some(&grid));
+    install_fixture_path_grid(&mut sim.map.path_grid, Some(&grid));
 }
 
 /// [`supply_native_map`] for a fixture whose installed terrain is a function
@@ -298,8 +301,8 @@ pub fn supply_native_map(sim: &mut Simulation) {
 /// leaves, are built once per test process for each key and starting Dummy
 /// state.
 pub fn supply_native_map_keyed<K: Ord + Send + 'static>(sim: &mut Simulation, terrain_key: K) {
-    if sim.zone_grid.is_none()
-        && let Some(terrain) = sim.resolved_terrain.as_ref()
+    if sim.map.zone_grid.is_none()
+        && let Some(terrain) = sim.map.resolved_terrain.as_ref()
     {
         let dummy = terrain.shared_cell_dummy();
         let (zones, built) =
@@ -309,7 +312,7 @@ pub fn supply_native_map_keyed<K: Ord + Send + 'static>(sim: &mut Simulation, te
             })
             .expect("keyed fixture zones");
         dummy.adopt_prepared_load_state(&built);
-        *sim.zone_grid = Some(zones.into());
+        sim.map.zone_grid = Some(zones.into());
     }
     supply_native_map(sim);
 }
@@ -347,12 +350,12 @@ pub fn install_status_self_heal(
 /// Explicit drawing-consumer prior, using the existing private cargo setter.
 /// It establishes no harvesting, movement, deposit or full native lifecycle.
 pub fn install_status_miner_cargo(
-    entity: &mut crate::sim::game_entity::GameEntity,
+    entity: &crate::sim::game_entity::GameEntity,
     object: &crate::rules::object_type::ObjectType,
     rules: &RuleSet,
     ore: usize,
     gems: usize,
-) {
+) -> crate::sim::miner::Miner {
     use crate::rules::tiberium_type::TiberiumTypeId;
     use crate::sim::miner::{CargoBale, Miner, MinerConfig, ResourceType, miner_kind_for_object};
     let kind = miner_kind_for_object(object).expect("native prior is a miner");
@@ -367,7 +370,7 @@ pub fn install_status_miner_cargo(
             .chain(std::iter::repeat_with(|| bale(1, ResourceType::Gem)).take(gems))
             .collect(),
     );
-    entity.miner = Some(Box::new(miner));
+    miner
 }
 
 /// Explicit Foot+694 prior for an object-action consumer comparison. Actual
@@ -385,116 +388,11 @@ pub fn install_status_capture_count(
     count: u32,
 ) {
     let victims: Vec<_> = (0..count).map(|index| u64::from(index) + 10_000).collect();
-    entity.capture_manager = Some(Box::new(
+    entity.install_capture_manager(Box::new(
         crate::sim::capture_manager::CaptureManagerState::with_victims_for_test(
             capacity, infinite, &victims,
         ),
     ));
-}
-
-/// One physical retail scene shared by the flight/rearm and presentation tests.
-/// The default scene loads Death.mmx and admits a real GAAIRC,
-/// two stock ORCAs and an enemy Rhino through the production placement/spawn
-/// owners. Callers issue their own commands and advance the bound runtime.
-pub struct RetailHarrierDockScene {
-    pub runtime: crate::sim::runtime::SimRuntime,
-    pub player: crate::sim::intern::InternedId,
-    pub airfield: u64,
-    pub harriers: [u64; 2],
-    pub target: u64,
-}
-
-pub fn retail_harrier_dock_scene(
-    retail: &std::path::Path,
-) -> Result<RetailHarrierDockScene, String> {
-    retail_harrier_dock_scene_on_map(retail, "Death.mmx")
-}
-
-/// The same admitted scene on an explicitly selected physical retail map.
-pub fn retail_harrier_dock_scene_on_map(
-    retail: &std::path::Path,
-    map: &str,
-) -> Result<RetailHarrierDockScene, String> {
-    use crate::sim::house_state::HouseState;
-    use crate::sim::runtime::SimRuntime;
-    let mut scenario = crate::headless_scenario::load(retail, map, 0x5EED_0001)?;
-    let SimRuntime {
-        simulation: sim,
-        resources,
-    } = &mut scenario.runtime;
-    let rules = &resources.rules;
-    // The normal Battle loader already registers Player. Reuse that house
-    // rather than replacing its bootstrap state; both scene houses are human,
-    // so no house AI moves the Rhino.
-    let mut owners = Vec::new();
-    for (index, name) in ["Player", "Enemy"].into_iter().enumerate() {
-        let id = sim.interner.intern(name);
-        let house = sim.houses.get_or_register_for_test(id, || {
-            let mut house = HouseState::new(id, index as i32, None, true, 0, 10);
-            // An extra house in an admitted scenario needs its native name
-            // for snapshot restore. Existing bootstrap names stay intact.
-            house.initialize_scenario_name(name);
-            house
-        });
-        assert!(house.is_human(), "retail dock scene's {name} is human");
-        house.set_multiplay_passive_for_test(true);
-        owners.push(id);
-    }
-    let mut cells: Vec<(u16, u16)> = sim
-        .resolved_terrain
-        .iter()
-        .flat_map(|terrain| terrain.iter().map(|cell| (cell.rx, cell.ry)))
-        .collect();
-    let (sum_x, sum_y) = cells.iter().fold((0_i64, 0_i64), |(x, y), &(rx, ry)| {
-        (x + i64::from(rx), y + i64::from(ry))
-    });
-    let centre = (sum_x / cells.len() as i64, sum_y / cells.len() as i64);
-    let reach = |(rx, ry): (u16, u16)| {
-        (i64::from(rx) - centre.0).pow(2) + (i64::from(ry) - centre.1).pow(2)
-    };
-    cells.sort_by_key(|&cell| (reach(cell), cell));
-    // Each object takes the cell nearest the map centre at least `cells_out`
-    // cells out that admits it; the airfield a site its owner could build on
-    // (`BuildingTypeClass::CanPlaceAt @ 0x00464AC0`).
-    let airfield_type = rules.object("GAAIRC").expect("GAAIRC");
-    let mut spawn = |name: &str, owner: usize, cells_out: i64| {
-        let house = sim.interner.resolve(owners[owner]).to_owned();
-        for &(rx, ry) in cells
-            .iter()
-            .filter(|&&cell| reach(cell) >= cells_out * cells_out)
-        {
-            let site = (rx as i16, ry as i16);
-            if name == "GAAIRC"
-                && !crate::sim::build_site::can_place_building_at(
-                    sim,
-                    rules,
-                    None,
-                    airfield_type,
-                    site,
-                    Some(owners[owner]),
-                    None,
-                    None,
-                )
-            {
-                continue;
-            }
-            if let Some(id) = sim.spawn_object(name, &house, rx, ry, 0, rules) {
-                return id;
-            }
-        }
-        panic!("no room for {name}")
-    };
-    let airfield = spawn("GAAIRC", 0, 0);
-    let harriers = [spawn("ORCA", 0, 4), spawn("ORCA", 0, 5)];
-    let rhino = spawn("HTNK", 1, 18);
-    sim.resolve_type_handles(rules);
-    Ok(RetailHarrierDockScene {
-        runtime: scenario.runtime,
-        player: owners[0],
-        airfield,
-        harriers,
-        target: rhino,
-    })
 }
 
 /// Explicit status-consumer ammo prior. Construction, pending release/debit

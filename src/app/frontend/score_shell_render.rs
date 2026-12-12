@@ -17,31 +17,38 @@
 use anyhow::Result;
 use vera20k_gui::Prop;
 
-use crate::app::frontend::main_menu_shell_render::shell_reveal_path_a;
+use crate::app::frontend::frontend_owners::ScorePagesOwner;
+use crate::app::frontend::main_menu_shell_render::{self as main_menu, shell_reveal_path_a};
 use crate::app::frontend::menu_page_render::{
     FamilyFrame, encode_family_page, family_art_ready, page_panel_state, page_tree,
 };
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::{ShellChromeOwner, ShellSlideKind};
+use crate::app::frontend::shell_cursor::ShellCursorContext;
+use crate::app::frontend::shell_layout::ShellLayout;
 use crate::app::frontend::shell_pass::TexturedDraw;
-use crate::app::frontend::shell_transition::ShellSlideKind;
 use crate::app::frontend::skirmish_shell_render::gui_paint::{GuiStyle, PageArt, paint_gui_into};
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
+use crate::app::input::state::MatchInputState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::state::MatchPresentationState;
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
 use crate::app::state::PlatformState;
+use crate::app::strings::Strings;
 use crate::render::hud_paint::{HudPaint, Material};
+use crate::render::movie_backdrop::WidePage;
 use crate::render::shell_paint::{
-    PARENT_BACKGROUND_DEPTH, SHELL_TEXT_RGB_ENABLED, push_entry_crop, push_entry_native,
-    push_entry_scaled, push_entry_window_crop,
+    PARENT_BACKGROUND_DEPTH, SHELL_TEXT_RGB_ENABLED, push_entry, push_entry_crop,
+    push_entry_native, push_entry_scaled, push_entry_window_crop,
 };
 use crate::render::shell_text_reveal::PathAReveal;
 use crate::ui::score_shell::ScorePage;
 use crate::ui::score_shell::{
-    BAND_IDS, CONTINUE_BUTTON, HEADING, NEXT_PAGE, PREVIOUS_PAGE, SCORE_PAGE, ScoreStatics,
-    sync_static_texts,
+    BAND_IDS, HEADING, NEXT_PAGE, PREVIOUS_PAGE, SCORE_PAGE, ScoreStatics, sync_static_texts,
 };
-use crate::ui::shell::geom::dialog_origin;
+use crate::ui::shell::controller::DialogController;
+use crate::ui::shell::geom::{RectPx, dialog_origin};
+use crate::ui::shell::slide::ShellFrameWave;
 use crate::ui::shell::{menu_page, paging};
 use crate::util::time::Instant;
 
@@ -51,7 +58,7 @@ const SHADE_DEPTH: f32 = PARENT_BACKGROUND_DEPTH - 0.00001;
 /// A score dialog's kind-1 static `id` (`0x108`, `0x103`, `0xBC7`) as it
 /// reveals this recomposition: in its `0x498` colour, else the shell's
 /// yellow, trailing the white highlight; `None` while it is hidden.
-pub(crate) fn static_reveal(statics: &ScoreStatics, id: u16) -> Option<PathAReveal> {
+pub fn static_reveal(statics: &ScoreStatics, id: u16) -> Option<PathAReveal> {
     let (window, rgb) = statics.shown(id)?;
     Some(PathAReveal {
         count: window.count,
@@ -62,65 +69,69 @@ pub(crate) fn static_reveal(statics: &ScoreStatics, id: u16) -> Option<PathAReve
 }
 
 /// The heading `0x694` the proc sets (`0x005C9BEC..0x005C9C34`).
-pub(crate) fn score_title_text(
-    score_page: &Option<ScorePage>,
-    process_assets: &ProcessAssets,
-) -> String {
+pub fn score_title_text(score_page: Option<&ScorePage>, strings: &Strings) -> String {
     score_page
-        .as_ref()
-        .map(|page| process_assets.csf_text(page.model.title_key))
+        .map(|page| strings.text(page.model.title_key))
         .unwrap_or_default()
 }
 
 /// Paint dialog `0x108`. Returns `false` when its chrome or art is missing.
-pub(crate) fn render_score_page(
+pub fn render_score_page(
     platform: &mut PlatformState,
     renderer: &RendererState,
-    frontend: &mut FrontendState,
-    match_state: &mut MatchState,
+    shell_art: &mut ShellArt,
+    chrome: &mut ShellChromeOwner,
+    scores: &mut ScorePagesOwner,
+    has_replay: bool,
+    exit_wave: Option<&ShellFrameWave>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    input: &mut MatchInputState,
+    match_presentation: &MatchPresentationState,
+    cursor_ctx: ShellCursorContext,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     process_assets: &ProcessAssets,
-    persistence: &PersistenceState,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> Result<bool> {
-    if frontend.score_page.is_none()
-        || frontend.score_art.is_none()
-        || !family_art_ready(
-            renderer,
-            frontend,
-            process_assets,
-            &persistence.options_profile,
-        )
+    if scores.score_page().is_none()
+        || scores.score_art().is_none()
+        || !family_art_ready(renderer, shell_art, process_assets, settings)
     {
         return Ok(false);
     }
-    let layout = crate::app::frontend::shell_layout::score_layout(&renderer.gpu);
+    let layout =
+        crate::app::frontend::shell_layout::score_layout(&renderer.gpu, shell_layout.wide());
     let (screen, scale, dialog) = (layout.page.screen, layout.page.scale, SCORE_PAGE.dialog);
-    let paged = frontend
-        .score_page
-        .as_ref()
+    let paged = scores
+        .score_page()
         .is_some_and(|page| page.page_count() > 1);
-    let rect_of = |id| layout.node_rect(id, paged);
-    let mut tree = page_tree(
-        &mut frontend.shell_controller,
-        dialog,
-        crate::ui::score_shell::nodes,
-        rect_of,
-        &[],
-    );
+    let rect_of = |id| layout.control_or_static(id, paged, has_replay);
+    let mut tree = page_tree(dialogs, dialog, crate::ui::score_shell::nodes, rect_of, &[]);
+    let heading = score_title_text(scores.score_page(), strings);
+    chrome
+        .page_title_mut()
+        .set_text(&heading, crate::util::time::Instant::now());
     // Only Continue has status help; the paging pair has none.
+    let status_key = {
+        let controller = &*dialogs;
+        (controller.top_id() == Some(dialog))
+            .then(|| menu_page::hovered_help(controller, dialog))
+            .flatten()
+    };
     let mut panel = page_panel_state(
-        frontend,
-        process_assets,
+        shell_art,
+        chrome,
+        exit_wave,
+        strings,
         ShellSlideKind::Score,
         true,
-        |frontend| {
-            let controller = &frontend.shell_controller;
-            (controller.top_id() == Some(dialog))
-                .then(|| menu_page::hovered_help(controller, dialog))
-                .flatten()
-        },
+        status_key.as_deref(),
         layout.page.status_help,
+        None,
+        None,
     );
     // Children paint until the teardown repaint covers them; the kind-1
     // texts stay hidden until the entry slide's end starts them. The
@@ -129,7 +140,7 @@ pub(crate) fn render_score_page(
     let title = panel.title.take().map(shell_reveal_path_a);
     let column = panel.column.is_some();
     {
-        let page = frontend.score_page.as_mut().expect("checked before render");
+        let page = scores.score_page_mut().expect("checked before render");
         page.statics.paint(Instant::now(), !leaving);
         let page = &*page;
         // The statics carry the template windows `0x0060B950` keeps; on a
@@ -140,7 +151,7 @@ pub(crate) fn render_score_page(
             paging::COUNTER => None,
             id => Some((Prop::Text, page.statics.text(id).unwrap_or_default())),
         };
-        let controller = &mut frontend.shell_controller;
+        let controller = &mut *dialogs;
         match tree.as_mut() {
             Some((gui, root)) => sync_static_texts(gui, *root, text_of),
             None => {
@@ -150,8 +161,8 @@ pub(crate) fn render_score_page(
             }
         }
     }
-    let page = frontend.score_page.as_ref().expect("checked before render");
-    let art = frontend.score_art.as_ref().expect("checked before render");
+    let page = scores.score_page().expect("checked before render");
+    let art = scores.score_art().expect("checked before render");
     let rows = page.visible_range().len();
 
     // The heading, the statics while they show, the page counter beside
@@ -183,7 +194,7 @@ pub(crate) fn render_score_page(
         rgb: SHELL_TEXT_RGB_ENABLED,
         ..Default::default()
     };
-    let controller = &frontend.shell_controller;
+    let controller = &*dialogs;
     let nodes = match &tree {
         Some((gui, root)) => Some((gui, *root)),
         None => controller
@@ -196,9 +207,10 @@ pub(crate) fn render_score_page(
             &mut paint,
             &platform.ime,
             &renderer.bit_font,
-            frontend,
-            match_state,
-            process_assets,
+            shell_art,
+            dialogs,
+            rules,
+            strings,
             None,
             gui,
             root,
@@ -208,11 +220,38 @@ pub(crate) fn render_score_page(
         );
     }
 
+    // VERA's wide page has the player's picture for the side, or else the
+    // side's art in the middle and that blurred beside it. A country card
+    // keeps the page to itself.
+    let card = page.model.background.is_some();
+    let picture = if layout.page.is_wide() && !card {
+        let pages = WidePage::score(page.model.side, crate::util::ra2_launch::enabled());
+        main_menu::wide_score_draws(renderer, shell_art, &layout.page, pages)
+    } else {
+        None
+    };
+    let shaded = layout.shaded_rect(rows).filter(|_| !leaving);
+    let ground = (picture.as_ref().and(shaded))
+        .and_then(|rect| main_menu::wide_score_ground(shell_art, rect, SHADE_DEPTH));
+    let pictured = picture.is_some();
+    let wide = layout.page.is_wide().then(|| {
+        let blurred = || main_menu::wide_blurred_draws(&layout.page, art.wide_background.as_ref());
+        picture.unwrap_or_else(blurred)
+    });
+
     // Paint mode 1 (`0x00621E90`): the right panel, then the dialog's own
     // background at the dialog origin.
     let origin = dialog_origin(screen.w, screen.h);
     let mut art_sprites = Vec::new();
-    if let Some(background) = art.background {
+    if let Some(background) = art.background.filter(|_| wide.is_some() && !pictured) {
+        let [w, h] = background.pixel_size.map(|size| size as i32);
+        let place = layout.page.wide_content(RectPx::new(0, 0, w, h));
+        push_entry(&mut art_sprites, background, place, PARENT_BACKGROUND_DEPTH);
+        if let (Some(entry), Some(rect)) = (art.background_shaded, shaded) {
+            push_entry_window_crop(&mut art_sprites, entry, place, rect, SHADE_DEPTH);
+        }
+    }
+    if let Some(background) = art.background.filter(|_| wide.is_none()) {
         if scale.is_unscaled() {
             push_entry_native(
                 &mut art_sprites,
@@ -232,8 +271,8 @@ pub(crate) fn render_score_page(
             );
         }
     }
-    if !leaving {
-        match (art.background_shaded, layout.shaded_rect(rows)) {
+    if wide.is_none() {
+        match (art.background_shaded, shaded) {
             (Some(shaded), Some(rect)) if scale.is_unscaled() => {
                 push_entry_crop(&mut art_sprites, shaded, origin, rect, SHADE_DEPTH)
             }
@@ -256,14 +295,13 @@ pub(crate) fn render_score_page(
         instances: art_sprites,
     };
     let title = SCORE_PAGE.title_key;
-    let mut frame = FamilyFrame::new("Score Shell", &layout.page, panel, title).on(
-        &frontend.shell_controller,
-        dialog,
-        &tree,
-    );
-    frame.ids = vec![CONTINUE_BUTTON, PREVIOUS_PAGE, NEXT_PAGE];
+    let mut frame =
+        FamilyFrame::new("Score Shell", &layout.page, panel, title).on(dialogs, dialog, &tree);
+    frame.ids.extend([PREVIOUS_PAGE, NEXT_PAGE]);
     frame.over = paint;
-    if page.model.background.is_some() {
+    frame.wide = wide;
+    frame.over_panel_art.extend(ground);
+    if card {
         frame.under.push(art_draw);
     } else {
         frame.over_panel_art.push(art_draw);
@@ -271,10 +309,14 @@ pub(crate) fn render_score_page(
     encode_family_page(
         platform,
         renderer,
-        frontend,
-        match_state,
-        process_assets,
-        persistence,
+        shell_art,
+        chrome,
+        dialogs,
+        input,
+        match_presentation,
+        cursor_ctx,
+        rules,
+        strings,
         encoder,
         destination,
         frame,

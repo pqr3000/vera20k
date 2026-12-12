@@ -8,6 +8,9 @@
 //! The app owns diagnostic samples and log delivery; gameplay state is read-only.
 
 use crate::app::BUILD_STAMP;
+use crate::app::diagnostics::state::{
+    DebugOverlay, DebugOverlays, TelemetryBackfill, TelemetryPublisher,
+};
 use crate::app::match_runtime::sim_host::SimWrite;
 use crate::map::entities::EntityCategory;
 use crate::rules::locomotor_type::SpeedType;
@@ -17,13 +20,13 @@ use crate::sim::telemetry::{
     SessionContext, TELEMETRY_MAX_NAME_BYTES, TelemetrySnapshot,
 };
 use crate::sim::world::Simulation;
+use crate::util::time::Instant;
 
 // Per-snapshot work and payload limits for the app-only detail pane.
 const MAX_SELECTED: usize = 32;
 const MAX_AT_CURSOR: usize = 32;
 const MAX_PATH_PREVIEW: usize = 8;
 const MAX_DETAIL_BYTES: usize = 256;
-const PUBLISH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// World replacement starts a new observation window without touching the world.
 pub(crate) fn reset_observation(
@@ -32,27 +35,21 @@ pub(crate) fn reset_observation(
 ) {
     #[cfg(feature = "debug-tools")]
     crate::app::debug_tools::reset_session(diag, &mut match_state.sim_runtime);
-    reset_live_window(diag, match_state);
+    reset_live_window(&mut diag.telemetry_publisher, match_state);
     match_state.telemetry_history.clear();
     match_state.report_history.clear();
-    diag.render_report_cache = None;
-    diag.telemetry_history_generation = 0;
-    // A replaced world has a new elevation grid: drop the cache and force the
-    // next publish to resend it, even if the same client stays attached.
-    diag.telemetry_terrain = None;
-    diag.telemetry_terrain_dirty = true;
+    diag.telemetry_publisher.start_new_world();
 }
 
 /// The attach/detach boundary: the live window restarts, but the whole-match
 /// history must survive it — that is exactly the time a late client needs.
 fn reset_live_window(
-    diag: &mut crate::app::diagnostics::state::DiagnosticsState,
+    publisher: &mut TelemetryPublisher,
     match_state: &mut crate::app::match_runtime::state::MatchState,
 ) {
     match_state.telemetry_timing.clear();
     match_state.telemetry_tick_rate.clear();
-    diag.render_timing = Default::default();
-    diag.telemetry_last_publish = None;
+    publisher.restart_live_window();
 }
 
 pub(crate) fn synchronize_observer(
@@ -61,7 +58,7 @@ pub(crate) fn synchronize_observer(
 ) {
     // The observer writes the live world. A tick still on the simulation
     // thread leaves it to the pass that finds the tick back, so the draw
-    // never waits for it (docs/sim-thread.md).
+    // never waits for it (docs/en/sim-thread.md).
     if match_state.sim_runtime.is_lent() {
         return;
     }
@@ -71,7 +68,7 @@ pub(crate) fn synchronize_observer(
         .write_sim(SimWrite::Debug)
         .map(|rt| &mut rt.simulation);
     if diag.telemetry_observer.synchronize(simulation, active) {
-        reset_live_window(diag, match_state);
+        reset_live_window(&mut diag.telemetry_publisher, match_state);
     }
 }
 
@@ -88,8 +85,9 @@ pub fn capture_snapshot(
     platform: &crate::app::PlatformState,
     renderer: &crate::app::renderer_state::RendererState,
     diag: &mut crate::app::diagnostics::state::DiagnosticsState,
-    frontend: &crate::app::frontend::state::FrontendState,
     match_state: &crate::app::match_runtime::state::MatchState,
+    screen: &crate::ui::game_screen::GameScreen,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
 ) -> Option<TelemetrySnapshot> {
     let runtime = match_state.sim_runtime.runtime()?;
     let mut snapshot = runtime.simulation.telemetry_snapshot();
@@ -98,14 +96,14 @@ pub fn capture_snapshot(
         snapshot.debug_tools.session = snapshot
             .debug_tools
             .enabled
-            .then_some(diag.debug_session_epoch)
+            .then_some(diag.debug_session.epoch())
             .filter(|epoch| *epoch != 0);
     }
     // House colours: the same `[Colors]` scheme map the renderer tints units
     // with, so the dashboard shows each player's real team colour instead of a
     // dashboard-invented palette.
     let schemes = &runtime.resources.rules.color_schemes;
-    let house_colors = &match_state.match_presentation.house_color_map;
+    let house_colors = match_state.match_presentation.house_color_map();
     for house in &mut snapshot.houses {
         house.color = house_colors
             .get(&house.name)
@@ -122,7 +120,11 @@ pub fn capture_snapshot(
             .map(|name| bounded_text(name, TELEMETRY_MAX_NAME_BYTES));
     }
     let mut timing = match_state.telemetry_timing.summarize(
-        crate::app::match_runtime::network_match::game_frame_ms(platform, match_state),
+        crate::app::match_runtime::network_match::game_frame_ms(
+            &platform.frame_pacer,
+            match_state.live_network.as_ref(),
+            &match_state.sim_runtime,
+        ),
     );
     // Each rate keeps its own owner: FPS is the render loop's, tick_hz is the
     // committed-tick meter's.
@@ -158,11 +160,18 @@ pub fn capture_snapshot(
             .and_then(|owner| sim.ready_outcome_for_owner(owner))
             .map(|outcome| outcome.kind),
         build_stamp: BUILD_STAMP.to_owned(),
+        held: match_state.control.spectate_hold(),
+        paused: match_state.control.spectate_pause(),
+        world_paused: match_state.paused(),
+        // InGame is the match on screen. `started` alone outlives the match:
+        // the runtime is retained past the score page, so the screen is what
+        // answers whether the match is still here.
+        live: matches!(screen, crate::ui::game_screen::GameScreen::InGame),
     });
     snapshot.debug = Some(capture_debug(
-        diag,
-        frontend,
+        &diag.overlays,
         match_state,
+        rules,
         &runtime.simulation,
     ));
     snapshot.process = Some(capture_process(
@@ -182,16 +191,9 @@ pub fn capture_snapshot(
     snapshot.profile = profile;
     // Render phases are process wall time, so they come from the app's meter
     // rather than the simulation's profile.
-    let mut render = diag.render_timing.report();
-    if render.as_ref().is_none_or(|report| report.frames == 0) {
-        render = closed.as_ref().and_then(|point| point.render);
-    }
-    if render.is_none() {
-        // A hidden window renders nothing, so the live meter and the latest
-        // sample can both be empty; the last measured breakdown still stands.
-        render = diag.render_report_cache;
-    }
-    snapshot.render = render;
+    snapshot.render = diag
+        .telemetry_publisher
+        .render_report(closed.as_ref().and_then(|point| point.render));
     // The newest report-grade sample rides every publish; the whole ring goes
     // out once, with the history backfill.
     snapshot.report_point = match_state.report_history.latest();
@@ -256,8 +258,7 @@ fn sprite_atlas_bytes(
     presentation: &crate::app::presentation::state::MatchPresentationState,
 ) -> u64 {
     presentation
-        .sprite_atlas
-        .as_ref()
+        .atlases().sprite_atlas()
         .map(|atlas| {
             atlas
                 .pages
@@ -270,8 +271,7 @@ fn sprite_atlas_bytes(
 
 fn unit_atlas_bytes(presentation: &crate::app::presentation::state::MatchPresentationState) -> u64 {
     presentation
-        .unit_atlas
-        .as_ref()
+        .atlases().unit_atlas()
         .map(|atlas| {
             atlas
                 .pages
@@ -282,55 +282,160 @@ fn unit_atlas_bytes(presentation: &crate::app::presentation::state::MatchPresent
         .unwrap_or(0)
 }
 
+/// Release a pre-match hold when the dashboard presses "start".
+///
+/// The request is a latch on the server, so this is the only place it is
+/// consumed. A start that arrives with no hold (the usual auto-starting
+/// match) is dropped rather than acted on: the dashboard's button must never
+/// change a match that is already running.
+pub(crate) fn service_match_start(state: &mut crate::app::state::AppState) {
+    let requested = state
+        .diag
+        .telemetry_server
+        .as_ref()
+        .is_some_and(crate::app::telemetry_server::TelemetryServer::take_match_start);
+    if !requested {
+        return;
+    }
+    if !state.match_state.control.spectate_hold() {
+        log::info!("Dashboard start ignored: the match is not held");
+        return;
+    }
+    state.match_state.control.set_spectate_hold(false);
+    // The held span must not buy a catch-up frame or a burst of ticks.
+    state.platform.frame_pacer.reset_for_immediate_frame();
+    state.platform.window.request_redraw();
+    log::info!("Spectator start: the held match is running from tick zero");
+}
+
+/// Apply a dashboard's pause or resume request.
+///
+/// This is the same pause the game's own menu takes: the simulation, the
+/// credit clock and the audio pump all read [`MatchState::local_paused`], and
+/// the picture keeps being streamed so the dashboard shows the frozen frame
+/// instead of a stalled canvas. A request against a match that never got
+/// started is dropped — pausing a held match cannot tell "waiting for start"
+/// from "paused", and the console's start button is the control there.
+pub(crate) fn service_match_pause(state: &mut crate::app::state::AppState) {
+    let Some(pause) = state
+        .diag
+        .telemetry_server
+        .as_ref()
+        .and_then(crate::app::telemetry_server::TelemetryServer::take_match_pause)
+    else {
+        return;
+    };
+    if state.match_state.control.spectate_hold() {
+        log::info!("Dashboard pause ignored: the match is still waiting to start");
+        return;
+    }
+    if state.match_state.control.spectate_pause() == pause {
+        return;
+    }
+    state.match_state.control.set_spectate_pause(pause);
+    // Neither edge may buy a catch-up frame or a burst of ticks on resume.
+    state.platform.frame_pacer.reset_for_immediate_frame();
+    state.platform.window.request_redraw();
+    log::info!(
+        "Dashboard {}: the match {}",
+        if pause { "pause" } else { "resume" },
+        if state.match_state.paused() {
+            "is paused"
+        } else {
+            "is running"
+        }
+    );
+}
+
+/// End the match a dashboard asked to end.
+///
+/// This is the outcome the game's own Abort box resolves to when its Leave
+/// button is confirmed ([`crate::ui::pause_menu::ModalOutcome::LeaveMatch`]):
+/// the result is staged, the score page follows, and the shell is where the
+/// operator lands. The console confirms before it sends, so the box is not
+/// opened again here.
+pub(crate) fn service_match_end(state: &mut crate::app::state::AppState) {
+    let requested = state
+        .diag
+        .telemetry_server
+        .as_ref()
+        .is_some_and(crate::app::telemetry_server::TelemetryServer::take_match_end);
+    if !requested {
+        return;
+    }
+    if state.match_state.sim_runtime.runtime().is_none() {
+        log::info!("Dashboard end ignored: no match is loaded");
+        return;
+    }
+    log::info!("Dashboard end: leaving the match through the Abort outcome");
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
+    );
+    crate::app::App::apply_in_game_modal_outcome(
+        &mut state.platform,
+        &state.config,
+        &state.renderer,
+        &state.diag,
+        &mut state.shell_art,
+        &mut state.frontend,
+        &mut state.dialogs,
+        &state.shell_layout,
+        &mut state.match_state,
+        rules_source,
+        &state.shell_rules,
+        &state.process_assets,
+        &state.strings,
+        &mut state.audio,
+        &state.persistence,
+        &mut state.settings,
+        crate::ui::pause_menu::ModalOutcome::LeaveMatch { destruct: false },
+    );
+}
+
 /// Render-loop cadence also publishes paused worlds. No snapshot work or
 /// process queries occur without an authenticated subscriber.
 pub fn publish_if_due(
     platform: &crate::app::PlatformState,
     renderer: &crate::app::renderer_state::RendererState,
     diag: &mut crate::app::diagnostics::state::DiagnosticsState,
-    frontend: &crate::app::frontend::state::FrontendState,
     match_state: &mut crate::app::match_runtime::state::MatchState,
+    screen: &crate::ui::game_screen::GameScreen,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
 ) {
     synchronize_observer(diag, match_state);
     if !diag.telemetry_observer.active() {
         return;
     }
-    let now = crate::util::time::Instant::now();
-    if diag
-        .telemetry_last_publish
-        .is_some_and(|last| now.duration_since(last) < PUBLISH_INTERVAL)
-    {
+    if !diag.telemetry_publisher.publish_due(Instant::now()) {
         return;
     }
-    diag.telemetry_last_publish = Some(now);
-    let Some(mut snapshot) = capture_snapshot(platform, renderer, diag, frontend, match_state)
-    else {
+    let Some(mut snapshot) = capture_snapshot(
+        platform,
+        renderer,
+        diag,
+        match_state,
+        screen,
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
+    ) else {
         return;
     };
-    // A client that attached since the last publish receives the whole-match
-    // timeline once, so the time before it is not a hole. The elevation grid
-    // rides the same one-shot backfill; a map load sets the dirty flag so an
-    // already-attached client also receives a grid that changed under it.
     let attached = diag
         .telemetry_server
         .as_ref()
         .map(crate::app::telemetry_server::TelemetryServer::attach_generation);
-    let attached_changed =
-        attached.is_some_and(|attached| attached != diag.telemetry_history_generation);
-    if (attached_changed || diag.telemetry_terrain_dirty) && attached.is_some() {
-        if attached_changed {
-            diag.telemetry_history_generation = attached.unwrap_or_default();
+    if let Some(backfill) = diag.telemetry_publisher.take_backfill(attached) {
+        if backfill == TelemetryBackfill::HistoryAndTerrain {
             snapshot.history = Some(match_state.telemetry_history.samples());
             snapshot.report_points = Some(match_state.report_history.points());
         }
-        if diag.telemetry_terrain.is_none() {
-            diag.telemetry_terrain = match_state
+        snapshot.terrain = diag.telemetry_publisher.terrain_grid(|| {
+            match_state
                 .sim_runtime
                 .runtime()
-                .and_then(|runtime| build_terrain_grid(&runtime.simulation));
-        }
-        snapshot.terrain = diag.telemetry_terrain.clone();
-        diag.telemetry_terrain_dirty = false;
+                .and_then(|runtime| build_terrain_grid(&runtime.simulation))
+        });
     }
     match serde_json::to_string(&snapshot) {
         Ok(json) => {
@@ -407,19 +512,20 @@ fn encode_terrain_grid(
 
 /// The egui Terrain Debug panel's data, read from live cursor and selection.
 fn capture_debug(
-    diag: &crate::app::diagnostics::state::DiagnosticsState,
-    frontend: &crate::app::frontend::state::FrontendState,
+    overlays: &DebugOverlays,
     match_state: &crate::app::match_runtime::state::MatchState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     sim: &Simulation,
 ) -> DebugPanel {
-    let (cursor_rx, cursor_ry) = crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
-        match_state,
-        match_state.input.cursor_x,
-        match_state.input.cursor_y,
+    let (cursor_rx, cursor_ry) = crate::app::input::camera::screen_point_to_world_cell(
+        &match_state.input,
+        &match_state.sim_runtime,
+        match_state.input.cursor_x(),
+        match_state.input.cursor_y(),
     );
     let path_grid = sim.path_grid();
     let active_speed_type = crate::app::diagnostics::debug_overlays::resolve_debug_speed_type(
-        diag,
+        overlays,
         &match_state.sim_runtime,
     );
 
@@ -469,10 +575,10 @@ fn capture_debug(
                 TELEMETRY_MAX_NAME_BYTES,
             ),
             hp: entity.health.current(),
-            max_hp: entity_max_hp(frontend, match_state, sim, entity),
+            max_hp: entity_max_hp(rules, sim, entity),
         });
     }
-    if let Some(rules) = crate::app::state::active_rules(frontend, match_state) {
+    if let Some(rules) = rules {
         for entity in sim.entities().values() {
             if entity.category() != EntityCategory::Structure {
                 continue;
@@ -519,18 +625,17 @@ fn capture_debug(
         active_speed_type: active_speed_type.name().to_string(),
         vxl_sprites: match_state
             .match_presentation
-            .unit_atlas
-            .as_ref()
+            .atlases().unit_atlas()
             .map(|atlas| u32::try_from(atlas.sprite_count()).unwrap_or(u32::MAX)),
         entities_at_cursor,
         footprint,
         selected: capture_selection(sim),
         overlays: crate::sim::telemetry::OverlayFlags {
-            terrain_costs: diag.debug_show_pathgrid,
-            heightmap: diag.debug_show_heightmap,
-            cell_grid: diag.debug_show_cell_grid,
-            fog: !match_state.sandbox_full_visibility,
-            foot_path: diag.debug_show_foot_path,
+            terrain_costs: overlays.shows(DebugOverlay::TerrainCosts),
+            heightmap: overlays.shows(DebugOverlay::Heightmap),
+            cell_grid: overlays.shows(DebugOverlay::CellGrid),
+            fog: !match_state.control.sandbox_full_visibility(),
+            foot_path: overlays.shows(DebugOverlay::FootPath),
             paused: match_state.paused(),
             #[cfg(feature = "debug-tools")]
             unit_inspector: sim.debug_event_logging(),
@@ -635,12 +740,11 @@ mod tests {
 
 /// Strength from the entity's object type, or 0 when the rules are not bound.
 fn entity_max_hp(
-    frontend: &crate::app::frontend::state::FrontendState,
-    match_state: &crate::app::match_runtime::state::MatchState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     sim: &Simulation,
     entity: &crate::sim::game_entity::GameEntity,
 ) -> i32 {
-    crate::app::state::active_rules(frontend, match_state)
+    rules
         .and_then(|rules| sim.interner().object_type(entity.type_ref(), rules))
         .map_or(0, |obj| obj.strength)
 }
@@ -677,24 +781,27 @@ fn capture_selected(
         (0, false, None, Vec::new())
     };
 
-    let miner = entity.miner.as_ref().map(|miner| MinerDebug {
-        kind: format!("{:?}", miner.kind()),
-        state: format!(
-            "{:?}",
-            entity
-                .miner_state()
-                .unwrap_or(crate::sim::miner::MinerState::SearchOre)
-        ),
-        cargo: miner.cargo().len() as u32,
-        capacity: u32::from(miner.capacity_bales()),
-        stage: entity.native_stage().value(),
-        rate: entity.native_stage().rate(),
-        harvesting: miner.harvesting(),
-        archived_ore: match entity.archive_target() {
-            Some(crate::sim::combat::TargetKind::Cell(x, y)) => Some((x, y)),
-            _ => None,
-        },
-        teleport_active: entity.teleport_state().is_some(),
+    let miner = sim.miner(entity.stable_id()).map(|miner| {
+        let stage = sim.entities().stage(entity.stable_id()).unwrap_or_default();
+        MinerDebug {
+            kind: format!("{:?}", miner.kind()),
+            state: format!(
+                "{:?}",
+                entity
+                    .miner_state(Some(miner))
+                    .unwrap_or(crate::sim::miner::MinerState::SearchOre)
+            ),
+            cargo: miner.cargo().len() as u32,
+            capacity: u32::from(miner.capacity_bales()),
+            stage: stage.value(),
+            rate: stage.rate(),
+            harvesting: miner.harvesting(),
+            archived_ore: match entity.archive_target() {
+                Some(crate::sim::combat::TargetKind::Cell(x, y)) => Some((x, y)),
+                _ => None,
+            },
+            teleport_active: entity.teleport_state().is_some(),
+        }
     });
 
     SelectedDebug {

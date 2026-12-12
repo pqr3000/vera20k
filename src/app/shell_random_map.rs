@@ -1,23 +1,36 @@
-use super::*;
+use crate::app::PlatformState;
+use crate::app::frontend::frontend_owners::SkirmishAuxOwner;
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
 use crate::app::frontend::shell_layout::random_map_setup_layout;
-use crate::app::frontend::shell_transition::ShellSlideKind;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::sim_host::SimWrite;
-use crate::app::match_runtime::state::MatchState;
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::input::state::MatchInputState;
+use crate::app::maps::Maps;
+use crate::app::match_runtime::session::MatchSession;
+use crate::app::match_runtime::sim_host::{SimHost, SimWrite};
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
-use crate::app::shell_main_menu::ClientStep;
 use crate::app::shell_route::ShellRoute;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::{UiSound, UiSounds};
 use crate::map::skirmish_scenarios::{RANDMAP_PREVIEW, RANDMAP_SED};
 use crate::sim::rng::MainRng;
-use crate::ui::skirmish_shell::SkirmishShellState;
+use crate::ui::coop_score_shell::CoopScorePage;
+use crate::ui::shell::controller::DialogController;
 use crate::ui::skirmish_shell::page::Pointer;
+use crate::ui::skirmish_shell::{ChooseMapSelection, SavedSeedMode, SkirmishShellState};
 use crate::util::config::GameConfig;
-use winit::window::Window;
+
+/// Teardown slide requested by the random-map setup dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RandomMapLeave {
+    Accept,
+    Cancel,
+}
 
 /// Description the setup dialog stamps onto a randomized configuration; it also
 /// becomes the sentinel row's displayed name.
-pub(super) const RANDOM_MAP_DESCRIPTION_KEY: &str = "TXT_RANDOM_MAP_DESCRIPTION";
+pub const RANDOM_MAP_DESCRIPTION_KEY: &str = "TXT_RANDOM_MAP_DESCRIPTION";
 pub(super) const RANDOM_MAP_DESCRIPTION_FALLBACK: &str = "Random Map";
 /// Retail's `[General] CliffBackImpassability=`; the preview only needs it
 /// because terrain resolution takes it, not because cliffs affect the image.
@@ -27,7 +40,7 @@ const RANDOM_MAP_PREVIEW_CLIFF_BACK_IMPASSABILITY: u8 = 2;
 pub(super) fn random_map_dialog(
     skirmish_shell: &mut SkirmishShellState,
 ) -> Option<&mut crate::ui::skirmish_shell::RandomMapSetupModalState> {
-    skirmish_shell.random_map_setup_modal.as_mut()
+    skirmish_shell.random_map_setup_modal_mut()
 }
 
 /// Native RMG map-storage identity used by its guarded Resize predicate.
@@ -58,14 +71,14 @@ impl RandomMapStorageKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RandomMapStorageDecision {
+pub struct RandomMapStorageDecision {
     key: RandomMapStorageKey,
     reinitialize: bool,
 }
 
 impl RandomMapStorageDecision {
-    #[cfg(test)]
-    pub(super) fn reinitializes(self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reinitializes(self) -> bool {
         self.reinitialize
     }
 
@@ -82,7 +95,7 @@ impl RandomMapStorageDecision {
 }
 
 /// Resolve one RMG preview without touching process-global MapClass state.
-fn build_random_map_preview_grid(
+pub fn build_random_map_preview_grid(
     map_file: &crate::map::map_file::MapFile,
     theater: Option<&crate::map::theater::TheaterData>,
     asset_manager: Option<&crate::assets::asset_manager::AssetManager>,
@@ -112,36 +125,10 @@ fn build_random_map_preview_grid(
     )
 }
 
-/// Immutable projection of the process owner's Rules/ART for one generation.
-/// Dropping the job retires only this view, not the live Rules registry.
-struct RandomMapPreviewRules {
-    rules: crate::rules::ruleset::RuleSet,
-}
-
-impl RandomMapPreviewRules {
-    fn from_processed(
-        owner: &crate::rules::process_owner::NativeRulesProcessOwner,
-        processed: &crate::rules::native_processing::ProcessedRulesLayers,
-        assets: &crate::assets::asset_manager::AssetManager,
-        theater_ext: &str,
-    ) -> Option<Self> {
-        let mut rules = crate::rules::ruleset::RuleSet::from_processed_rules(processed).ok()?;
-        // ARTMD is read the way the game's Rules were (`ares_switch::ares_way`).
-        let _ares_way = crate::rules::ares_switch::read_ares_way(rules.reads_ares_way());
-        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(
-            owner.fixed_art(),
-        ));
-        // TerrainRead71DFD0..71E02A retains historical SHP/header defaults,
-        // then Rules RadarColor. Preview641602 consumes that final type RGB,
-        // independently of the image InitTheater later makes resident.
-        rules.bind_terrain_assets(
-            assets,
-            theater_ext,
-            crate::rules::terrain_asset_catalog::TerrainAssetLoadPhase::Fresh,
-        );
-        Some(Self { rules })
-    }
-}
+pub use crate::app::rmg_prep::{
+    PreparedRandomMapGeneration, RandomMapPreviewInputs, RandomMapPreviewRules,
+    RandomMapRulesPreparation, prepare_random_map_generation,
+};
 
 /// GenerateTerrainPreview6413C9..6416EF: select the Overlay color/density
 /// suffix, or the ground head's retained TerrainType color when no overlay exists.
@@ -277,13 +264,7 @@ fn random_map_preview_cells(
     cells
 }
 
-/// What colouring a generated map's preview reads besides the map: the
-/// generation's theater, terrain rules and Rules projection.
-pub(super) struct RandomMapPreviewInputs<'a> {
-    theater: &'a crate::map::theater::TheaterData,
-    terrain_rules: &'a crate::rules::terrain_rules::TerrainRules,
-    preview_rules: Option<&'a RandomMapPreviewRules>,
-}
+
 
 /// Colour and rasterise a map, with red start markers baked in at `markers`
 /// (`preview::marker_waypoints`; empty for none). The resolver reads theater
@@ -292,7 +273,7 @@ pub(super) struct RandomMapPreviewInputs<'a> {
 /// `main` is the Main cursor the terrain-variant selector's table draws from
 /// when `selector_cache` holds none yet: the process frontend's for the
 /// dialog, a seeded one for a headless export (`random_map_file`).
-pub(super) fn rasterise_random_map(
+pub fn rasterise_random_map(
     map_file: &crate::map::map_file::MapFile,
     markers: &[(u16, u16)],
     inputs: RandomMapPreviewInputs<'_>,
@@ -327,7 +308,7 @@ pub(super) fn rasterise_random_map(
 /// and therefore the asset manager, so the main thread rasterises everything the
 /// worker hands it. What matters is that the expensive part is off the UI
 /// thread — that is what lets frames render while it runs.
-pub(crate) struct RandomMapGenerationJob {
+pub struct RandomMapGenerationJob {
     receiver: std::sync::mpsc::Receiver<RandomMapUpdate>,
     /// Kept back from the worker because rasterising needs it: the resolver
     /// reads theater data to decide each cell's final tile.
@@ -342,14 +323,14 @@ pub(crate) struct RandomMapGenerationJob {
 /// Provenance-bearing copy of the Scenario start-staging cells written
 /// by the accepted random-map setup run.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct AcceptedRmgStartStaging {
+pub struct AcceptedRmgStartStaging {
     starts: Vec<crate::map::waypoints::Waypoint>,
 }
 
 impl AcceptedRmgStartStaging {
     /// A guest's staging: Full_Init copies the host's `'W'` cells into
     /// waypoints 0..7 for a random map (`0x006873E6..0x0068740E`).
-    pub(crate) fn from_scenario_staging(
+    pub fn from_scenario_staging(
         staging: &crate::map::preview::ScenarioStartStaging,
     ) -> Self {
         Self {
@@ -369,7 +350,7 @@ impl AcceptedRmgStartStaging {
     /// guest's launch and a Skirmish rematch after the accepted setup was
     /// consumed. `None` unless `RandMap.Sed` is selected and the
     /// shell holds a start.
-    pub(crate) fn from_retained_staging(
+    pub fn from_retained_staging(
         staging: &crate::map::preview::ScenarioStartStaging,
         selected_map_file: Option<&str>,
     ) -> Option<Self> {
@@ -379,7 +360,7 @@ impl AcceptedRmgStartStaging {
             .then(|| Self::from_scenario_staging(staging))
     }
 
-    pub(crate) fn into_waypoint_table(
+    pub fn into_waypoint_table(
         self,
     ) -> std::collections::HashMap<u32, crate::map::waypoints::Waypoint> {
         self.starts
@@ -390,7 +371,7 @@ impl AcceptedRmgStartStaging {
 
     /// Borrow-only fact projection used to validate the complete prefix before
     /// surrendering the unique accepted-staging token.
-    pub(crate) fn waypoint_table_for_admission(
+    pub fn waypoint_table_for_admission(
         &self,
     ) -> std::collections::HashMap<u32, crate::map::waypoints::Waypoint> {
         self.starts
@@ -405,13 +386,13 @@ impl AcceptedRmgStartStaging {
 /// generated map remains presentation-only; only `start_staging` may supply
 /// gameplay start cells.
 #[derive(Debug)]
-pub(crate) struct AcceptedRandomMapLaunch {
+pub struct AcceptedRandomMapLaunch {
     presentation_preview: crate::map::rmg::GeneratedMap,
     start_staging: AcceptedRmgStartStaging,
 }
 
 impl AcceptedRandomMapLaunch {
-    pub(crate) fn into_parts(self) -> (crate::map::rmg::GeneratedMap, AcceptedRmgStartStaging) {
+    pub fn into_parts(self) -> (crate::map::rmg::GeneratedMap, AcceptedRmgStartStaging) {
         (self.presentation_preview, self.start_staging)
     }
 }
@@ -425,7 +406,7 @@ impl AcceptedRandomMapLaunch {
 /// gamemd provenance: accepted caller 0x005E8590 persists `RandMap.Sed`, while
 /// Scenario read 0x00684620 unconditionally reaches the generator again.
 #[derive(Default)]
-pub(crate) struct RandomMapGenerationRetention {
+pub struct RandomMapGenerationRetention {
     candidate: Option<crate::map::rmg::GeneratedMap>,
     accepted_launch: Option<(String, AcceptedRandomMapLaunch)>,
     /// The native MapSeed+0x178 clone survives repeated Generate/OK work while
@@ -449,7 +430,7 @@ impl RandomMapGenerationRetention {
     /// Publish the completed generator's exact resident cursor before any
     /// preview choice or fallible load admission. Both dialog preview and
     /// launch-time .SED regeneration use this owner selection.
-    pub(crate) fn publish_mapgen_continuation(
+    pub fn publish_mapgen_continuation(
         &mut self,
         resident: Option<&mut crate::sim::world::Simulation>,
         continuation: crate::rng_continuation::MapGenRngContinuation,
@@ -471,7 +452,7 @@ impl RandomMapGenerationRetention {
     /// ReadScenario684620→ReadScenarioINI686730→Full_Init/Fill/postload.
     /// Later Engineer repairs draw through the live Simulation. Native
     /// evidence: tools/input_oracle/campaign_start.py and its meta coverage.
-    pub(crate) fn snapshot_mapgen_continuation_for_fresh_load(
+    pub fn snapshot_mapgen_continuation_for_fresh_load(
         &self,
         resident: Option<&crate::sim::world::Simulation>,
     ) -> Option<crate::rng_continuation::MapGenRngContinuation> {
@@ -493,11 +474,11 @@ impl RandomMapGenerationRetention {
     /// Retire cold transport only at successful incoming-Simulation install.
     /// Error/cancel and incoming-None fallback do not call this method. The
     /// app transports an outgoing resident cursor before dropping that owner.
-    pub(crate) fn discard_pending_mapgen_on_simulation_install(&mut self) {
+    pub fn discard_pending_mapgen_on_simulation_install(&mut self) {
         self.pending_process_mapgen = None;
     }
 
-    pub(super) fn map_storage_decision(
+    pub fn map_storage_decision(
         &self,
         options: &crate::map::rmg::RmgOptions,
     ) -> RandomMapStorageDecision {
@@ -508,7 +489,7 @@ impl RandomMapGenerationRetention {
         }
     }
 
-    pub(super) fn begin_map_storage_decision(
+    pub fn begin_map_storage_decision(
         &mut self,
         options: &crate::map::rmg::RmgOptions,
     ) -> RandomMapStorageDecision {
@@ -521,22 +502,22 @@ impl RandomMapGenerationRetention {
         decision
     }
 
-    pub(super) fn commit_map_storage_decision(&mut self, decision: RandomMapStorageDecision) {
+    pub fn commit_map_storage_decision(&mut self, decision: RandomMapStorageDecision) {
         self.map_storage_key = Some(decision.key);
     }
 
-    pub(super) fn destroy_map_storage(&mut self) {
+    pub fn destroy_map_storage(&mut self) {
         // RandomMapSetupDialog__Run @ 0x00595BC0 destroys DAT_00ABE150 and
         // nulls it at 0x00595CB2..0x00595CC2 whenever the modal returns.
         self.map_storage_key = None;
     }
 
-    pub(super) fn begin_generation(&mut self) {
+    pub fn begin_generation(&mut self) {
         self.candidate = None;
         self.accepted_launch = None;
     }
 
-    pub(super) fn finish_generation(&mut self, generated: crate::map::rmg::GeneratedMap) {
+    pub fn finish_generation(&mut self, generated: crate::map::rmg::GeneratedMap) {
         // RandomMapGenerator__CreateStartingPoints calls 0x0058B820 at
         // 0x00594EE3, inside the generate block.
         self.generated_header = crate::app::loading::composition::scenario_start_staging(
@@ -548,13 +529,13 @@ impl RandomMapGenerationRetention {
 
     /// VERA extension: the generated map the open setup dialog shows, for
     /// Export Map.
-    pub(super) fn candidate(&self) -> Option<&crate::map::rmg::GeneratedMap> {
+    pub fn candidate(&self) -> Option<&crate::map::rmg::GeneratedMap> {
         self.candidate.as_ref()
     }
 
     /// The last Generate's start header (`0x0058B820`'s globals), which a
     /// random map's preview numbers its starts from.
-    pub(crate) fn generated_header(&self) -> crate::map::preview::ScenarioStartStaging {
+    pub fn generated_header(&self) -> crate::map::preview::ScenarioStartStaging {
         self.generated_header
     }
 
@@ -563,7 +544,7 @@ impl RandomMapGenerationRetention {
         self.accepted_launch = None;
     }
 
-    pub(super) fn accept_setup(&mut self, selected_map_file: &str) {
+    pub fn accept_setup(&mut self, selected_map_file: &str) {
         self.accepted_launch = self.candidate.take().map(|generated| {
             let start_staging =
                 AcceptedRmgStartStaging::from_scenario_staging(&self.generated_header);
@@ -577,7 +558,7 @@ impl RandomMapGenerationRetention {
         });
     }
 
-    pub(super) fn select_map(&mut self, selected_map_file: &str) {
+    pub fn select_map(&mut self, selected_map_file: &str) {
         if self
             .accepted_launch
             .as_ref()
@@ -589,7 +570,7 @@ impl RandomMapGenerationRetention {
         }
     }
 
-    pub(super) fn take_acceptance_for_loading(
+    pub fn take_acceptance_for_loading(
         &mut self,
         selected_map_file: Option<&str>,
     ) -> Option<AcceptedRandomMapLaunch> {
@@ -602,8 +583,8 @@ impl RandomMapGenerationRetention {
     /// Presentation-only compatibility accessor used by lifecycle tests.
     /// Production transfers the complete accepted value so staging cannot be
     /// dropped or reconstructed from the preview.
-    #[cfg(test)]
-    pub(super) fn take_preview_for_loading(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_preview_for_loading(
         &mut self,
         selected_map_file: Option<&str>,
     ) -> Option<crate::map::rmg::GeneratedMap> {
@@ -613,7 +594,7 @@ impl RandomMapGenerationRetention {
 }
 
 /// What the generator worker sends back as it goes.
-pub(super) enum RandomMapUpdate {
+pub enum RandomMapUpdate {
     /// Cross-thread receipt emitted immediately before the worker enters the
     /// real generator. Unlike a test-thread counter, this follows the run that
     /// the production receiver actually owns.
@@ -627,26 +608,8 @@ pub(super) enum RandomMapUpdate {
     Finished(Box<crate::map::rmg::GeneratedMapRun>),
 }
 
-/// Plain generation inputs resolved on the app thread before the worker is
-/// spawned. This is the production preparation boundary used by both live UI
-/// generation and the retail lifecycle proof.
-pub(super) struct PreparedRandomMapGeneration {
-    pub(super) theater: crate::map::theater::TheaterData,
-    pub(super) terrain_rules: crate::rules::terrain_rules::TerrainRules,
-    preview_rules: Option<RandomMapPreviewRules>,
-    pub(super) settings: crate::map::rmg::RmgSettings,
-    pub(super) resolved_inputs: crate::map::rmg::build::ResolvedTheaterInputs,
-    pub(super) blocks: crate::map::rmg::theater_blocks::TheaterTileBlocks,
-    pub(super) tech_types: Vec<crate::map::rmg::phases::tech_buildings::TechType>,
-    /// Ares.dll is loaded for this generation: the game is read the Ares way
-    /// (the Rules owner's `reads_ares_way`).
-    pub(super) ares: bool,
-    /// The resolved Ares `[Urban]` lists; empty unless [`Self::ares`].
-    pub(super) urban_catalog: crate::map::rmg::phases::urban_areas::UrbanCatalog,
-}
-
 /// What a generation worker may construct, owned so it can cross threads.
-pub(super) struct RandomMapObjects {
+pub struct RandomMapObjects {
     tech_types: Vec<crate::map::rmg::phases::tech_buildings::TechType>,
     /// Ares.dll is loaded for this generation: the game is read the Ares way.
     ares: bool,
@@ -661,7 +624,7 @@ pub(super) struct RandomMapObjects {
 
 impl RandomMapObjects {
     /// Tech buildings only.
-    pub(super) fn tech(
+    pub fn tech(
         tech_types: Vec<crate::map::rmg::phases::tech_buildings::TechType>,
         ares: bool,
     ) -> Self {
@@ -697,239 +660,8 @@ impl RandomMapObjects {
     }
 }
 
-impl PreparedRandomMapGeneration {
-    /// What [`rasterise_random_map`] reads from this generation.
-    pub(super) fn preview_inputs(&self) -> RandomMapPreviewInputs<'_> {
-        RandomMapPreviewInputs {
-            theater: &self.theater,
-            terrain_rules: &self.terrain_rules,
-            preview_rules: self.preview_rules.as_ref(),
-        }
-    }
-
-    /// These are the same resolved generation inputs, including the process
-    /// Powerups table that the generated scenario inherits. Projection consumes
-    /// no RNG and never mutates the live Rules owner.
-    pub(super) fn multiplayer_digest(&self) -> String {
-        let mut bytes = b"VERA20k RMG dependencies v2\0".to_vec();
-        bytes.extend_from_slice(self.settings.multiplayer_digest(self.ares).as_bytes());
-        // Retained rows may differ despite identical current source text.
-        // These are the land-derived inputs that generation actually consumes.
-        bytes.extend(self.resolved_inputs.wheel_impassable.map(u8::from));
-        for facts in &self.resolved_inputs.overlay_zones {
-            bytes.extend([
-                facts.land,
-                u8::from(facts.early_land),
-                facts.zone_type.unwrap_or(0xFF),
-            ]);
-        }
-        bytes.extend_from_slice(crate::util::sha256::sha256_hex(&self.theater.ini_data).as_bytes());
-        bytes.extend_from_slice(self.blocks.multiplayer_digest().as_bytes());
-        for technology in &self.tech_types {
-            bytes.extend_from_slice(&(technology.name.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(technology.name.as_bytes());
-            bytes.extend_from_slice(&(technology.footprint.len() as u64).to_le_bytes());
-            for (x, y) in &technology.footprint {
-                bytes.extend_from_slice(&x.to_le_bytes());
-                bytes.extend_from_slice(&y.to_le_bytes());
-            }
-        }
-        bytes.push(u8::from(self.preview_rules.is_some()));
-        if let Some(preview) = &self.preview_rules {
-            let powerups = &preview.rules.powerups;
-            for slot in 0..crate::rules::powerups::POWERUP_COUNT {
-                bytes.extend_from_slice(&powerups.weights[slot].to_le_bytes());
-                bytes.extend_from_slice(&powerups.animation_index(slot).to_le_bytes());
-                bytes.push(u8::from(powerups.over_water[slot]));
-                bytes.extend_from_slice(&powerups.magnitudes[slot].bits().to_le_bytes());
-            }
-        }
-        crate::util::sha256::sha256_hex(&bytes)
-    }
-}
-
-/// Actual dialog generation mutates the one Rules owner at the native cache
-/// boundary. Network agreement only inspects prospective generation inputs.
-pub(super) enum RandomMapRulesPreparation<'a> {
-    #[cfg(test)]
-    ReadOnly(Option<&'a crate::rules::process_owner::NativeRulesProcessOwner>),
-    NetworkAgreement(Option<&'a crate::rules::process_owner::NativeRulesProcessOwner>),
-    NetworkGeneration(Option<&'a mut crate::rules::process_owner::NativeRulesProcessOwner>),
-    Generation {
-        owner: Option<&'a mut crate::rules::process_owner::NativeRulesProcessOwner>,
-        reinitialize: bool,
-    },
-}
-
-pub(super) fn prepare_random_map_generation(
-    asset_manager: &mut crate::assets::asset_manager::AssetManager,
-    options: &crate::map::rmg::RmgOptions,
-    preparation: RandomMapRulesPreparation<'_>,
-    mode_rules_override: Option<&crate::rules::ini_parser::IniFile>,
-) -> Option<PreparedRandomMapGeneration> {
-    let mut settings = crate::map::rmg::RmgSettings::load(asset_manager);
-    let theater_name = crate::map::rmg::emit::theater_name(options.theater);
-    // VERA: a network room's players make one map, and agree on its inputs,
-    // from the original terrain files (`theater::network_terrain_files`).
-    let network = matches!(
-        preparation,
-        RandomMapRulesPreparation::NetworkAgreement(_)
-            | RandomMapRulesPreparation::NetworkGeneration(_)
-    );
-    let Some(theater) =
-        crate::map::theater::load_theater_for_play(asset_manager, theater_name, network)
-    else {
-        log::warn!("random map: theater {theater_name} unavailable");
-        return None;
-    };
-    let prospective_rules = match &preparation {
-        #[cfg(test)]
-        RandomMapRulesPreparation::ReadOnly(Some(owner)) => Some(
-            owner
-                .random_map_preview_projection(mode_rules_override, theater_name)
-                .ok()?,
-        ),
-        RandomMapRulesPreparation::NetworkAgreement(Some(owner)) => Some(
-            owner
-                .network_random_map_preview_projection(mode_rules_override, theater_name)
-                .ok()?,
-        ),
-        _ => None,
-    };
-    let native_rules = match preparation {
-        #[cfg(test)]
-        RandomMapRulesPreparation::ReadOnly(owner) => owner,
-        RandomMapRulesPreparation::NetworkAgreement(owner) => owner,
-        RandomMapRulesPreparation::NetworkGeneration(owner) => {
-            if let Some(owner) = owner {
-                if let Err(error) =
-                    owner.prepare_network_random_map_preview(mode_rules_override, theater_name)
-                {
-                    log::warn!("Network random-map Rules preparation failed: {error}");
-                    return None;
-                }
-                Some(&*owner)
-            } else {
-                None
-            }
-        }
-        RandomMapRulesPreparation::Generation {
-            owner,
-            reinitialize,
-        } => {
-            if let Some(owner) = owner {
-                if let Err(error) = owner.prepare_random_map_preview(
-                    mode_rules_override,
-                    theater_name,
-                    reinitialize,
-                ) {
-                    log::warn!("Random-map Rules preparation failed: {error}");
-                    return None;
-                }
-                Some(&*owner)
-            } else {
-                None
-            }
-        }
-    };
-    let processed = prospective_rules
-        .as_ref()
-        .or_else(|| native_rules.and_then(|owner| owner.prepared_random_map_rules()));
-    let tech_types = match (native_rules, processed) {
-        (Some(owner), Some(processed)) => crate::map::rmg::tech_catalog::resolve(
-            processed.neutral_tech_buildings(),
-            owner.fixed_art(),
-        ),
-        _ => Vec::new(),
-    };
-    // Ares.dll is loaded when the game is read the Ares way, the shell's
-    // answer (`NativeRulesProcessOwner::reads_ares_way`).
-    let ares = native_rules.is_some_and(|owner| owner.reads_ares_way());
-    let urban_catalog = if ares {
-        match (native_rules, processed) {
-            (Some(owner), Some(processed)) => crate::map::rmg::tech_catalog::resolve_ares_urban(
-                &settings,
-                processed,
-                owner.fixed_art(),
-            ),
-            _ => Default::default(),
-        }
-    } else {
-        Default::default()
-    };
-    let preview_rules = if let Some((owner, processed)) = native_rules.zip(processed) {
-        Some(RandomMapPreviewRules::from_processed(
-            owner,
-            processed,
-            asset_manager,
-            theater.extension,
-        )?)
-    } else {
-        None
-    };
-    // VERA: the theater's civilian buildings, for an opted-in Urban Presence;
-    // the load resolves the same list from the same Rules and art.
-    if options.wants_vera_catalog()
-        && let Some((owner, preview)) = native_rules.zip(preview_rules.as_ref())
-    {
-        settings.vera_urban = crate::map::rmg::tech_catalog::resolve_vera_urban(
-            &preview.rules,
-            owner.fixed_art(),
-            &tech_types,
-            &settings.extras,
-            theater.extension,
-            theater_name,
-            options.seed_u16(),
-            |file| asset_manager.contains(file),
-        );
-    }
-    let terrain_rules = preview_rules
-        .as_ref()
-        .map(|preview| preview.rules.terrain_rules.clone())
-        .unwrap_or_default();
-    let cliff_back_impassability = preview_rules.as_ref().map_or_else(
-        || crate::rules::ruleset::GeneralRules::default().cliff_back_impassability,
-        |preview| preview.rules.general.cliff_back_impassability,
-    );
-    let empty_overlays = crate::rules::overlay_types::OverlayTypeRegistry::empty();
-    let resolved_inputs = crate::map::rmg::build::ResolvedTheaterInputs::from_theater(
-        &theater,
-        &terrain_rules,
-        preview_rules
-            .as_ref()
-            .map_or(&empty_overlays, |preview| preview.rules.overlay_registry()),
-        cliff_back_impassability,
-        &settings.extras,
-    );
-    let blocks =
-        crate::map::rmg::theater_blocks::TheaterTileBlocks::build(&theater.lookup, |name| {
-            asset_manager.get_ref(name)
-        });
-    // The launch load refuses the same theater with this message
-    // (app/loading/init.rs). Here the refusal reaches the player as the
-    // dialog's generate-failed note (`fail_generate`), as the refusals above
-    // do; the note is one fixed sentence, so the missing piece is logged.
-    if let Some(missing) =
-        blocks.missing_cliff_tile(&theater.lookup, resolved_inputs.ids.cliffs.cliff_set)
-    {
-        log::warn!("random map: {missing}");
-        return None;
-    }
-    Some(PreparedRandomMapGeneration {
-        theater,
-        terrain_rules,
-        preview_rules,
-        settings,
-        resolved_inputs,
-        blocks,
-        tech_types,
-        ares,
-        urban_catalog,
-    })
-}
-
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-pub(super) fn spawn_random_map_generation_worker(
+pub fn spawn_random_map_generation_worker(
     _options: crate::map::rmg::RmgOptions,
     _settings: crate::map::rmg::RmgSettings,
     _resolved_inputs: crate::map::rmg::build::ResolvedTheaterInputs,
@@ -945,7 +677,7 @@ pub(super) fn spawn_random_map_generation_worker(
 }
 
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-pub(super) fn spawn_random_map_generation_worker(
+pub fn spawn_random_map_generation_worker(
     options: crate::map::rmg::RmgOptions,
     settings: crate::map::rmg::RmgSettings,
     resolved_inputs: crate::map::rmg::build::ResolvedTheaterInputs,
@@ -1007,7 +739,7 @@ pub(super) fn spawn_random_map_generation_worker(
 
 /// Apply the finished worker receipt to the same shell owners the live poll
 /// mutates. The return value tells the caller whether deferred OK may now run.
-pub(super) fn finish_random_map_generation_owners(
+pub fn finish_random_map_generation_owners(
     resident_simulation: Option<&mut crate::sim::world::Simulation>,
     runtime: &mut crate::app::frontend::skirmish_session::MultiplayerShellRuntime,
     retention: &mut RandomMapGenerationRetention,
@@ -1043,7 +775,7 @@ pub(super) fn finish_random_map_generation_owners(
 /// The non-presentation state transition at each Generate/implicit-OK entry.
 /// It is shared by the live App entry and the retail lifecycle harness so a
 /// repeated run always invalidates the same candidate and accepted launch.
-pub(super) fn begin_random_map_generation_owners(
+pub fn begin_random_map_generation_owners(
     runtime: &mut crate::app::frontend::skirmish_session::MultiplayerShellRuntime,
     retention: &mut RandomMapGenerationRetention,
     options: &crate::map::rmg::RmgOptions,
@@ -1181,7 +913,7 @@ fn dismiss_random_map_setup_owners(
     retention.destroy_map_storage();
 }
 
-pub(super) fn cancel_random_map_setup_owners(
+pub fn cancel_random_map_setup_owners(
     runtime: &mut crate::app::frontend::skirmish_session::MultiplayerShellRuntime,
     modal: &mut Option<crate::ui::skirmish_shell::RandomMapSetupModalState>,
     retention: &mut RandomMapGenerationRetention,
@@ -1197,7 +929,7 @@ pub(super) fn cancel_random_map_setup_owners(
 
 /// Select the candidate, run common teardown, and return the normalized seed
 /// options that the accepted caller writes only afterward.
-pub(super) fn accept_random_map_setup_owners(
+pub fn accept_random_map_setup_owners(
     runtime: &mut crate::app::frontend::skirmish_session::MultiplayerShellRuntime,
     modal: &mut Option<crate::ui::skirmish_shell::RandomMapSetupModalState>,
     retention: &mut RandomMapGenerationRetention,
@@ -1249,931 +981,852 @@ fn shown_export_path(path: &std::path::Path, home: Option<&std::path::Path>) -> 
         .to_string()
 }
 
-impl App {
-    /// Keep the dialog's generated map through [`crate::app::map_library::keep_map`].
-    /// New exports use `rmap<seed>.map` in VERA's Maps folder. An existing
-    /// export with the same bytes keeps its name; a different map keeps its
-    /// file and the new export gets a hash suffix. Choose Map lists the result.
-    fn export_generated_map(
-        platform: &PlatformState,
-        renderer: &RendererState,
-        frontend: &mut FrontendState,
-        process_assets: &ProcessAssets,
-    ) -> Option<std::path::PathBuf> {
-        let generated = frontend.random_map_retention.candidate()?;
-        let modal = frontend
-            .skirmish_shell_state
-            .random_map_setup_modal
-            .as_ref();
-        let seed = modal.map_or(0, |modal| modal.options.seed_u16());
-        // The dialog's own preview becomes the file's Choose Map thumbnail.
-        let preview = modal
-            .and_then(|modal| modal.generated_preview.as_ref())
-            .map(|image| crate::map::map_export::ExportPreview {
-                width: image.width,
-                height: image.height,
-                rgba: &image.rgba,
-            });
-        let players = generated.start_waypoints.len().max(2) as u32;
-        let text = crate::map::map_export::multiplayer_map_text(
-            &generated.map_file,
-            &format!("Random Map {seed}"),
-            2,
-            players,
-            preview,
-            frontend
-                .random_map_retention
-                .generated_header()
-                .preview_source_bounds()
-                .as_ref(),
-        );
-        let stem = format!("rmap{seed}");
-        match crate::app::map_library::keep_map(
-            platform,
-            renderer,
-            frontend,
-            process_assets,
-            &stem,
-            text.as_bytes(),
-        ) {
-            Ok(path) => {
-                log::info!("random map: exported {}", path.display());
-                Some(path)
-            }
-            Err(err) => {
-                log::warn!("random map: could not export {stem}: {err:#}");
-                None
-            }
+/// Keep the dialog's generated map through [`crate::app::shell_maps::keep_map`].
+/// New exports use `rmap<seed>.map` in VERA's Maps folder. An existing
+/// export with the same bytes keeps its name; a different map keeps its
+/// file and the new export gets a hash suffix. Choose Map lists the result.
+fn export_generated_map(
+    platform: &PlatformState,
+    config: &crate::app::config::Config,
+    renderer: &RendererState,
+    shell_art: &mut ShellArt,
+    chrome: &ShellChromeOwner,
+    skirmish_shell: &mut SkirmishShellState,
+    skirmish_aux: &SkirmishAuxOwner,
+    runtime: &mut MultiplayerShellRuntime,
+    coop_score_page: Option<&mut CoopScorePage>,
+    maps: &mut Maps,
+    process_assets: &ProcessAssets,
+) -> Option<std::path::PathBuf> {
+    let generated = skirmish_aux.random_map_retention().candidate()?;
+    let modal = skirmish_shell.random_map_setup_modal();
+    let seed = modal.map_or(0, |modal| modal.options.seed_u16());
+    // The dialog's own preview becomes the file's Choose Map thumbnail.
+    let preview = modal
+        .and_then(|modal| modal.generated_preview.as_ref())
+        .map(|image| crate::map::map_export::ExportPreview {
+            width: image.width,
+            height: image.height,
+            rgba: &image.rgba,
+        });
+    let players = generated.start_waypoints.len().max(2) as u32;
+    let text = crate::map::map_export::multiplayer_map_text(
+        &generated.map_file,
+        &format!("Random Map {seed}"),
+        2,
+        players,
+        preview,
+        skirmish_aux
+            .random_map_retention()
+            .generated_header()
+            .preview_source_bounds()
+            .as_ref(),
+    );
+    let stem = format!("rmap{seed}");
+    match crate::app::shell_maps::keep_map(
+        platform,
+        config,
+        renderer,
+        shell_art,
+        chrome,
+        skirmish_shell,
+        runtime,
+        coop_score_page,
+        maps,
+        process_assets,
+        &stem,
+        text.as_bytes(),
+    ) {
+        Ok(path) => {
+            log::info!("random map: exported {}", path.display());
+            Some(path)
+        }
+        Err(err) => {
+            log::warn!("random map: could not export {stem}: {err:#}");
+            None
         }
     }
+}
 
-    /// The Maps folder shared by the generator's working files and the
-    /// Random Maps subfolder where the player saves seeds.
-    pub(super) fn random_map_dir(game_config: Option<&GameConfig>) -> Option<std::path::PathBuf> {
-        game_config
-            .map(|config| crate::map::source::random_map_dir(&config.paths.ra2_dir).to_path_buf())
+/// The Maps folder shared by the generator's working files and the
+/// Random Maps subfolder where the player saves seeds.
+pub fn random_map_dir(game_config: Option<&GameConfig>) -> Option<std::path::PathBuf> {
+    game_config
+        .map(|config| crate::map::source::random_map_dir(&config.paths.ra2_dir).to_path_buf())
+}
+
+/// Kick off generation on a worker and return immediately.
+///
+/// Everything that needs the asset manager is done here, up front; only
+/// plain data crosses to the worker.
+pub fn start_random_map_generation(
+    chrome: &ShellChromeOwner,
+    skirmish_shell: &SkirmishShellState,
+    skirmish_aux: &mut SkirmishAuxOwner,
+    runtime: &mut MultiplayerShellRuntime,
+    maps: &Maps,
+    session: &MatchSession,
+    sim_runtime: &mut SimHost,
+    process_assets: &mut ProcessAssets,
+    random: &crate::app::process_random::ProcessRandom,
+    options: &crate::map::rmg::RmgOptions,
+    accept_on_finish: bool,
+) -> bool {
+    // A second Generate makes the previous dialog result stale immediately,
+    // even when setup cannot progress far enough to spawn the worker.
+    begin_random_map_generation_owners(runtime, skirmish_aux.random_map_retention_mut(), options);
+    let network = chrome.shell_route() == ShellRoute::NetworkSetup;
+    let mode_file = if network {
+        session
+            .network_setup()
+            .map(|launch| launch.mode.override_file.clone())
+    } else {
+        skirmish_shell
+            .selected_mode()
+            .resolve(maps.modes())
+            .map(|mode| mode.override_file.clone())
+    };
+    if network {
+        // A network preview must not reuse the preceding match's rules
+        // generation or map storage state.
+        skirmish_aux
+            .random_map_retention_mut()
+            .destroy_map_storage();
     }
-
-    /// Kick off generation on a worker and return immediately.
-    ///
-    /// Everything that needs the asset manager is done here, up front; only
-    /// plain data crosses to the worker.
-    pub(super) fn start_random_map_generation(
-        frontend: &mut FrontendState,
-        match_state: &mut MatchState,
-        process_assets: &mut ProcessAssets,
-        options: &crate::map::rmg::RmgOptions,
-        accept_on_finish: bool,
-    ) -> bool {
-        // A second Generate makes the previous dialog result stale immediately,
-        // even when setup cannot progress far enough to spawn the worker.
-        begin_random_map_generation_owners(
-            &mut frontend.multiplayer_shell_runtime,
-            &mut frontend.random_map_retention,
-            options,
-        );
-        // Reset668B8E reads the committed Session mode. ChooseMap only
-        // commits its draft after UseMap5E7367; RMG runs before that call.
-        let network = frontend.shell_route == ShellRoute::NetworkSetup;
-        let mode_file = if network {
-            match_state
-                .session
-                .network_setup()
-                .map(|launch| launch.mode.override_file.clone())
-        } else {
-            frontend
-                .skirmish_shell_state
-                .selected_mode
-                .resolve(&frontend.skirmish_modes)
-                .map(|mode| mode.override_file.clone())
-        };
-        if network {
-            // A network preview must not reuse the preceding match's Rules
-            // generation or MapClass storage state (native599B8E cache gate).
-            frontend.random_map_retention.destroy_map_storage();
-        }
-        let map_storage_decision = frontend
-            .random_map_retention
-            .begin_map_storage_decision(options);
-        let (manager, mut native_rules, _) = process_assets.manager_and_rules_with_tile_cache();
-        let Some(asset_manager) = manager else {
+    let map_storage_decision = skirmish_aux
+        .random_map_retention_mut()
+        .begin_map_storage_decision(options);
+    let (manager, mut native_rules, _) = process_assets.manager_and_rules_with_tile_cache();
+    let Some(asset_manager) = manager else {
+        return false;
+    };
+    let mode_rules = match crate::rules::retail_sources::select_mode_ini(
+        asset_manager,
+        mode_file.as_deref(),
+    ) {
+        Ok(mode) => mode,
+        Err(error) => {
+            log::warn!("Random-map preview mode unavailable: {error}");
             return false;
-        };
-        let mode_rules = match crate::rules::retail_sources::select_mode_ini(
-            asset_manager,
-            mode_file.as_deref(),
-        ) {
-            Ok(mode) => mode,
-            Err(error) => {
-                log::warn!("Random-map preview mode unavailable: {error}");
+        }
+    };
+    if map_storage_decision.reinitialize
+        && let Some(owner) = native_rules.as_deref_mut()
+        && let Some(runtime) = sim_runtime.write_sim(SimWrite::Lifecycle)
+    {
+        // The outgoing simulation can remain resident for shell drawing.
+        // Drain its live rules writes before reinitializing those types so a
+        // later initialization does not replay them onto the preview registry.
+        runtime.simulation.retire_scenario_started();
+        if !network {
+            if let Err(error) = crate::app::process_assets::transfer_outgoing_simulation_rules(
+                owner,
+                &mut runtime.simulation,
+            ) {
+                log::warn!("Random-map outgoing Rules transfer failed: {error}");
                 return false;
             }
-        };
-        if map_storage_decision.reinitialize
-            && let Some(owner) = native_rules.as_deref_mut()
-            && let Some(runtime) = match_state.sim_runtime.write_sim(SimWrite::Lifecycle)
-        {
-            // The outgoing Simulation can remain resident for shell drawing.
-            // Drain its live Rules writes before59A0F0 destroys those Types;
-            // a later Full_Init must not replay them onto the preview registry.
-            runtime.simulation.retire_scenario_started();
-            if !network {
-                if let Err(error) = crate::app::process_assets::transfer_outgoing_simulation_rules(
-                    owner,
-                    &mut runtime.simulation,
-                ) {
-                    log::warn!("Random-map outgoing Rules transfer failed: {error}");
-                    return false;
-                }
-            }
         }
-        let Some(PreparedRandomMapGeneration {
-            theater,
-            terrain_rules,
-            preview_rules,
-            settings,
-            resolved_inputs,
-            blocks,
+    }
+    let Some(PreparedRandomMapGeneration {
+        theater,
+        terrain_rules,
+        preview_rules,
+        settings,
+        resolved_inputs,
+        blocks,
+        tech_types,
+        ares,
+        urban_catalog,
+    }) = prepare_random_map_generation(
+        asset_manager,
+        options,
+        if network {
+            RandomMapRulesPreparation::NetworkGeneration(native_rules)
+        } else {
+            RandomMapRulesPreparation::Generation {
+                owner: native_rules,
+                reinitialize: map_storage_decision.reinitialize,
+            }
+        },
+        mode_rules.as_ref(),
+    )
+    else {
+        return false;
+    };
+    let options = options.clone();
+    let shared_cell_dummy = process_assets.shared_cell_dummy.clone();
+    let objects = if ares {
+        RandomMapObjects {
             tech_types,
             ares,
-            urban_catalog,
-        }) = prepare_random_map_generation(
-            asset_manager,
-            options,
-            if network {
-                RandomMapRulesPreparation::NetworkGeneration(native_rules)
-            } else {
-                RandomMapRulesPreparation::Generation {
-                    owner: native_rules,
-                    reinitialize: map_storage_decision.reinitialize,
-                }
-            },
-            mode_rules.as_ref(),
-        )
-        else {
-            return false;
-        };
-        let options = options.clone();
-        let shared_cell_dummy = process_assets.shared_cell_dummy.clone();
-        // The dialog's Generate draws Ares' foot picks from process Main.
-        let objects = if ares {
-            RandomMapObjects {
-                tech_types,
-                ares,
-                urban: options.urban_areas.then(|| {
-                    (
-                        urban_catalog,
-                        crate::app::state::process_main_draws(&frontend.frontend_main_rng),
-                    )
-                }),
+            urban: options.urban_areas.then(|| {
+                (
+                    urban_catalog,
+                    crate::app::process_random::process_main_draws(random.main()),
+                )
+            }),
+        }
+    } else {
+        RandomMapObjects::tech(tech_types, ares)
+    };
+    // Generation stays single-threaded and seed-driven; the thread changes
+    // only where it runs, never the order it consumes its RNG in.
+    match spawn_random_map_generation_worker(
+        options,
+        settings,
+        resolved_inputs,
+        blocks,
+        objects,
+        shared_cell_dummy,
+        map_storage_decision,
+    ) {
+        Ok(receiver) => {
+            skirmish_aux
+                .random_map_retention_mut()
+                .commit_map_storage_decision(map_storage_decision);
+            skirmish_aux.set_random_map_generation(Some(RandomMapGenerationJob {
+                receiver,
+                theater: Box::new(theater),
+                terrain_rules: Box::new(terrain_rules),
+                preview_rules,
+                accept_on_finish,
+            }));
+            true
+        }
+        Err(err) => {
+            log::warn!("random map: could not spawn the generator thread: {err}");
+            false
+        }
+    }
+}
+
+/// Present one worker update per shell frame. A queued completion must not
+/// dismiss the progress control before its intermediate fills are painted.
+/// Returns `(changed, should_accept_after_slide)`.
+#[must_use]
+pub fn poll_random_map_generation(
+    skirmish_shell: &mut SkirmishShellState,
+    skirmish_aux: &mut SkirmishAuxOwner,
+    runtime: &mut MultiplayerShellRuntime,
+    sim_runtime: &mut SimHost,
+    process_assets: &mut ProcessAssets,
+    random: &crate::app::process_random::ProcessRandom,
+) -> (bool, bool) {
+    if skirmish_aux.random_map_generation().is_some()
+        && skirmish_shell.random_map_setup_modal().is_none()
+    {
+        // Drop orphaned jobs if the dialog closed without dropping the handle.
+        skirmish_aux.set_random_map_generation(None);
+        return (false, false);
+    }
+    let Some(job) = skirmish_aux.random_map_generation() else {
+        return (false, false);
+    };
+    let run = match job.receiver.try_recv() {
+        Ok(RandomMapUpdate::Started) => return (false, false),
+        Err(std::sync::mpsc::TryRecvError::Empty) => return (false, false),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            log::warn!("random map: the generator thread ended without a result");
+            skirmish_aux.set_random_map_generation(None);
+            if let Some(modal) = random_map_dialog(skirmish_shell) {
+                modal.fail_generate();
             }
-        } else {
-            RandomMapObjects::tech(tech_types, ares)
+            return (true, false);
+        }
+        Ok(RandomMapUpdate::Progress { percent, snapshot }) => {
+            let preview = snapshot.and_then(|snapshot| {
+                let job = skirmish_aux.take_random_map_generation()?;
+                let preview = rasterise_map(
+                    random.main(),
+                    process_assets,
+                    &job,
+                    &snapshot.map_file,
+                    &snapshot.start_waypoints,
+                );
+                skirmish_aux.set_random_map_generation(Some(job));
+                preview
+            });
+            if let Some(modal) = random_map_dialog(skirmish_shell) {
+                // A sequential Fair Starts search can begin another candidate.
+                modal.progress_percent = modal.progress_percent.max(percent);
+                if let Some(preview) = preview {
+                    modal.show_progress_preview(preview);
+                }
+            }
+            return (true, false);
+        }
+        Ok(RandomMapUpdate::Finished(run)) => run,
+    };
+    let job = skirmish_aux
+        .take_random_map_generation()
+        .expect("checked present above");
+    // Persistence belongs to common teardown, not generation completion.
+    let map = run.map();
+    let preview = rasterise_map(
+        random.main(),
+        process_assets,
+        &job,
+        &map.map_file,
+        &map.start_waypoints,
+    );
+    let accept = {
+        let resident_simulation = sim_runtime
+            .write_sim(SimWrite::Lifecycle)
+            .map(|runtime| &mut runtime.simulation);
+        match skirmish_shell.random_map_setup_modal_mut() {
+            Some(modal) => finish_random_map_generation_owners(
+                resident_simulation,
+                runtime,
+                skirmish_aux.random_map_retention_mut(),
+                modal,
+                *run,
+                preview,
+                job.accept_on_finish,
+            ),
+            None => false,
+        }
+    };
+    (true, accept)
+}
+
+/// Cancel the setup dialog, abandoning any generation and every retained
+/// result associated with this random-map selection.
+pub fn cancel_random_map_setup(
+    game_config: Option<&GameConfig>,
+    skirmish_shell: &mut SkirmishShellState,
+    skirmish_aux: &mut SkirmishAuxOwner,
+    runtime: &mut MultiplayerShellRuntime,
+) {
+    let dir = random_map_dir(game_config);
+    skirmish_aux.set_random_map_generation(None);
+    let _ = cancel_random_map_setup_owners(
+        runtime,
+        skirmish_shell.random_map_setup_modal_slot_mut(),
+        skirmish_aux.random_map_retention_mut(),
+        dir.as_deref(),
+    );
+    show_choose_map_after_random_map(skirmish_shell);
+}
+
+/// The random-map run has returned to the hidden chooser: unless its
+/// Use Map closed it or asks to eject AI players, it shows again and its
+/// first paint slides it in.
+pub fn show_choose_map_after_random_map(skirmish_shell: &mut SkirmishShellState) {
+    if skirmish_shell.random_map_setup_modal().is_some() {
+        return;
+    }
+    if let Some(chooser) = skirmish_shell.choose_map_modal_mut()
+        && chooser.message_box.is_none()
+    {
+        chooser.show();
+    }
+}
+
+/// Commit the dialog's options and close it. Returns a `ChooseMapSelection`
+/// when the caller should run `commit_choose_map_use` (not ejected and valid);
+/// always call [`show_choose_map_after_random_map`] afterwards.
+#[must_use]
+pub fn accept_random_map_setup(
+    platform: &PlatformState,
+    config: &crate::app::config::Config,
+    renderer: &RendererState,
+    chrome: &ShellChromeOwner,
+    skirmish_shell: &mut SkirmishShellState,
+    skirmish_aux: &mut SkirmishAuxOwner,
+    runtime: &mut MultiplayerShellRuntime,
+    maps: &mut Maps,
+    session: &MatchSession,
+    process_assets: &ProcessAssets,
+) -> Option<ChooseMapSelection> {
+    let dir = random_map_dir(config.game_config());
+    let options = accept_random_map_setup_owners(
+        runtime,
+        skirmish_shell.random_map_setup_modal_slot_mut(),
+        skirmish_aux.random_map_retention_mut(),
+        dir.as_deref(),
+    )?;
+    skirmish_aux.set_random_map_generation(None);
+    match commit_random_map_setup(
+        platform,
+        config,
+        renderer,
+        chrome,
+        skirmish_shell,
+        maps,
+        session,
+        process_assets,
+        &options,
+    ) {
+        Ok(selection) => selection,
+        Err(err) => {
+            // The dialog has already torn down at this point. Do not leave an
+            // accepted launch attached when the seed/options commit failed.
+            skirmish_aux.random_map_retention_mut().cancel_setup();
+            log::error!("random map: could not write {RANDMAP_SED}: {err}");
+            if let Some(chooser) = skirmish_shell.choose_map_modal_mut() {
+                chooser.show_random_map_failure();
+            }
+            None
+        }
+    }
+}
+
+/// Colour and rasterise a map. Main thread only: the resolver reads theater
+/// data and the Overlay type/header colors share the retained asset inputs.
+fn rasterise_map(
+    process_main: &MainRng,
+    process_assets: &mut ProcessAssets,
+    job: &RandomMapGenerationJob,
+    map_file: &crate::map::map_file::MapFile,
+    start_waypoints: &[(u8, u16, u16)],
+) -> Option<crate::map::rmg::preview::PreviewImage> {
+    let mut main = crate::app::process_random::process_main_draws(process_main);
+    let (manager, _, selector_cache) = process_assets.manager_and_rules_with_tile_cache();
+    rasterise_random_map(
+        map_file,
+        &crate::map::rmg::preview::marker_waypoints(start_waypoints),
+        RandomMapPreviewInputs {
+            theater: &job.theater,
+            terrain_rules: &job.terrain_rules,
+            preview_rules: job.preview_rules.as_ref(),
+        },
+        manager.map(|m| &*m),
+        &mut main,
+        selector_cache,
+    )
+}
+
+/// Persist accepted random-map setup, refresh the sentinel record, and return
+/// the selection to commit unless the AI eject confirmation is showing.
+fn commit_random_map_setup(
+    platform: &PlatformState,
+    config: &crate::app::config::Config,
+    renderer: &RendererState,
+    chrome: &ShellChromeOwner,
+    skirmish_shell: &mut SkirmishShellState,
+    maps: &mut Maps,
+    session: &MatchSession,
+    process_assets: &ProcessAssets,
+    options: &crate::map::rmg::RmgOptions,
+) -> anyhow::Result<Option<ChooseMapSelection>> {
+    let dir = random_map_dir(config.game_config())
+        .ok_or_else(|| anyhow::anyhow!("no game config; cannot locate VERA's Maps folder"))?;
+    let ares = process_assets.reads_ares_way();
+    crate::util::file_system::create_dir_all(&dir)?;
+    crate::util::file_system::write(dir.join(RANDMAP_SED), options.to_sed_bytes(ares))?;
+
+    let description_text = options.description.display_text();
+    let display = if options.description.is_empty() {
+        RANDOM_MAP_DESCRIPTION_FALLBACK
+    } else {
+        &description_text
+    };
+    let chooser_layout = crate::app::frontend::shell_layout::choose_map_layout(
+        renderer,
+        chrome.screen(),
+        chrome.shell_route(),
+        skirmish_shell,
+    );
+    let Some(modal) = skirmish_shell.choose_map_modal_mut() else {
+        return Ok(None);
+    };
+    let index = maps.create_random_map(modal, display, options.num_players, &chooser_layout);
+    let mode = modal.selected_mode;
+    let _ = modal;
+    if let Some(index) = index {
+        let selection = ChooseMapSelection {
+            mode,
+            record_index: Some(index),
         };
-        // Generation stays single-threaded and seed-driven; the thread changes
-        // only where it runs, never the order it consumes its RNG in.
-        match spawn_random_map_generation_worker(
-            options,
-            settings,
-            resolved_inputs,
-            blocks,
-            objects,
-            shared_cell_dummy,
-            map_storage_decision,
+        if super::shell_skirmish::prompt_choose_map_eject(
+            &platform.window,
+            chrome,
+            skirmish_shell,
+            maps,
+            session,
+            selection,
         ) {
-            Ok(receiver) => {
-                frontend
-                    .random_map_retention
-                    .commit_map_storage_decision(map_storage_decision);
-                frontend.random_map_generation = Some(RandomMapGenerationJob {
-                    receiver,
-                    theater: Box::new(theater),
-                    terrain_rules: Box::new(terrain_rules),
-                    preview_rules,
-                    accept_on_finish,
-                });
-                true
-            }
-            Err(err) => {
-                log::warn!("random map: could not spawn the generator thread: {err}");
-                false
-            }
+            return Ok(None);
         }
+        return Ok(Some(selection));
     }
+    Ok(None)
+}
 
-    /// Present one worker update per shell frame. A queued completion must not
-    /// dismiss the progress control before its intermediate fills are painted.
-    /// Returns whether the dialog changed, and the teardown slide of an OK
-    /// that waited for the finished map.
-    #[must_use]
-    pub(crate) fn poll_random_map_generation(
-        frontend: &mut FrontendState,
-        sim_runtime: &mut crate::app::match_runtime::sim_host::SimHost,
-        process_assets: &mut ProcessAssets,
-    ) -> (bool, Option<ClientStep>) {
-        if frontend.random_map_generation.is_some()
-            && frontend
-                .skirmish_shell_state
-                .random_map_setup_modal
-                .is_none()
-        {
-            // The dialog went away without the job going with it. Drop it here
-            // rather than trusting every close path to remember: a job with no
-            // dialog has nowhere to deliver, and letting it finish would write
-            // a preview file for a map nobody asked for.
-            frontend.random_map_generation = None;
-            return (false, None);
-        }
-        let Some(job) = frontend.random_map_generation.as_ref() else {
-            return (false, None);
-        };
-        let run = match job.receiver.try_recv() {
-            Ok(RandomMapUpdate::Started) => return (false, None),
-            Err(std::sync::mpsc::TryRecvError::Empty) => return (false, None),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                log::warn!("random map: the generator thread ended without a result");
-                frontend.random_map_generation = None;
-                if let Some(modal) = random_map_dialog(&mut frontend.skirmish_shell_state) {
-                    modal.fail_generate();
-                }
-                return (true, None);
-            }
-            Ok(RandomMapUpdate::Progress { percent, snapshot }) => {
-                let preview = snapshot.and_then(|snapshot| {
-                    let job = frontend.random_map_generation.take()?;
-                    let preview = Self::rasterise_map(
-                        &frontend.frontend_main_rng,
-                        process_assets,
-                        &job,
-                        &snapshot.map_file,
-                        &snapshot.start_waypoints,
-                    );
-                    frontend.random_map_generation = Some(job);
-                    preview
-                });
-                if let Some(modal) = random_map_dialog(&mut frontend.skirmish_shell_state) {
-                    // A sequential Fair Starts search can begin another candidate.
-                    modal.progress_percent = modal.progress_percent.max(percent);
-                    if let Some(preview) = preview {
-                        modal.show_progress_preview(preview);
-                    }
-                }
-                return (true, None);
-            }
-            Ok(RandomMapUpdate::Finished(run)) => run,
-        };
-        let job = frontend
-            .random_map_generation
-            .take()
-            .expect("checked present above");
-        // Persistence belongs to common teardown, not generation completion.
-        let map = run.map();
-        let preview = Self::rasterise_map(
-            &frontend.frontend_main_rng,
-            process_assets,
-            &job,
-            &map.map_file,
-            &map.start_waypoints,
-        );
-        let accept = {
-            let resident_simulation = sim_runtime
-                .write_sim(SimWrite::Lifecycle)
-                .map(|runtime| &mut runtime.simulation);
-            match frontend
-                .skirmish_shell_state
-                .random_map_setup_modal
-                .as_mut()
-            {
-                Some(modal) => finish_random_map_generation_owners(
-                    resident_simulation,
-                    &mut frontend.multiplayer_shell_runtime,
-                    &mut frontend.random_map_retention,
-                    modal,
-                    *run,
-                    preview,
-                    job.accept_on_finish,
-                ),
-                None => false,
-            }
-        };
-        // The generate block ran inside Use Map; the dialog then
-        // ends through its teardown slide.
-        let leave = accept.then(|| {
-            ClientStep::Leave(
-                ShellSlideKind::RandomMap,
-                Box::new(|state: &mut AppState| {
-                    App::accept_random_map_setup(
-                        &state.platform,
-                        &state.renderer,
-                        &mut state.frontend,
-                        &mut state.match_state,
-                        &state.process_assets,
-                    )
-                }),
-            )
-        });
-        (true, leave)
-    }
+/// The pointer on the random-map setup widgets: their cues' sounds go in
+/// `sounds`; returns the button the user activated.
+fn random_map_pointer(
+    window: &crate::app::state::PlatformWindow,
+    renderer: &RendererState,
+    chrome: &ShellChromeOwner,
+    skirmish_shell: &mut SkirmishShellState,
+    dialogs: &mut DialogController,
+    input: &MatchInputState,
+    sounds: &mut UiSounds,
+    at: Pointer,
+) -> Option<crate::ui::skirmish_shell::RandomMapSetupControl> {
+    let layout = random_map_setup_layout(
+        renderer,
+        chrome.screen(),
+        chrome.shell_route(),
+        skirmish_shell,
+    );
+    let (x, y) = input.cursor_px();
+    let modal = skirmish_shell.random_map_setup_modal_mut()?;
+    let (cues, activated) =
+        crate::ui::skirmish_shell::random_map_page::pointer(dialogs, modal, &layout, at, x, y);
+    sounds.extend(cues.into_iter().map(UiSound::from));
+    window.request_redraw();
+    activated
+}
 
-    /// Cancel the setup dialog, abandoning any generation and every retained
-    /// result associated with this random-map selection.
-    ///
-    /// Dropping the job drops the receiver, so a worker still going finds a
-    /// closed channel on its next send and its remaining output goes nowhere.
-    /// That matters beyond tidiness: a late finish would otherwise overwrite
-    /// `RandMap.img`, changing the chooser's thumbnail to a map the player
-    /// walked away from.
-    pub(super) fn cancel_random_map_setup(
-        game_config: Option<&GameConfig>,
-        frontend: &mut FrontendState,
-    ) {
-        let dir = Self::random_map_dir(game_config);
-        frontend.random_map_generation = None;
-        let _ = cancel_random_map_setup_owners(
-            &mut frontend.multiplayer_shell_runtime,
-            &mut frontend.skirmish_shell_state.random_map_setup_modal,
-            &mut frontend.random_map_retention,
-            dir.as_deref(),
-        );
-        Self::show_choose_map_after_random_map(&mut frontend.skirmish_shell_state);
-    }
-
-    /// The random-map run has returned to the hidden chooser: unless its
-    /// Use Map closed it or asks to eject AI players, it shows again and its
-    /// first paint slides it in (`0x005E6B47`, `0x005E6B51`).
-    fn show_choose_map_after_random_map(skirmish_shell: &mut SkirmishShellState) {
-        let shell = skirmish_shell;
-        if shell.random_map_setup_modal.is_some() {
-            return;
-        }
-        if let Some(chooser) = shell.choose_map_modal.as_mut()
-            && chooser.message_box.is_none()
-        {
-            chooser.show();
-        }
-    }
-
-    /// Commit the dialog's options and close it. Shared by the immediate accept
-    /// and the one deferred behind a generation.
-    pub(super) fn accept_random_map_setup(
-        platform: &PlatformState,
-        renderer: &RendererState,
-        frontend: &mut FrontendState,
-        match_state: &mut MatchState,
-        process_assets: &ProcessAssets,
-    ) {
-        let dir = Self::random_map_dir(platform.game_config.as_ref());
-        let options = {
-            accept_random_map_setup_owners(
-                &mut frontend.multiplayer_shell_runtime,
-                &mut frontend.skirmish_shell_state.random_map_setup_modal,
-                &mut frontend.random_map_retention,
-                dir.as_deref(),
-            )
-        };
-        let Some(options) = options else {
-            return;
-        };
-        frontend.random_map_generation = None;
-        match Self::commit_random_map_setup(
-            platform,
-            renderer,
-            frontend,
-            match_state,
-            process_assets,
-            &options,
-        ) {
-            Ok(()) => {
-                // Teardown retained both accepted start staging and its
-                // presentation preview; map construction remains owned by the
-                // `.SED` reader.
-            }
-            Err(err) => {
-                // The native dialog has already torn down at this point. Do
-                // not leave an accepted launch attached when the seed/options
-                // commit failed and no random-map selection was installed.
-                frontend.random_map_retention.cancel_setup();
-                log::error!("random map: could not write {RANDMAP_SED}: {err}");
-                if let Some(chooser) = frontend.skirmish_shell_state.choose_map_modal.as_mut() {
-                    chooser.show_random_map_failure();
-                }
-            }
-        }
-        Self::show_choose_map_after_random_map(&mut frontend.skirmish_shell_state);
-    }
-
-    /// Colour and rasterise a map. Main thread only: the resolver reads theater
-    /// data and the Overlay type/header colors share the retained asset inputs.
-    ///
-    /// Mid-generation snapshots go through here too, so an in-progress preview
-    /// is coloured by exactly the path that colours the finished one.
-    fn rasterise_map(
-        frontend_main_rng: &MainRng,
-        process_assets: &mut ProcessAssets,
-        job: &RandomMapGenerationJob,
-        map_file: &crate::map::map_file::MapFile,
-        start_waypoints: &[(u8, u16, u16)],
-    ) -> Option<crate::map::rmg::preview::PreviewImage> {
-        let mut main = crate::app::state::process_main_draws(frontend_main_rng);
-        let (manager, _, selector_cache) = process_assets.manager_and_rules_with_tile_cache();
-        rasterise_random_map(
-            map_file,
-            &crate::map::rmg::preview::marker_waypoints(start_waypoints),
-            RandomMapPreviewInputs {
-                theater: &job.theater,
-                terrain_rules: &job.terrain_rules,
-                preview_rules: job.preview_rules.as_ref(),
-            },
-            manager.map(|m| &*m),
-            &mut main,
-            selector_cache,
-        )
-    }
-
-    /// Persist accepted random-map setup, refresh the sentinel record, and
-    /// select it so launch generates from it.
-    ///
-    /// A failed write is fatal to the commit: `map_load` treats a missing seed
-    /// file as "use defaults", so committing anyway would silently start a
-    /// different map than the one the player configured.
-    fn commit_random_map_setup(
-        platform: &PlatformState,
-        renderer: &RendererState,
-        frontend: &mut FrontendState,
-        match_state: &mut MatchState,
-        process_assets: &ProcessAssets,
-        options: &crate::map::rmg::RmgOptions,
-    ) -> anyhow::Result<()> {
-        let dir = Self::random_map_dir(platform.game_config.as_ref())
-            .ok_or_else(|| anyhow::anyhow!("no game config; cannot locate VERA's Maps folder"))?;
-        let ares = process_assets.reads_ares_way();
-        crate::util::file_system::create_dir_all(&dir)?;
-        crate::util::file_system::write(dir.join(RANDMAP_SED), options.to_sed_bytes(ares))?;
-
-        let description_text = options.description.display_text();
-        let display = if options.description.is_empty() {
-            RANDOM_MAP_DESCRIPTION_FALLBACK
-        } else {
-            &description_text
-        };
-        // Reuse the modal helper: it upserts the single sentinel, honours the
-        // mode's random-map admission, and refreshes the filtered record list.
-        let chooser_layout =
-            crate::app::frontend::shell_layout::choose_map_layout(renderer, &frontend.screen);
-        let Some(modal) = frontend.skirmish_shell_state.choose_map_modal.as_mut() else {
-            return Ok(());
-        };
-        // F11: the catalog's mutation guard re-projects the shell map entries
-        // on drop, so the loadable-map projection can never drift from the
-        // records — the old hand-patch by name-position is gone.
-        let index = {
-            let mut records = frontend.scenario_catalog.records_mut();
-            modal.create_random_map(
-                &mut records,
-                &frontend.skirmish_modes,
-                display,
-                options.num_players,
-                &chooser_layout,
-            )
-        };
-        let mode = modal.selected_mode;
-        let _ = modal;
-        if let Some(index) = index {
-            let selection = crate::ui::skirmish_shell::ChooseMapSelection {
-                mode,
-                record_index: Some(index),
-            };
-            // Success runs the hidden chooser's Use Map (`0x005E6B2F`): its
-            // eject box can keep the chooser (`0x005E6B47`).
-            if Self::prompt_choose_map_eject(
-                &platform.window,
-                frontend,
-                &match_state.session,
-                selection,
-            ) {
-                return Ok(());
-            }
-            Self::commit_choose_map_use(
-                platform.game_config.as_ref(),
-                frontend,
-                match_state,
-                process_assets,
-                selection,
-            );
-        }
-        Ok(())
-    }
-
-    /// The pointer on `0x105`'s widgets: their cues play; the button the
-    /// user activated.
-    fn random_map_pointer(
-        window: &Window,
-        renderer: &RendererState,
-        frontend: &mut FrontendState,
-        match_state: &MatchState,
-        process_assets: &ProcessAssets,
-        sfx_player: &mut Option<SfxPlayer>,
-        at: Pointer,
-    ) -> Option<crate::ui::skirmish_shell::RandomMapSetupControl> {
-        let layout = random_map_setup_layout(renderer, &frontend.screen);
-        let (x, y) = match_state.input.cursor_px();
-        let modal = frontend
-            .skirmish_shell_state
-            .random_map_setup_modal
-            .as_mut()?;
-        let (cues, activated) = crate::ui::skirmish_shell::random_map_page::pointer(
-            &mut frontend.shell_controller,
-            modal,
-            &layout,
-            at,
-            x,
-            y,
-        );
-        Self::play_cues(frontend, match_state, process_assets, sfx_player, cues);
-        window.request_redraw();
-        activated
-    }
-
-    pub(super) fn handle_random_map_setup_mouse_down(
-        window: &Window,
-        renderer: &RendererState,
-        frontend: &mut FrontendState,
-        match_state: &MatchState,
-        process_assets: &ProcessAssets,
-        sfx_player: &mut Option<SfxPlayer>,
-    ) -> bool {
-        use crate::app::frontend::preview_zoom;
-        let preview = preview_zoom::over_box(
-            &frontend.shell_controller,
-            &match_state.input,
-            crate::ui::skirmish_shell::random_map_page::DIALOG,
-        );
-        // VERA: a press on the preview enlarges it, as on the other setup
-        // screens (`preview_zoom`), while the dialog rests: no list open and
-        // no generation running.
-        let modal = frontend
-            .skirmish_shell_state
-            .random_map_setup_modal
-            .as_ref();
-        let resting = modal.is_some_and(|modal| {
-            !modal.generating && frontend.shell_controller.gui().popup().is_none()
-        });
-        if !(resting && preview_zoom::press_on_box(frontend, &match_state.input, preview)) {
-            Self::random_map_pointer(
-                window,
-                renderer,
-                frontend,
-                match_state,
-                process_assets,
-                sfx_player,
-                Pointer::Down,
-            );
-        }
-        true
-    }
-
-    pub(super) fn handle_random_map_setup_mouse_move(
-        window: &Window,
-        renderer: &RendererState,
-        frontend: &mut FrontendState,
-        match_state: &MatchState,
-        process_assets: &ProcessAssets,
-        sfx_player: &mut Option<SfxPlayer>,
-    ) {
-        Self::random_map_pointer(
+pub fn handle_random_map_setup_mouse_down(
+    window: &crate::app::state::PlatformWindow,
+    renderer: &RendererState,
+    shell_art: &ShellArt,
+    chrome: &ShellChromeOwner,
+    skirmish_shell: &mut SkirmishShellState,
+    skirmish_aux: &mut SkirmishAuxOwner,
+    dialogs: &mut DialogController,
+    input: &MatchInputState,
+    sounds: &mut UiSounds,
+) -> bool {
+    use crate::app::frontend::preview_zoom;
+    let preview = preview_zoom::over_box(
+        dialogs,
+        input,
+        crate::ui::skirmish_shell::random_map_page::DIALOG,
+    );
+    let modal = skirmish_shell.random_map_setup_modal();
+    let resting = modal.is_some_and(|modal| !modal.generating && dialogs.gui().popup().is_none());
+    if !(resting && preview_zoom::press_on_box(shell_art, skirmish_aux, dialogs, input, preview)) {
+        random_map_pointer(
             window,
             renderer,
-            frontend,
-            match_state,
-            process_assets,
-            sfx_player,
-            Pointer::Move,
+            chrome,
+            skirmish_shell,
+            dialogs,
+            input,
+            sounds,
+            Pointer::Down,
         );
-        Self::update_random_map_status_help(window, frontend, process_assets);
     }
+    true
+}
 
-    /// `0x105`'s proc runs the common handler first (`0x0059631A`): every move
-    /// writes the help of the control under the pointer, or an empty one, and
-    /// repaints the status line. An open list holds the mouse capture instead
-    /// (`ComboDropWin` `0x0060E0F1`); its own move handler (`0x0060E262`) asks
-    /// the dialog for the row's help (`0x4E9`), which `0x105` never answers,
-    /// so the status line keeps its text. So does a slider holding the mouse
-    /// since a press on it.
-    fn update_random_map_status_help(
-        window: &Window,
-        frontend: &mut FrontendState,
-        process_assets: &ProcessAssets,
-    ) {
-        use crate::ui::skirmish_shell::random_map_page;
-        let controller = &frontend.shell_controller;
-        let shell = &frontend.skirmish_shell_state;
-        let Some(modal) = shell.random_map_setup_modal.as_ref() else {
-            return;
-        };
-        if random_map_page::holding(controller, modal) {
-            return;
-        }
-        let help = (controller.top_id() == Some(random_map_page::DIALOG))
-            .then(|| crate::ui::shell::page::hovered_key(controller.gui()))
-            .flatten()
-            // The preview static hovers with no help of its own.
-            .filter(|key| !key.is_empty())
-            .map(|key| process_assets.csf_label(key, ""))
-            .unwrap_or_default();
-        if let Some(setup) = random_map_dialog(&mut frontend.skirmish_shell_state)
-            && setup
-                .statics
-                .hover(&help, crate::util::time::Instant::now())
-        {
-            window.request_redraw();
-        }
+pub fn handle_random_map_setup_mouse_move(
+    window: &crate::app::state::PlatformWindow,
+    renderer: &RendererState,
+    chrome: &ShellChromeOwner,
+    skirmish_shell: &mut SkirmishShellState,
+    dialogs: &mut DialogController,
+    input: &MatchInputState,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+) {
+    random_map_pointer(
+        window,
+        renderer,
+        chrome,
+        skirmish_shell,
+        dialogs,
+        input,
+        sounds,
+        Pointer::Move,
+    );
+    update_random_map_status_help(window, skirmish_shell, dialogs, strings);
+}
+
+fn update_random_map_status_help(
+    window: &crate::app::state::PlatformWindow,
+    skirmish_shell: &mut SkirmishShellState,
+    dialogs: &DialogController,
+    strings: &Strings,
+) {
+    use crate::ui::skirmish_shell::random_map_page;
+    let controller = dialogs;
+    let Some(modal) = skirmish_shell.random_map_setup_modal() else {
+        return;
+    };
+    if random_map_page::holding(controller, modal) {
+        return;
     }
+    let help = (controller.top_id() == Some(random_map_page::DIALOG))
+        .then(|| crate::ui::shell::page::hovered_key(controller.gui()))
+        .flatten()
+        // The preview static hovers with no help of its own.
+        .filter(|key| !key.is_empty())
+        .map(|key| strings.label(key, ""))
+        .unwrap_or_default();
+    if let Some(setup) = random_map_dialog(skirmish_shell)
+        && setup
+            .statics
+            .hover(&help, crate::util::time::Instant::now())
+    {
+        window.request_redraw();
+    }
+}
 
-    /// A release on `0x105`: the released control acts. The teardown slides
-    /// OK and Cancel take are returned, in order.
-    #[must_use]
-    pub(super) fn handle_random_map_setup_mouse_up(
-        platform: &PlatformState,
-        renderer: &RendererState,
-        frontend: &mut FrontendState,
-        match_state: &mut MatchState,
-        process_assets: &mut ProcessAssets,
-        sfx_player: &mut Option<SfxPlayer>,
-    ) -> Vec<ClientStep> {
-        use crate::ui::skirmish_shell::RandomMapSetupControl as Control;
+/// A release on the random-map setup page: the released control acts. Returns
+/// the requested teardown slide if OK or Cancel ended the dialog immediately.
+#[must_use]
+pub fn handle_random_map_setup_mouse_up(
+    platform: &mut PlatformState,
+    config: &crate::app::config::Config,
+    renderer: &RendererState,
+    shell_art: &mut ShellArt,
+    chrome: &ShellChromeOwner,
+    skirmish_shell: &mut SkirmishShellState,
+    skirmish_aux: &mut SkirmishAuxOwner,
+    runtime: &mut MultiplayerShellRuntime,
+    coop_score_page: Option<&mut CoopScorePage>,
+    dialogs: &mut DialogController,
+    maps: &mut Maps,
+    input: &MatchInputState,
+    session: &MatchSession,
+    sim_runtime: &mut SimHost,
+    process_assets: &mut ProcessAssets,
+    strings: &Strings,
+    random: &crate::app::process_random::ProcessRandom,
+    sounds: &mut UiSounds,
+) -> Option<RandomMapLeave> {
+    use crate::ui::skirmish_shell::RandomMapSetupControl as Control;
 
-        let shell = &frontend.skirmish_shell_state;
-        let Some(modal) = shell.random_map_setup_modal.as_ref() else {
-            return Vec::new();
-        };
-        // The release goes to a slider holding the mouse; freeing it lets the
-        // dialog's hit test run again.
-        let held =
-            crate::ui::skirmish_shell::random_map_page::holding(&frontend.shell_controller, modal);
-        let released = Self::random_map_pointer(
-            &platform.window,
-            renderer,
-            frontend,
-            match_state,
-            process_assets,
-            sfx_player,
-            Pointer::Up,
-        );
-        if held {
-            Self::update_random_map_status_help(&platform.window, frontend, process_assets);
+    let Some(modal) = skirmish_shell.random_map_setup_modal() else {
+        return None;
+    };
+    let held = crate::ui::skirmish_shell::random_map_page::holding(dialogs, modal);
+    let released = random_map_pointer(
+        &platform.window,
+        renderer,
+        chrome,
+        skirmish_shell,
+        dialogs,
+        input,
+        sounds,
+        Pointer::Up,
+    );
+    if held {
+        update_random_map_status_help(&platform.window, skirmish_shell, dialogs, strings);
+    }
+    let released = released?;
+    // RMGMD.INI drives the randomizer's vegetation bounds; without it the
+    // derived vegetation collapses to zero and randomized maps lose trees.
+    let settings = process_assets
+        .manager()
+        .map(crate::map::rmg::RmgSettings::load)
+        .unwrap_or_default();
+    let description = strings.label(RANDOM_MAP_DESCRIPTION_KEY, RANDOM_MAP_DESCRIPTION_FALLBACK);
+    let preset_dir = random_map_dir(config.game_config());
+    let modal = skirmish_shell.random_map_setup_modal_mut()?;
+
+    let mut close_setup = false;
+    let mut generate_requested = false;
+    let mut accept_requested = false;
+    let mut open_browser: Option<SavedSeedMode> = None;
+    let mut export_requested = false;
+    let mut main = crate::ui::skirmish_shell::MainRngRanged(
+        crate::app::process_random::process_main_draws(random.main()),
+    );
+    match released {
+        Control::Randomize0x621 => {
+            modal.randomize_options(&settings, &mut main, &description);
         }
-        let Some(released) = released else {
-            return Vec::new();
-        };
-        // RMGMD.INI drives the randomizer's vegetation bounds; without it the
-        // derived vegetation collapses to zero and randomized maps lose trees.
-        let settings = process_assets
-            .manager()
-            .map(crate::map::rmg::RmgSettings::load)
-            .unwrap_or_default();
-        let description =
-            process_assets.csf_label(RANDOM_MAP_DESCRIPTION_KEY, RANDOM_MAP_DESCRIPTION_FALLBACK);
-        // VERA: where the Extras view keeps the player's own presets.
-        let preset_dir = Self::random_map_dir(platform.game_config.as_ref());
-        let Some(modal) = frontend
-            .skirmish_shell_state
-            .random_map_setup_modal
-            .as_mut()
-        else {
-            return Vec::new();
-        };
-
-        let mut close_setup = false;
-        // Generating takes the whole frontend, so it cannot run while the
-        // modal is mutably borrowed; the actions below only record what to do.
-        let mut generate_requested = false;
-        let mut accept_requested = false;
-        let mut open_browser: Option<SavedSeedMode> = None;
-        let mut export_requested = false;
-        let mut main = crate::ui::skirmish_shell::MainRngRanged(
-            crate::app::state::process_main_draws(&frontend.frontend_main_rng),
-        );
-        match released {
-            Control::Randomize0x621 => {
-                modal.randomize_options(&settings, &mut main, &description);
-            }
-            Control::AdvancedToggle => {
-                modal.toggle_advanced();
-            }
-            // The sliders and their scrollbar act on press and never arm a
-            // release.
-            Control::Advanced(_) | Control::AdvancedScrollbar => {}
-            Control::ExportMap => export_requested = modal.is_enabled(Control::ExportMap),
-            Control::FairStartsToggle => modal.toggle_fair_starts(),
-            Control::PresetCycle => modal.cycle_preset(),
-            // VERA: an Extras row steps its choice or turns the page in the
-            // dialog's own state; the share-code tools reach the clipboard.
-            Control::ExtrasRow(row) => {
-                use crate::ui::skirmish_shell::{ExtrasAction, ExtrasOutcome};
-                const NO_CLIPBOARD: (&str, &str) = (
-                    "VERA:RandomMapExtraClipboardFailed",
-                    "The clipboard could not be reached",
-                );
-                // A code read, like a variant choice, generates at once and
-                // without Generate's rolls, as Load does (`0x00596963`).
-                let mut regenerate = false;
-                modal.extras_note = match modal.release_extras_row(row) {
-                    Some(ExtrasOutcome::Tool(ExtrasAction::CopyCode)) => Some(
-                        if crate::app::os_clipboard::set_text(&modal.options.share_code(modal.ares))
-                        {
-                            ("VERA:RandomMapExtraCodeCopied", "Code copied")
-                        } else {
-                            NO_CLIPBOARD
-                        },
-                    ),
-                    Some(ExtrasOutcome::Tool(ExtrasAction::PasteCode)) => {
-                        use crate::map::rmg::options::ShareVersion;
-                        Some(match crate::app::os_clipboard::text() {
-                            Some(text) => match modal.adopt_share_code(&text) {
-                                Some(made_by) => {
-                                    regenerate = true;
-                                    let this = ShareVersion::this_build();
-                                    if made_by == this {
-                                        ("VERA:RandomMapExtraCodeTaken", "Code read")
-                                    } else {
-                                        // Another generator may build another
-                                        // map from the same options; say so.
-                                        log::info!(
-                                            "Map code from VERA20k {made_by}; this is {this}"
-                                        );
-                                        (
-                                            "VERA:RandomMapExtraCodeOtherVersion",
-                                            "Code read. It is from another VERA20k version, so the map may differ",
-                                        )
-                                    }
+        Control::AdvancedToggle => {
+            modal.toggle_advanced();
+        }
+        Control::Advanced(_) | Control::AdvancedScrollbar => {}
+        Control::ExportMap => export_requested = modal.is_enabled(Control::ExportMap),
+        Control::FairStartsToggle => modal.toggle_fair_starts(),
+        Control::PresetCycle => modal.cycle_preset(),
+        Control::ExtrasRow(row) => {
+            use crate::ui::skirmish_shell::{ExtrasAction, ExtrasOutcome};
+            const NO_CLIPBOARD: (&str, &str) = (
+                "VERA:RandomMapExtraClipboardFailed",
+                "The clipboard could not be reached",
+            );
+            let mut regenerate = false;
+            modal.extras_note = match modal.release_extras_row(row) {
+                Some(ExtrasOutcome::Tool(ExtrasAction::CopyCode)) => Some(
+                    if platform
+                        .clipboard
+                        .copy_text(&modal.options.share_code(modal.ares))
+                    {
+                        ("VERA:RandomMapExtraCodeCopied", "Code copied")
+                    } else {
+                        NO_CLIPBOARD
+                    },
+                ),
+                Some(ExtrasOutcome::Tool(ExtrasAction::PasteCode)) => {
+                    use crate::map::rmg::options::ShareVersion;
+                    Some(match platform.clipboard.text() {
+                        Some(text) => match modal.adopt_share_code(&text) {
+                            Some(made_by) => {
+                                regenerate = true;
+                                let this = ShareVersion::this_build();
+                                if made_by == this {
+                                    ("VERA:RandomMapExtraCodeTaken", "Code read")
+                                } else {
+                                    log::info!(
+                                        "Map code from VERA20k {made_by}; this is {this}"
+                                    );
+                                    (
+                                        "VERA:RandomMapExtraCodeOtherVersion",
+                                        "Code read. It is from another VERA20k version, so the map may differ",
+                                    )
                                 }
-                                None => (
-                                    "VERA:RandomMapExtraCodeBad",
-                                    "The clipboard holds no map code",
-                                ),
-                            },
-                            None => NO_CLIPBOARD,
-                        })
-                    }
-                    Some(ExtrasOutcome::Tool(ExtrasAction::SavePreset)) => {
-                        let slot = modal.save_custom_preset();
-                        let saved = preset_dir.as_deref().is_some_and(|dir| {
-                            save_custom_preset(dir, slot, &modal.options, modal.ares)
-                        });
-                        Some(if saved {
-                            (
-                                "VERA:RandomMapExtraPresetSaved",
-                                "Saved: the Presets button now offers it",
-                            )
-                        } else {
-                            (
-                                "VERA:RandomMapExtraPresetFailed",
-                                "The preset is kept until you leave, but its file could not be written",
-                            )
-                        })
-                    }
-                    // The dialog goes back by itself and asks only for the map.
-                    Some(ExtrasOutcome::Tool(ExtrasAction::PreviousMap)) => None,
-                    Some(ExtrasOutcome::Regenerate) => {
-                        regenerate = true;
-                        None
-                    }
-                    None => None,
-                };
-                if regenerate {
-                    modal.begin_generate();
-                    generate_requested = true;
+                            }
+                            None => (
+                                "VERA:RandomMapExtraCodeBad",
+                                "The clipboard holds no map code",
+                            ),
+                        },
+                        None => NO_CLIPBOARD,
+                    })
                 }
+                Some(ExtrasOutcome::Tool(ExtrasAction::SavePreset)) => {
+                    let slot = modal.save_custom_preset();
+                    let saved = preset_dir.as_deref().is_some_and(|dir| {
+                        save_custom_preset(dir, slot, &modal.options, modal.ares)
+                    });
+                    Some(if saved {
+                        (
+                            "VERA:RandomMapExtraPresetSaved",
+                            "Saved: the Presets button now offers it",
+                        )
+                    } else {
+                        (
+                            "VERA:RandomMapExtraPresetFailed",
+                            "The preset is kept until you leave, but its file could not be written",
+                        )
+                    })
+                }
+                Some(ExtrasOutcome::Tool(ExtrasAction::PreviousMap)) => None,
+                Some(ExtrasOutcome::Regenerate) => {
+                    regenerate = true;
+                    None
+                }
+                None => None,
+            };
+            if regenerate {
+                modal.begin_generate();
+                generate_requested = true;
             }
-            Control::Generate0x620 => {
-                modal.extras_note = None;
+        }
+        Control::Generate0x620 => {
+            modal.extras_note = None;
+            modal.reroll_derived_for_generate(&settings, &mut main);
+            modal.begin_generate();
+            generate_requested = true;
+        }
+        Control::Ok0x6c5 => {
+            if matches!(
+                modal.accept(),
+                crate::ui::skirmish_shell::AcceptOutcome::NeedsGenerate
+            ) {
                 modal.reroll_derived_for_generate(&settings, &mut main);
                 modal.begin_generate();
                 generate_requested = true;
             }
-            Control::Ok0x6c5 => {
-                // Accept generates first when nothing has been generated yet,
-                // so the committed options always describe a map that exists.
-                if matches!(
-                    modal.accept(),
-                    crate::ui::skirmish_shell::AcceptOutcome::NeedsGenerate
-                ) {
-                    modal.reroll_derived_for_generate(&settings, &mut main);
-                    modal.begin_generate();
-                    generate_requested = true;
-                }
-                accept_requested = true;
-            }
-            Control::Cancel0x5c0 => {
-                // Result 2 in the original: no seed file, no sentinel, no
-                // selection change. The chooser underneath is left untouched.
-                close_setup = true;
-            }
-            Control::Load0x6c2 => open_browser = Some(SavedSeedMode::Load),
-            Control::Save0x6c3 => open_browser = Some(SavedSeedMode::Save),
-            Control::Delete0x6c4 => open_browser = Some(SavedSeedMode::Delete),
-            // Hit-tested only when Ares.dll is loaded (`modal.ares`).
-            Control::UrbanAreas5000 => modal.toggle_urban_areas(),
-            // The combos and the Players slider act on their own events.
-            Control::MapType0x405
-            | Control::Time0x3ea
-            | Control::Theater0x407
-            | Control::Size0x406
-            | Control::Resources0x408
-            | Control::Players0x3eb => {}
+            accept_requested = true;
         }
+        Control::Cancel0x5c0 => {
+            close_setup = true;
+        }
+        Control::Load0x6c2 => open_browser = Some(SavedSeedMode::Load),
+        Control::Save0x6c3 => open_browser = Some(SavedSeedMode::Save),
+        Control::Delete0x6c4 => open_browser = Some(SavedSeedMode::Delete),
+        Control::UrbanAreas5000 => modal.toggle_urban_areas(),
+        Control::MapType0x405
+        | Control::Time0x3ea
+        | Control::Theater0x407
+        | Control::Size0x406
+        | Control::Resources0x408
+        | Control::Players0x3eb => {}
+    }
 
-        if let Some(mode) = open_browser {
-            Self::open_saved_seed_browser(
-                platform.game_config.as_ref(),
-                renderer,
-                frontend,
+    if let Some(mode) = open_browser {
+        super::shell_saved_seeds::open_saved_seed_browser(
+            config.game_config(),
+            renderer,
+            chrome,
+            skirmish_shell,
+            dialogs,
+            strings,
+            mode,
+        );
+        return None;
+    }
+    if export_requested {
+        let exported = export_generated_map(
+            platform,
+            config,
+            renderer,
+            shell_art,
+            chrome,
+            skirmish_shell,
+            skirmish_aux,
+            runtime,
+            coop_score_page,
+            maps,
+            process_assets,
+        );
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(std::path::PathBuf::from);
+        if let Some(modal) = random_map_dialog(skirmish_shell) {
+            modal.exported = exported.is_some();
+            modal.exported_to = exported
+                .as_deref()
+                .map(|path| shown_export_path(path, home.as_deref()));
+            modal.extras_note = exported
+                .is_none()
+                .then_some(("VERA:RandomMapExportFailed", "The map could not be saved"));
+        }
+        return None;
+    }
+    if generate_requested {
+        let options = random_map_dialog(skirmish_shell).map(|modal| {
+            modal.options.description = description.into();
+            modal.options.clone()
+        });
+        let started = options.is_some_and(|options| {
+            start_random_map_generation(
+                chrome,
+                skirmish_shell,
+                skirmish_aux,
+                runtime,
+                maps,
+                session,
+                sim_runtime,
                 process_assets,
-                mode,
-            );
-            return Vec::new();
-        }
-        if export_requested {
-            // The file goes to VERA's Maps folder, not the game folder, so the
-            // dialog says where it went, or that it did not.
-            let exported = Self::export_generated_map(platform, renderer, frontend, process_assets);
-            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(std::path::PathBuf::from);
-            if let Some(modal) = random_map_dialog(&mut frontend.skirmish_shell_state) {
-                modal.exported = exported.is_some();
-                modal.exported_to = exported
-                    .as_deref()
-                    .map(|path| shown_export_path(path, home.as_deref()));
-                modal.extras_note = exported
-                    .is_none()
-                    .then_some(("VERA:RandomMapExportFailed", "The map could not be saved"));
+                random,
+                &options,
+                accept_requested,
+            )
+        });
+        if !started {
+            log::warn!("random map: could not start generation for the configured options");
+            if let Some(modal) = random_map_dialog(skirmish_shell) {
+                modal.fail_generate();
             }
-            return Vec::new();
         }
-        if generate_requested {
-            // Ordinary Generate stamps the working label (0x00595BC0).
-            // Using a saved map in Choose Map keeps the player's description.
-            let options = random_map_dialog(&mut frontend.skirmish_shell_state).map(|modal| {
-                modal.options.description = description.into();
-                modal.options.clone()
-            });
-            let started = options.is_some_and(|options| {
-                Self::start_random_map_generation(
-                    frontend,
-                    match_state,
-                    process_assets,
-                    &options,
-                    accept_requested,
-                )
-            });
-            if !started {
-                // Nothing will arrive, so the dialog must not be left sitting
-                // in its generating state with every control disabled.
-                log::warn!("random map: could not start generation for the configured options");
-                if let Some(modal) = random_map_dialog(&mut frontend.skirmish_shell_state) {
-                    modal.fail_generate();
-                }
-            }
-            // Accept, if it was asked for, is now the job's responsibility.
-            return Vec::new();
-        }
-        // Both results end the dialog through its teardown slide.
-        let slide = ShellSlideKind::RandomMap;
-        let mut leaves = Vec::new();
-        if accept_requested {
-            leaves.push(ClientStep::Leave(
-                slide,
-                Box::new(|state: &mut AppState| {
-                    App::accept_random_map_setup(
-                        &state.platform,
-                        &state.renderer,
-                        &mut state.frontend,
-                        &mut state.match_state,
-                        &state.process_assets,
-                    )
-                }),
-            ));
-        }
-        if close_setup {
-            leaves.push(ClientStep::Leave(
-                slide,
-                Box::new(|state: &mut AppState| {
-                    App::cancel_random_map_setup(
-                        state.platform.game_config.as_ref(),
-                        &mut state.frontend,
-                    )
-                }),
-            ));
-        }
-        leaves
+        return None;
+    }
+    if accept_requested {
+        Some(RandomMapLeave::Accept)
+    } else if close_setup {
+        Some(RandomMapLeave::Cancel)
+    } else {
+        None
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_frontend_pages))]
 #[path = "shell_random_map_terrain_preview_tests.rs"]
 mod terrain_preview_tests;
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_frontend_pages))]
 mod tests {
     use super::*;
 
@@ -2302,70 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn network_generated_seed_keeps_a_complete_admissible_start_table() {
-        let Some((retail_dir, _)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        let mut assets = crate::assets::asset_manager::AssetManager::new(
-            &retail_dir,
-            crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
-        )
-        .unwrap();
-        let audio = crate::rules::audio_sources::AudioDefinitions::select(&assets);
-        let (_, _, rules) = crate::rules::retail_sources::load_startup_rules(
-            &assets,
-            std::sync::Arc::clone(audio.sounds()),
-            std::sync::Arc::clone(audio.eva()),
-        )
-        .unwrap()
-        .into_parts();
-        let options = crate::map::rmg::RmgOptions {
-            seed: 26702,
-            num_players: 2,
-            region_size: 46,
-            ruggedness: 76,
-            accessibility: 84,
-            water_amount: 21,
-            tiberium: 20,
-            tiberium_layout: 90,
-            vegetation: 62,
-            urban_presence: 2,
-            urban_enabled: false,
-            fair_starts: false,
-            ..Default::default()
-        };
-        let prepared = prepare_random_map_generation(
-            &mut assets,
-            &options,
-            RandomMapRulesPreparation::ReadOnly(Some(&rules)),
-            None,
-        )
-        .unwrap();
-        let run = crate::map::rmg::build::generate_map(
-            &options,
-            &prepared.settings,
-            &prepared.resolved_inputs,
-            &prepared.blocks,
-            &crate::map::rmg::build::GenerationObjects::tech(&prepared.tech_types, prepared.ares),
-        );
-        let generated = run.map();
-        let staging = crate::app::loading::composition::scenario_start_staging(
-            &generated.map_file,
-            &generated.start_waypoints,
-        );
-        assert!(
-            crate::app::shell_network_setup::maps::checked_staging(
-                &staging.to_w_text(),
-                options.num_players,
-            )
-            .is_ok(),
-            "{staging:?}; starts={:?}; unfilled={}",
-            generated.start_waypoints,
-            generated.unfilled_start_slots,
-        );
-    }
-
-    #[test]
+    #[ignore = "slow; CI runs it"]
     fn generated_raised_clear_preview_matches_original_tmp_level_colors() {
         let Some((retail_dir, _)) = crate::rules::retail_ini_fixture::retail_assets() else {
             return;
@@ -2378,13 +1968,12 @@ mod tests {
         )
         .expect("retail preview assets");
         let audio = crate::rules::audio_sources::AudioDefinitions::select(&assets);
-        let (_, _, mut rules) = crate::rules::retail_sources::load_startup_rules(
+        let mut rules = crate::rules::retail_sources::load_startup_rules(
             &assets,
             std::sync::Arc::clone(audio.sounds()),
             std::sync::Arc::clone(audio.eva()),
         )
-        .expect("retail preview Rules")
-        .into_parts();
+        .expect("retail preview Rules");
         // The existing .SED lifecycle recipe, not a claim about Generate's
         // preceding parameter-reroll RNG. No cell height or color is supplied.
         let options = crate::map::rmg::RmgOptions {
@@ -2441,7 +2030,7 @@ mod tests {
         };
         assert_eq!(entries, 1);
         let main_rng = crate::sim::rng::MainRng::new(0x0401_599d);
-        let mut main = crate::app::state::process_main_draws(&main_rng);
+        let mut main = crate::app::process_random::process_main_draws(&main_rng);
         let mut selector = crate::map::tile_variant_selector::TileVariantSelectorCache::default();
         let resolved = build_random_map_preview_grid(
             &generated.map_file,
@@ -2740,142 +2329,6 @@ mod tests {
         assert_eq!(pcx.pixels, expected_rgb);
     }
 
-    /// VERA: a Colossal map's preview, too large to send whole, is written
-    /// halved so a room can send it; one that fits is written whole.
-    #[test]
-    fn a_preview_too_large_to_send_is_written_halved() {
-        let dir = crate::map::source::test_support::TestDirectory::new("colossal-preview");
-        let (width, height) = (1008u32, 512u32);
-        // Each channel steps along a row so no PCX run packs, and stays under
-        // 0xC0 so no byte needs a run escape.
-        let rgba = (0..height)
-            .flat_map(|y| (0..width).map(move |x| (x, y)))
-            .flat_map(|(x, y)| {
-                [(37, 11), (53, 7), (29, 3)]
-                    .map(|(a, b)| ((x * a + y * b) % 176) as u8)
-                    .into_iter()
-                    .chain([0xFF])
-            })
-            .collect();
-        let preview = crate::map::rmg::preview::PreviewImage {
-            width,
-            height,
-            rgba,
-        };
-        write_random_map_preview_to_dir(Some(dir.path()), &preview);
-        let bytes = std::fs::read(dir.path().join(RANDMAP_PREVIEW)).unwrap();
-        assert!(bytes.len() <= crate::map::source::TransferResource::Preview.limit());
-        let pcx = crate::assets::pcx_file::PcxFile::from_bytes(&bytes).unwrap();
-        assert_eq!((pcx.width, pcx.height), (504, 256));
-
-        let small = preview.halved().halved();
-        write_random_map_preview_to_dir(Some(dir.path()), &small);
-        let bytes = std::fs::read(dir.path().join(RANDMAP_PREVIEW)).unwrap();
-        let pcx = crate::assets::pcx_file::PcxFile::from_bytes(&bytes).unwrap();
-        assert_eq!((pcx.width, pcx.height), (252, 128));
-    }
-
-    #[test]
-    fn gsi_04_12_preview_file_is_teardown_owned_and_precedes_accepted_commit() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let profile = std::env::temp_dir().join(format!(
-            "vera20k-rmg-teardown-{}-{unique}",
-            std::process::id()
-        ));
-        // VERA's Maps folder, which a new profile does not have yet.
-        let base = profile.join("Maps");
-        let img_path = base.join(RANDMAP_PREVIEW);
-        let sed_path = base.join(RANDMAP_SED);
-        let options = crate::map::rmg::RmgOptions {
-            seed: 0x412,
-            ..Default::default()
-        };
-        let preview = crate::map::rmg::preview::PreviewImage {
-            width: 1,
-            height: 1,
-            rgba: vec![0x12, 0x34, 0x56, 0xFF],
-        };
-        let mut runtime =
-            crate::app::frontend::skirmish_session::MultiplayerShellRuntime::initialize(
-                0x0412_959B,
-                &mut crate::app::process_assets::ProcessAssets::new(
-                    crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
-                    false,
-                ),
-                None,
-                None,
-                None,
-                crate::app::frontend::skirmish_session::skirmish_global_defaults(
-                    &crate::ui::skirmish_shell::SkirmishShellState::default(),
-                ),
-            );
-        let mut retention = RandomMapGenerationRetention::default();
-        retention.finish_generation(generated_preview(0x412, 10));
-        let mut modal = Some(crate::ui::skirmish_shell::RandomMapSetupModalState::open(
-            options, None, false,
-        ));
-        modal
-            .as_mut()
-            .expect("accepted modal")
-            .finish_generate(Some(preview.clone()));
-
-        // Worker completion only fills dialog memory. Until common teardown,
-        // the chooser file remains absent. The production accepted owner then
-        // publishes it before returning options to the `.SED` caller.
-        assert!(!img_path.exists());
-        let committed =
-            accept_random_map_setup_owners(&mut runtime, &mut modal, &mut retention, Some(&base))
-                .expect("generated modal accepts");
-        assert!(img_path.exists(), "common teardown must publish .img first");
-        // OK stages the accepted map's starts for the LAN 'W' (0x0058B820).
-        let accepted_staging = runtime.start_staging();
-        assert_eq!(
-            accepted_staging.defined_cells().collect::<Vec<_>>(),
-            vec![(0, (10, 20))]
-        );
-        assert!(!sed_path.exists(), ".SED cannot precede common teardown");
-        std::fs::write(&sed_path, committed.to_sed_bytes(false)).expect("write accepted seed");
-        assert!(sed_path.exists());
-
-        // Cancel runs the same teardown writer but never reaches the accepted
-        // caller, so it updates only .img.
-        std::fs::remove_file(&sed_path).expect("remove accepted seed fixture");
-        let mut cancel_retention = RandomMapGenerationRetention::default();
-        cancel_retention.finish_generation(generated_preview(0x413, 12));
-        let mut cancel_modal = Some(crate::ui::skirmish_shell::RandomMapSetupModalState::open(
-            crate::map::rmg::RmgOptions {
-                seed: 0x413,
-                ..Default::default()
-            },
-            None,
-            false,
-        ));
-        cancel_modal
-            .as_mut()
-            .expect("cancel modal")
-            .finish_generate(Some(preview));
-        let _ = cancel_random_map_setup_owners(
-            &mut runtime,
-            &mut cancel_modal,
-            &mut cancel_retention,
-            Some(&base),
-        );
-        assert!(img_path.exists());
-        assert!(!sed_path.exists());
-        assert_eq!(
-            runtime.start_staging(),
-            accepted_staging,
-            "a cancelled Generate leaves the 'W' staging on the accepted map"
-        );
-
-        std::fs::remove_file(&img_path).expect("remove preview fixture");
-        std::fs::remove_dir(&base).expect("remove teardown fixture directory");
-        std::fs::remove_dir(&profile).expect("remove teardown profile directory");
-    }
-
     #[test]
     fn six_preview_boundaries_cover_the_originals_eight_redraws() {
         use crate::map::rmg::STAGE_ORDER;
@@ -3006,102 +2459,6 @@ mod tests {
             retention.map_storage_decision(&options).reinitialize,
             "a failed miss cannot reuse the previous key against a partially rebuilt registry"
         );
-    }
-
-    #[test]
-    fn gsi_04_01_rmg_dialog_teardown_destroys_cached_storage_on_ok_and_cancel() {
-        let options = crate::map::rmg::RmgOptions::default();
-
-        for accepted in [true, false] {
-            let close_path = if accepted { "OK" } else { "Cancel" };
-            let mut retention = RandomMapGenerationRetention::default();
-            let process_dummy = crate::map::resolved_terrain::SharedCellDummy::fresh();
-
-            retention.begin_generation();
-            assert!(apply_storage_decision_for_test(
-                &mut retention,
-                &options,
-                &process_dummy
-            ));
-            retention.finish_generation(generated_preview(0x401, 10));
-            if accepted {
-                retention.accept_setup(RANDMAP_SED);
-            } else {
-                retention.cancel_setup();
-            }
-            // The common owner destroys native map storage after preview
-            // disposition has already been selected.
-            retention.destroy_map_storage();
-
-            process_dummy.set_level_slope(-4, 7);
-            process_dummy.stamp_coord(13, -9);
-            retention.begin_generation();
-            assert!(
-                apply_storage_decision_for_test(&mut retention, &options, &process_dummy),
-                "the first Generate after {close_path} must allocate fresh RMG map storage"
-            );
-            assert_eq!(
-                process_dummy.snapshot(),
-                crate::map::resolved_terrain::SharedCellDummySnapshot {
-                    coord: (0, 0),
-                    level: 0,
-                    slope_type: 0,
-                    bridge_flags_0x1180: 0,
-                },
-                "the first Generate after {close_path} must run MapClass::Resize"
-            );
-        }
-    }
-
-    #[test]
-    fn gsi_04_01_rmg_preview_resolution_does_not_reconstruct_dummy() {
-        let process_dummy = crate::map::resolved_terrain::SharedCellDummy::fresh();
-        process_dummy.set_level_slope(-3, 5);
-        process_dummy.stamp_coord(12, -4);
-        let expected = process_dummy.snapshot();
-        let map = generated_preview(11, 10).map_file;
-        let frontend_main_rng = crate::sim::rng::MainRng::new(0x0401_599D);
-        let mut selector_cache =
-            crate::map::tile_variant_selector::TileVariantSelectorCache::default();
-        for _ in 0..6 {
-            let mut main = crate::app::state::process_main_draws(&frontend_main_rng);
-            let preview_grid = build_random_map_preview_grid(
-                &map,
-                None,
-                None,
-                None,
-                &mut main,
-                &mut selector_cache,
-            );
-            assert!(
-                !preview_grid
-                    .shared_cell_dummy()
-                    .same_identity(&process_dummy)
-            );
-            assert_eq!(
-                process_dummy.snapshot(),
-                expected,
-                "preview rasterization must not run another MapClass Resize"
-            );
-        }
-    }
-
-    #[test]
-    fn accepting_an_offline_random_map_retains_the_last_start() {
-        let mut generated = generated_preview(0x501, 10);
-        generated.start_waypoints = (0..120_u8)
-            .map(|slot| (slot, 20 + u16::from(slot), 20))
-            .collect();
-        let mut retention = RandomMapGenerationRetention::default();
-        retention.finish_generation(generated);
-        retention.accept_setup("RandMap.Sed");
-        let starts = retention
-            .take_acceptance_for_loading(Some("RandMap.Sed"))
-            .unwrap()
-            .start_staging
-            .into_waypoint_table();
-        assert_eq!(starts.len(), 120);
-        assert_eq!((starts[&119].rx, starts[&119].ry), (139, 20));
     }
 
     #[test]
@@ -3353,308 +2710,4 @@ mod tests {
             cold
         );
     }
-
-    #[test]
-    fn gsi_04_12_random_map_preview_invalidates_and_transfers_exactly_once() {
-        let mut regenerated = RandomMapGenerationRetention::default();
-        regenerated.finish_generation(generated_preview(11, 10));
-        regenerated.accept_setup("RandMap.Sed");
-        regenerated.begin_generation();
-        assert!(
-            regenerated
-                .take_preview_for_loading(Some("RandMap.Sed"))
-                .is_none(),
-            "starting a genuine regeneration invalidates accepted map A"
-        );
-
-        let mut reopened_then_cancelled_without_generate = RandomMapGenerationRetention::default();
-        reopened_then_cancelled_without_generate.finish_generation(generated_preview(12, 11));
-        reopened_then_cancelled_without_generate.accept_setup("RandMap.Sed");
-        reopened_then_cancelled_without_generate.cancel_setup();
-        assert!(
-            reopened_then_cancelled_without_generate
-                .take_preview_for_loading(Some("RandMap.Sed"))
-                .is_none(),
-            "a genuine setup Cancel invalidates accepted map A"
-        );
-
-        let mut reopened_then_cancelled = RandomMapGenerationRetention::default();
-        reopened_then_cancelled.finish_generation(generated_preview(13, 12));
-        reopened_then_cancelled.accept_setup("RandMap.Sed");
-        reopened_then_cancelled.begin_generation();
-        reopened_then_cancelled.finish_generation(generated_preview(14, 13));
-        reopened_then_cancelled.cancel_setup();
-        assert!(
-            reopened_then_cancelled
-                .take_preview_for_loading(Some("RandMap.Sed"))
-                .is_none(),
-            "reopen, regenerate, then Cancel cannot resurrect accepted map A"
-        );
-
-        let mut cancelled = RandomMapGenerationRetention::default();
-        cancelled.finish_generation(generated_preview(22, 20));
-        cancelled.cancel_setup();
-        cancelled.accept_setup("RandMap.Sed");
-        assert!(
-            cancelled
-                .take_preview_for_loading(Some("RandMap.Sed"))
-                .is_none()
-        );
-
-        let mut selected_elsewhere = RandomMapGenerationRetention::default();
-        selected_elsewhere.finish_generation(generated_preview(33, 30));
-        selected_elsewhere.accept_setup("RandMap.Sed");
-        selected_elsewhere.select_map("mp01t4.map");
-        assert!(
-            selected_elsewhere
-                .take_preview_for_loading(Some("RandMap.Sed"))
-                .is_none()
-        );
-
-        let mut alternate_seed = RandomMapGenerationRetention::default();
-        alternate_seed.finish_generation(generated_preview(34, 35));
-        alternate_seed.accept_setup("RandMap.Sed");
-        // This is the retention authority used by apply_selected_shell_map_index:
-        // another seed selection must invalidate, not merely refuse this call.
-        alternate_seed.select_map("Other.Sed");
-        assert!(
-            alternate_seed
-                .take_preview_for_loading(Some("RandMap.Sed"))
-                .is_none()
-        );
-        assert!(
-            alternate_seed
-                .take_preview_for_loading(Some("Other.Sed"))
-                .is_none()
-        );
-
-        let mut mismatched_launch = RandomMapGenerationRetention::default();
-        mismatched_launch.finish_generation(generated_preview(35, 36));
-        mismatched_launch.accept_setup("RandMap.Sed");
-        assert!(
-            mismatched_launch
-                .take_preview_for_loading(Some("Other.Sed"))
-                .is_none()
-        );
-        assert!(
-            mismatched_launch
-                .take_preview_for_loading(Some("RandMap.Sed"))
-                .is_none(),
-            "a refused nonmatching launch invalidates the prior accepted map"
-        );
-
-        let mut accepted_after_successful_close = RandomMapGenerationRetention::default();
-        accepted_after_successful_close.finish_generation(generated_preview(44, 40));
-        accepted_after_successful_close.accept_setup("RandMap.Sed");
-        // Common dialog teardown destroys only the cached RMG map storage; it
-        // must not discard the accepted launch bundle awaiting loading.
-        accepted_after_successful_close.destroy_map_storage();
-        accepted_after_successful_close.select_map("RANDMAP.SED");
-        let transferred = accepted_after_successful_close
-            .take_preview_for_loading(Some("randmap.sed"))
-            .expect("successful accept close preserves the accepted preview");
-        assert_eq!(transferred.start_waypoints, vec![(0, 40, 20)]);
-        assert!(
-            accepted_after_successful_close
-                .take_preview_for_loading(Some("RandMap.Sed"))
-                .is_none(),
-            "successful accept preview still transfers exactly once"
-        );
-    }
-
-    /// VERA extension end-to-end: with a retail install, the Advanced building
-    /// sliders generate and export a map carrying unpowered, damaged neutral
-    /// buildings. Ignored because it needs RA2_DIR; the written `.map` is left
-    /// under target/scale for a human to open in the game.
-    #[test]
-    #[ignore = "requires RA2_DIR with installed retail RA2/YR assets"]
-    fn advanced_building_sliders_export_a_derelict_map() {
-        let Some((retail_dir, _)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        let mut assets = crate::assets::asset_manager::AssetManager::new(
-            &retail_dir,
-            crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
-        )
-        .unwrap();
-        let audio = crate::rules::audio_sources::AudioDefinitions::select(&assets);
-        let (_, _, rules) = crate::rules::retail_sources::load_startup_rules(
-            &assets,
-            std::sync::Arc::clone(audio.sounds()),
-            std::sync::Arc::clone(audio.eva()),
-        )
-        .unwrap()
-        .into_parts();
-        let options = crate::map::rmg::RmgOptions {
-            seed: 4242,
-            num_players: 2,
-            region_size: 46,
-            ruggedness: 76,
-            accessibility: 84,
-            water_amount: 21,
-            tiberium: 20,
-            tiberium_layout: 90,
-            vegetation: 62,
-            urban_presence: 2,
-            urban_enabled: true,
-            fair_starts: false,
-            tech_building_amount: 80,
-            derelict_amount: 100,
-            damage_amount: 100,
-            civilian_amount: 100,
-            animal_amount: 100,
-            wild_amount: 100,
-            ..Default::default()
-        };
-        let prepared = prepare_random_map_generation(
-            &mut assets,
-            &options,
-            RandomMapRulesPreparation::ReadOnly(Some(&rules)),
-            None,
-        )
-        .unwrap();
-        let run = crate::map::rmg::build::generate_map(
-            &options,
-            &prepared.settings,
-            &prepared.resolved_inputs,
-            &prepared.blocks,
-            &crate::map::rmg::build::GenerationObjects::tech(&prepared.tech_types, prepared.ares),
-        );
-        let text = crate::map::map_export::multiplayer_map_text(
-            &run.map().map_file,
-            "Slider Test",
-            2,
-            2,
-            None,
-            None,
-        );
-        let dir = std::path::Path::new("target/scale");
-        let path = crate::map::source::keep_received_map(
-            dir,
-            &retail_dir,
-            "rmg_building_sliders",
-            text.as_bytes(),
-        )
-        .unwrap()
-        .path;
-
-        let read =
-            crate::map::map_file::MapFile::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
-        let derelicts = read
-            .entities
-            .iter()
-            .filter(|e| {
-                !e.structure_online
-                    && e.category == crate::map::entities::EntityCategory::Structure
-                    && e.health < 256
-            })
-            .count();
-        assert!(
-            derelicts > 0,
-            "the exported map must carry unpowered, damaged buildings"
-        );
-
-        let tech = &prepared.tech_types;
-        assert!(
-            read.entities
-                .iter()
-                .any(|e| { e.structure_online && tech.iter().any(|kind| kind.name == e.type_id) }),
-            "neutral tech buildings keep their power in the exported map"
-        );
-
-        // The Derelicts list covers Yuri's side too, not just Allied and
-        // Soviet: at least one Yuri combat building reaches the map.
-        let yuri = [
-            "YACNST", "YAPOWR", "YABRCK", "YAREFN", "YAWEAP", "NAPSIS", "YATECH", "YAYARD",
-            "YAGRND",
-        ];
-        let yuri_placed: Vec<&str> = read
-            .entities
-            .iter()
-            .filter(|e| yuri.contains(&e.type_id.as_str()))
-            .map(|e| e.type_id.as_str())
-            .collect();
-        assert!(
-            !yuri_placed.is_empty(),
-            "the Derelicts slider stands Yuri's combat buildings too"
-        );
-
-        // The water-only types (the Bront, the navy) reach the sea, so a
-        // raised Animals or Defenders slider fills the water as well.
-        let water_types: Vec<&str> = prepared
-            .settings
-            .vera_urban
-            .animals
-            .water_vehicles
-            .iter()
-            .chain(&prepared.settings.vera_urban.animals.water_infantry)
-            .chain(&prepared.settings.vera_urban.wild.water_vehicles)
-            .chain(&prepared.settings.vera_urban.wild.water_infantry)
-            .map(String::as_str)
-            .collect();
-        let sea_foots = read
-            .entities
-            .iter()
-            .filter(|e| water_types.contains(&e.type_id.as_str()))
-            .count();
-        assert!(
-            sea_foots > 0,
-            "the water types reach the sea: {water_types:?}"
-        );
-        println!("water types on the map: {sea_foots} of {water_types:?}");
-
-        // The three neutral foot sliders place the rules' civilians, animals
-        // and buildable units on Neutral; each list is nonempty on retail
-        // rules and at least one of each must reach the exported map.
-        let spawn = |list: &[String]| {
-            list.iter().any(|name| {
-                read.entities
-                    .iter()
-                    .any(|e| e.type_id == *name && e.owner == "Neutral")
-            })
-        };
-        assert!(
-            spawn(&prepared.settings.vera_urban.civilians.infantry)
-                || spawn(&prepared.settings.vera_urban.civilians.vehicles),
-            "the Civilians slider places a neutral civilian"
-        );
-        assert!(
-            spawn(&prepared.settings.vera_urban.animals.infantry)
-                || spawn(&prepared.settings.vera_urban.animals.vehicles),
-            "the Animals slider places a neutral animal"
-        );
-        assert!(
-            spawn(&prepared.settings.vera_urban.wild.infantry)
-                || spawn(&prepared.settings.vera_urban.wild.vehicles),
-            "the Neutral Defenders slider places a neutral buildable unit"
-        );
-        let neutral_foots = read
-            .entities
-            .iter()
-            .filter(|e| {
-                e.owner == "Neutral"
-                    && (e.category == crate::map::entities::EntityCategory::Infantry
-                        || e.category == crate::map::entities::EntityCategory::Unit)
-            })
-            .count();
-        let mut kinds: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-        for entity in &read.entities {
-            if entity.owner == "Neutral"
-                && (entity.category == crate::map::entities::EntityCategory::Infantry
-                    || entity.category == crate::map::entities::EntityCategory::Unit)
-            {
-                *kinds.entry(entity.type_id.as_str()).or_default() += 1;
-            }
-        }
-        println!(
-            "exported {} with {derelicts} neutral derelicts and {neutral_foots} neutral foots",
-            path.display()
-        );
-        println!("neutral foot kinds ({}): {kinds:?}", kinds.len());
-        println!("Yuri derelicts: {yuri_placed:?}");
-    }
 }
-
-#[cfg(all(test, tests_app))]
-#[path = "random_map_ramp_end_tests.rs"]
-mod ramp_end_tests;

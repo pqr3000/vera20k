@@ -1,10 +1,12 @@
 //! VERA's Game Options box on the skirmish page (`0x102`). OK, Enter or Esc
 //! closes the box: VERA's own settings go under `[VERA]`, and the session
 //! options gamemd keeps but YR's page never shows (Tech Level, Bases, Fog of
-//! War, Multi-Engineer and Harvester Truce) back to the page, which keeps
-//! them with its other options. Superweapon Limit and Terrain Deformation
-//! also seed a host's network room. Allow cheat codes applies only to typed
-//! commands during offline skirmish.
+//! War, Multi-Engineer and Harvester Truce), with VERA's No Harvester
+//! Auto-Attack and Upgrade Crate Limit, back to the page, which keeps them
+//! with its other options.
+//! Superweapon Limit, Terrain Deformation and Fix Original Gameplay Bugs also
+//! seed a host's network room.
+//! Allow cheat codes applies only to typed commands during offline skirmish.
 
 use vera20k_gui::{NodeId, NodeKind, NodeSpec, Prop, Value};
 
@@ -21,12 +23,15 @@ use super::SkirmishShellLayout;
 /// The page's button: the room's button text.
 pub const GAME_OPTIONS_LABEL: &str = "GUI:GameOptions";
 pub const GAME_OPTIONS_HELP: &str = "VERA:SkirmishGameOptionsHelp";
-/// `docs/terrain-deformation.md`.
+/// `docs/en/terrain-deformation.md`.
 pub const TERRAIN_DEFORMATION_LABEL: &str = "VERA:TerrainDeformation";
 pub const TERRAIN_DEFORMATION_HELP: &str = "VERA:TerrainDeformationHelp";
+/// `docs/en/original-bug-fixes.md`.
+pub const FIX_ORIGINAL_BUGS_LABEL: &str = "VERA:FixOriginalBugs";
+pub const FIX_ORIGINAL_BUGS_HELP: &str = "VERA:FixOriginalBugsHelp";
 pub const SKIRMISH_CHEATS_LABEL: &str = "VERA:SkirmishCheats";
 pub const SKIRMISH_CHEATS_HELP: &str = "VERA:SkirmishCheatsHelp";
-/// `docs/superweapon-limit.md`.
+/// `docs/en/superweapon-limit.md`.
 pub const SUPERWEAPON_LIMIT_LABEL: &str = "VERA:SuperweaponLimit";
 pub const SUPERWEAPON_LIMIT_HELP: &str = "VERA:SuperweaponLimitHelp";
 /// The slider's plaque at its left end.
@@ -44,6 +49,17 @@ pub const MULTI_ENGINEER_LABEL: &str = "VERA:MultiEngineer";
 pub const MULTI_ENGINEER_HELP: &str = "VERA:MultiEngineerHelp";
 pub const HARVESTER_TRUCE_LABEL: &str = "VERA:HarvesterTruce";
 pub const HARVESTER_TRUCE_HELP: &str = "VERA:HarvesterTruceHelp";
+/// VERA's own match option beside them; `docs/en/no-harvester-auto-attack.md`.
+pub const NO_HARVESTER_AUTO_ATTACK_LABEL: &str = "VERA:NoHarvesterAutoAttack";
+pub const NO_HARVESTER_AUTO_ATTACK_HELP: &str = "VERA:NoHarvesterAutoAttackHelp";
+/// VERA's Upgrade Crate Limit (`GameOptions::upgrade_crate_limit`).
+pub const UPGRADE_CRATE_LIMIT_LABEL: &str = "VERA:UpgradeCrateLimit";
+pub const UPGRADE_CRATE_LIMIT_HELP: &str = "VERA:UpgradeCrateLimitHelp";
+/// The slider's plaque at its left end: gamemd's own, once.
+pub const UPGRADE_CRATE_LIMIT_OFF: &str = "VERA:UpgradeCrateLimitOff";
+/// VERA's Extra Upgrade Crates (`GameOptions::extra_upgrade_crates`).
+pub const EXTRA_UPGRADE_CRATES_LABEL: &str = "VERA:ExtraUpgradeCrates";
+pub const EXTRA_UPGRADE_CRATES_HELP: &str = "VERA:ExtraUpgradeCratesHelp";
 
 /// The Tech Level slider of this box and of the room's Game Options, over
 /// the levels `[MultiplayerDialogSettings] TechLevel` holds in retail (10)
@@ -72,6 +88,39 @@ pub fn superweapon_limit_text(limit: u8) -> String {
     }
 }
 
+/// The Upgrade Crate Limit slider: its left end is gamemd's own (0), each
+/// step right doubles the limit, 2 up to
+/// [`UPGRADE_CRATE_LIMIT_MAX`](crate::sim::game_options::UPGRADE_CRATE_LIMIT_MAX).
+pub const UPGRADE_CRATE_LIMIT_RANGE: TrackbarRange = TrackbarRange::new(0, 10, 1);
+
+/// The slider position of a stored limit: the doubling at or below it.
+pub fn upgrade_crate_limit_position(limit: u16) -> i32 {
+    if limit <= 1 {
+        0
+    } else {
+        (limit.ilog2() as i32).min(UPGRADE_CRATE_LIMIT_RANGE.max)
+    }
+}
+
+/// The limit a slider position stores.
+pub fn upgrade_crate_limit_at(position: i32) -> u16 {
+    match UPGRADE_CRATE_LIMIT_RANGE
+        .stepped(position)
+        .min(UPGRADE_CRATE_LIMIT_RANGE.max)
+    {
+        position if position <= 0 => 0,
+        position => 1 << position,
+    }
+}
+
+/// What the slider's plaque reads for a stored limit.
+pub fn upgrade_crate_limit_text(limit: u16) -> String {
+    match limit {
+        0 | 1 => crate::i18n::tr(UPGRADE_CRATE_LIMIT_OFF),
+        limit => limit.to_string(),
+    }
+}
+
 /// The rules the box shows: VERA's own, as the profile stores them, and the
 /// page's session options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,6 +128,7 @@ pub struct MatchRules {
     /// 0 while off, else 2 up ([`admitted_superweapon_limit`]).
     pub superweapon_limit: u8,
     pub terrain_deformation: bool,
+    pub fix_original_bugs: bool,
     pub skirmish_cheats: bool,
     /// `SkirmishShellState::session`.
     pub session: SessionOptions,
@@ -94,9 +144,16 @@ impl MatchRules {
             GameOptionsControl::FogOfWar => Some(&mut self.session.fog_of_war),
             GameOptionsControl::MultiEngineer => Some(&mut self.session.multi_engineer),
             GameOptionsControl::HarvesterTruce => Some(&mut self.session.harvester_truce),
+            GameOptionsControl::NoHarvesterAutoAttack => {
+                Some(&mut self.session.no_harvester_auto_attack)
+            }
+            GameOptionsControl::ExtraUpgradeCrates => Some(&mut self.session.extra_upgrade_crates),
             GameOptionsControl::TerrainDeformation => Some(&mut self.terrain_deformation),
+            GameOptionsControl::FixOriginalBugs => Some(&mut self.fix_original_bugs),
             GameOptionsControl::SkirmishCheats => Some(&mut self.skirmish_cheats),
-            GameOptionsControl::Slider(_) | GameOptionsControl::Ok => None,
+            GameOptionsControl::Superweapons | GameOptionsControl::Slider(_) | GameOptionsControl::Ok => {
+                None
+            }
         }
     }
 
@@ -111,15 +168,21 @@ impl MatchRules {
 pub enum GameOptionsSlider {
     SuperweaponLimit,
     TechLevel,
+    UpgradeCrateLimit,
 }
 
 impl GameOptionsSlider {
-    pub const ALL: [Self; 2] = [Self::SuperweaponLimit, Self::TechLevel];
+    pub const ALL: [Self; 3] = [
+        Self::SuperweaponLimit,
+        Self::TechLevel,
+        Self::UpgradeCrateLimit,
+    ];
 
     pub fn range(self) -> TrackbarRange {
         match self {
             Self::SuperweaponLimit => SUPERWEAPON_LIMIT_RANGE,
             Self::TechLevel => TECH_LEVEL_RANGE,
+            Self::UpgradeCrateLimit => UPGRADE_CRATE_LIMIT_RANGE,
         }
     }
 }
@@ -132,21 +195,31 @@ pub enum GameOptionsControl {
     FogOfWar,
     MultiEngineer,
     HarvesterTruce,
+    NoHarvesterAutoAttack,
     TerrainDeformation,
     SkirmishCheats,
+    ExtraUpgradeCrates,
+    /// The button that opens VERA's Superweapons page.
+    Superweapons,
+    FixOriginalBugs,
     Ok,
 }
 
 /// Every control in paint order: the sliders, the checkboxes, then OK.
-const CONTROLS: [GameOptionsControl; 9] = [
+const CONTROLS: [GameOptionsControl; 14] = [
     GameOptionsControl::Slider(GameOptionsSlider::SuperweaponLimit),
     GameOptionsControl::Slider(GameOptionsSlider::TechLevel),
+    GameOptionsControl::Slider(GameOptionsSlider::UpgradeCrateLimit),
     GameOptionsControl::Bases,
     GameOptionsControl::FogOfWar,
     GameOptionsControl::MultiEngineer,
     GameOptionsControl::HarvesterTruce,
+    GameOptionsControl::NoHarvesterAutoAttack,
     GameOptionsControl::TerrainDeformation,
     GameOptionsControl::SkirmishCheats,
+    GameOptionsControl::ExtraUpgradeCrates,
+    GameOptionsControl::FixOriginalBugs,
+    GameOptionsControl::Superweapons,
     GameOptionsControl::Ok,
 ];
 
@@ -155,6 +228,7 @@ const fn slider_label_id(slider: GameOptionsSlider) -> i32 {
     match slider {
         GameOptionsSlider::SuperweaponLimit => 5,
         GameOptionsSlider::TechLevel => 11,
+        GameOptionsSlider::UpgradeCrateLimit => 13,
     }
 }
 
@@ -171,6 +245,11 @@ impl GameOptionsControl {
             Self::FogOfWar => 8,
             Self::MultiEngineer => 9,
             Self::HarvesterTruce => 10,
+            Self::NoHarvesterAutoAttack => 12,
+            Self::Slider(GameOptionsSlider::UpgradeCrateLimit) => 14,
+            Self::ExtraUpgradeCrates => 15,
+            Self::FixOriginalBugs => 16,
+            Self::Superweapons => 17,
         }
     }
 
@@ -184,13 +263,16 @@ impl GameOptionsControl {
     }
 
     /// The checkboxes, in the order the box lays them out.
-    pub const CHECKBOXES: [Self; 6] = [
+    pub const CHECKBOXES: [Self; 9] = [
         Self::Bases,
         Self::FogOfWar,
         Self::MultiEngineer,
         Self::HarvesterTruce,
+        Self::NoHarvesterAutoAttack,
         Self::TerrainDeformation,
         Self::SkirmishCheats,
+        Self::ExtraUpgradeCrates,
+        Self::FixOriginalBugs,
     ];
 
     /// The text beside it; OK draws its own.
@@ -198,12 +280,17 @@ impl GameOptionsControl {
         Some(match self {
             Self::Slider(GameOptionsSlider::SuperweaponLimit) => SUPERWEAPON_LIMIT_LABEL,
             Self::Slider(GameOptionsSlider::TechLevel) => TECH_LEVEL_LABEL,
+            Self::Slider(GameOptionsSlider::UpgradeCrateLimit) => UPGRADE_CRATE_LIMIT_LABEL,
             Self::Bases => BASES_LABEL,
             Self::FogOfWar => FOG_OF_WAR_LABEL,
             Self::MultiEngineer => MULTI_ENGINEER_LABEL,
             Self::HarvesterTruce => HARVESTER_TRUCE_LABEL,
+            Self::NoHarvesterAutoAttack => NO_HARVESTER_AUTO_ATTACK_LABEL,
             Self::TerrainDeformation => TERRAIN_DEFORMATION_LABEL,
             Self::SkirmishCheats => SKIRMISH_CHEATS_LABEL,
+            Self::ExtraUpgradeCrates => EXTRA_UPGRADE_CRATES_LABEL,
+            Self::Superweapons => crate::ui::skirmish_shell::superweapons::TITLE_LABEL,
+            Self::FixOriginalBugs => FIX_ORIGINAL_BUGS_LABEL,
             Self::Ok => return None,
         })
     }
@@ -214,12 +301,17 @@ impl GameOptionsControl {
         Some(match self {
             Self::Slider(GameOptionsSlider::SuperweaponLimit) => SUPERWEAPON_LIMIT_HELP,
             Self::Slider(GameOptionsSlider::TechLevel) => TECH_LEVEL_HELP,
+            Self::Slider(GameOptionsSlider::UpgradeCrateLimit) => UPGRADE_CRATE_LIMIT_HELP,
             Self::Bases => BASES_HELP,
             Self::FogOfWar => FOG_OF_WAR_HELP,
             Self::MultiEngineer => MULTI_ENGINEER_HELP,
             Self::HarvesterTruce => HARVESTER_TRUCE_HELP,
+            Self::NoHarvesterAutoAttack => NO_HARVESTER_AUTO_ATTACK_HELP,
             Self::TerrainDeformation => TERRAIN_DEFORMATION_HELP,
             Self::SkirmishCheats => SKIRMISH_CHEATS_HELP,
+            Self::ExtraUpgradeCrates => EXTRA_UPGRADE_CRATES_HELP,
+            Self::Superweapons => crate::ui::skirmish_shell::superweapons::HELP,
+            Self::FixOriginalBugs => FIX_ORIGINAL_BUGS_HELP,
             Self::Ok => return None,
         })
     }
@@ -232,11 +324,17 @@ pub const DIALOG: DialogResourceId = DialogResourceId(0x7103);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GameOptionsBox {
     pub rules: MatchRules,
+    /// The Superweapons button asked for its page: the app opens it, which
+    /// needs the rules this box does not hold.
+    pub open_superweapons: bool,
 }
 
 impl GameOptionsBox {
     pub fn new(rules: MatchRules) -> Self {
-        Self { rules }
+        Self {
+            rules,
+            open_superweapons: false,
+        }
     }
 
     /// The slider's position: Superweapon Limit's is 1 while off, else the
@@ -249,6 +347,9 @@ impl GameOptionsBox {
                 .session
                 .tech_level
                 .clamp(TECH_LEVEL_RANGE.min, TECH_LEVEL_RANGE.max),
+            GameOptionsSlider::UpgradeCrateLimit => {
+                upgrade_crate_limit_position(self.rules.session.upgrade_crate_limit)
+            }
         }
     }
 
@@ -259,6 +360,9 @@ impl GameOptionsBox {
                 superweapon_limit_text(self.rules.superweapon_limit)
             }
             GameOptionsSlider::TechLevel => self.rules.session.tech_level.to_string(),
+            GameOptionsSlider::UpgradeCrateLimit => {
+                upgrade_crate_limit_text(self.rules.session.upgrade_crate_limit)
+            }
         }
     }
 
@@ -272,6 +376,10 @@ impl GameOptionsBox {
             GameOptionsSlider::TechLevel => {
                 let level = TECH_LEVEL_RANGE.stepped(value);
                 std::mem::replace(&mut self.rules.session.tech_level, level) != level
+            }
+            GameOptionsSlider::UpgradeCrateLimit => {
+                let limit = upgrade_crate_limit_at(value);
+                std::mem::replace(&mut self.rules.session.upgrade_crate_limit, limit) != limit
             }
         }
     }
@@ -332,6 +440,10 @@ pub fn sync(
                 GameOptionsControl::Ok => NodeSpec::new(NodeKind::Button)
                     .with(Prop::Default, Value::Bool(true))
                     .with(Prop::Cancel, Value::Bool(true)),
+                GameOptionsControl::Superweapons => NodeSpec::new(NodeKind::Button).with(
+                    Prop::Text,
+                    Value::Text(control.label_key().map(crate::i18n::tr).unwrap_or_default()),
+                ),
                 _ => NodeSpec::new(NodeKind::Checkbox).with(
                     Prop::Text,
                     Value::Text(control.label_key().map(crate::i18n::tr).unwrap_or_default()),
@@ -358,6 +470,7 @@ pub fn sync(
         match CONTROLS.into_iter().find(|control| control.id() == id)? {
             GameOptionsControl::Slider(slider) => Some(layout.slider(slider)),
             GameOptionsControl::Ok => Some(layout.ok),
+            GameOptionsControl::Superweapons => Some(layout.superweapons),
             control => layout
                 .checkboxes()
                 .find(|(each, _)| *each == control)
@@ -400,7 +513,7 @@ pub fn pointer(
     y: i32,
 ) -> (Vec<PageCue>, bool) {
     let (mut cues, mut close) = (Vec::new(), false);
-    let Some(open) = state.game_options.as_mut() else {
+    let Some(open) = state.game_options_mut() else {
         return (cues, close);
     };
     if sync(controller, open, layout).is_none() {
@@ -431,6 +544,9 @@ pub fn pointer(
             PageEvent::Activated(id) if i32::from(id) == GameOptionsControl::Ok.id() => {
                 close = true
             }
+            PageEvent::Activated(id) if i32::from(id) == GameOptionsControl::Superweapons.id() => {
+                open.open_superweapons = true
+            }
             _ => {}
         }
     }
@@ -445,7 +561,7 @@ pub fn key(
     layout: &GameOptionsLayout,
     key: vera20k_gui::Key,
 ) -> bool {
-    let Some(open) = state.game_options.as_ref() else {
+    let Some(open) = state.game_options() else {
         return false;
     };
     if sync(controller, open, layout).is_none() {
@@ -470,9 +586,13 @@ pub struct GameOptionsLayout {
     pub superweapon_limit: RectPx,
     pub tech_level_label: RectPx,
     pub tech_level: RectPx,
+    pub upgrade_crate_limit_label: RectPx,
+    pub upgrade_crate_limit: RectPx,
     /// [`GameOptionsControl::CHECKBOXES`]' rects, in that order.
-    pub checkboxes: [RectPx; 6],
+    pub checkboxes: [RectPx; GameOptionsControl::CHECKBOXES.len()],
     pub ok: RectPx,
+    /// The button that opens the Superweapons page.
+    pub superweapons: RectPx,
     pub scale: ShellScale,
 }
 
@@ -481,10 +601,12 @@ impl GameOptionsLayout {
     /// Game Options (`MultiplayerSetupLayout::move_options_into_popup`): the
     /// shell's 451x326 menu box on the page's content, the sliders' labels
     /// and sliders in the room's two columns, gamemd's session checkboxes
-    /// under them on the left, VERA's own on the right, and OK in the room's
-    /// place.
+    /// under them on the left, VERA's own on the right (No Harvester
+    /// Auto-Attack first, in the wider column its label needs, and Fix
+    /// Original Gameplay Bugs last), the Upgrade Crate Limit slider below
+    /// both columns, and OK in the room's place.
     pub fn over(page: &SkirmishShellLayout) -> Self {
-        let scale = page.scale;
+        let scale = page.content_scale();
         // The retail page sits in its own window; a fitted one is the
         // 800x600 page, scaled.
         let menu = if scale.is_unscaled() {
@@ -504,8 +626,21 @@ impl GameOptionsLayout {
             superweapon_limit: popup(215, 30, 129, 21),
             tech_level_label: popup(24, 62, 185, 17),
             tech_level: popup(215, 60, 129, 21),
-            checkboxes: [left(0), left(1), left(2), left(3), right(0), right(1)],
+            upgrade_crate_limit_label: popup(24, 212, 185, 17),
+            upgrade_crate_limit: popup(215, 210, 129, 21),
+            checkboxes: [
+                left(0),
+                left(1),
+                left(2),
+                left(3),
+                right(0),
+                right(1),
+                right(2),
+                right(3),
+                right(4),
+            ],
             ok: popup(276, 292, 124, 24),
+            superweapons: popup(24, 292, 160, 24),
             scale,
         }
     }
@@ -522,6 +657,7 @@ impl GameOptionsLayout {
         match slider {
             GameOptionsSlider::SuperweaponLimit => self.superweapon_limit,
             GameOptionsSlider::TechLevel => self.tech_level,
+            GameOptionsSlider::UpgradeCrateLimit => self.upgrade_crate_limit,
         }
     }
 
@@ -530,6 +666,7 @@ impl GameOptionsLayout {
         match slider {
             GameOptionsSlider::SuperweaponLimit => self.superweapon_limit_label,
             GameOptionsSlider::TechLevel => self.tech_level_label,
+            GameOptionsSlider::UpgradeCrateLimit => self.upgrade_crate_limit_label,
         }
     }
 }
@@ -549,10 +686,8 @@ mod tests {
 
     impl Open {
         fn new(rules: MatchRules) -> Self {
-            let state = SkirmishShellState {
-                game_options: Some(GameOptionsBox::new(rules)),
-                ..Default::default()
-            };
+            let mut state = SkirmishShellState::default();
+            state.set_game_options(Some(GameOptionsBox::new(rules)));
             Open(DialogController::default(), state)
         }
         fn at(&mut self, at: Pointer, x: i32, y: i32) -> (Vec<PageCue>, bool) {
@@ -567,7 +702,7 @@ mod tests {
             self.at(Pointer::Up, x, y).1
         }
         fn rules(&self) -> MatchRules {
-            self.1.game_options.unwrap().rules
+            self.1.game_options().unwrap().rules
         }
     }
 
@@ -605,6 +740,18 @@ mod tests {
         );
         assert!(open.rules().terrain_deformation);
 
+        let check = checkbox_icon_rect(rect(GameOptionsControl::FixOriginalBugs), layout.scale);
+        let (x, y) = (check.x + 2, check.y + 2);
+        open.at(Pointer::Move, x, y);
+        assert_eq!(
+            hovered(open.0.gui()).and_then(GameOptionsControl::status_help_key),
+            Some(FIX_ORIGINAL_BUGS_HELP),
+        );
+        assert!(!open.rules().fix_original_bugs);
+        open.mouse_down(x, y);
+        open.mouse_up(x, y);
+        assert!(open.rules().fix_original_bugs);
+
         let check = checkbox_icon_rect(rect(GameOptionsControl::SkirmishCheats), layout.scale);
         let (x, y) = (check.x + 2, check.y + 2);
         open.at(Pointer::Move, x, y);
@@ -639,7 +786,7 @@ mod tests {
         open.mouse_up(bar.x + 1, row);
         assert_eq!(open.rules().session.tech_level, 1);
         assert_eq!(open.rules().superweapon_limit, 0);
-        for (control, rect) in layout.checkboxes().take(4) {
+        for (control, rect) in layout.checkboxes().take(5) {
             let check = checkbox_icon_rect(rect, layout.scale);
             let before = open.rules().checked(control);
             open.mouse_down(check.x + 2, check.y + 2);
@@ -648,8 +795,46 @@ mod tests {
         }
         let session = open.rules().session;
         assert!(!session.bases && session.fog_of_war && session.multi_engineer);
-        assert!(session.harvester_truce);
+        assert!(session.harvester_truce && session.no_harvester_auto_attack);
         assert!(!open.rules().short_game);
+    }
+
+    /// The Upgrade Crate Limit slider sits below the checkboxes: its left
+    /// end stores gamemd's own (0, "Off"), each step right doubles the
+    /// limit from 2 up to 1024.
+    #[test]
+    fn the_upgrade_crate_limit_slider_doubles_from_off() {
+        assert_eq!(upgrade_crate_limit_at(0), 0);
+        assert_eq!(upgrade_crate_limit_at(1), 2);
+        assert_eq!(upgrade_crate_limit_at(10), 1024);
+        assert_eq!(upgrade_crate_limit_position(0), 0);
+        assert_eq!(upgrade_crate_limit_position(4), 2);
+        // A limit a spawn file or VERA.INI gave between two steps shows at
+        // the step below it.
+        assert_eq!(upgrade_crate_limit_position(100), 6);
+        let layout = layout();
+        assert!(
+            layout
+                .checkboxes
+                .iter()
+                .all(|rect| rect.y + rect.h <= layout.upgrade_crate_limit.y)
+        );
+        let bar = layout.upgrade_crate_limit;
+        let row = bar.y + bar.h - 4;
+        let mut open = Open::new(MatchRules::default());
+        open.at(Pointer::Move, bar.x + 1, row);
+        assert_eq!(
+            hovered(open.0.gui()),
+            Some(GameOptionsControl::Slider(
+                GameOptionsSlider::UpgradeCrateLimit
+            ))
+        );
+        open.mouse_down(bar.x + bar.w - 51, row);
+        open.mouse_up(bar.x + bar.w - 51, row);
+        assert_eq!(open.rules().session.upgrade_crate_limit, 1024);
+        open.mouse_down(bar.x + 1, row);
+        open.mouse_up(bar.x + 1, row);
+        assert_eq!(open.rules().session.upgrade_crate_limit, 0);
     }
 
     /// OK closes the box only when the press and the release are both on it.

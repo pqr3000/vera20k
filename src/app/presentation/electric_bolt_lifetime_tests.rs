@@ -420,12 +420,16 @@ fn a_unit_owns_one_bolt_whose_source_follows_it() {
     let owners: Vec<_> = bolts.live.iter().map(|bolt| bolt.birth.owner).collect();
     assert_eq!(owners, [Some(owner), None]);
 
-    bolts.follow_owners(|_| Some(ProjectileCoord::new(99, 1, 2)));
+    let host = SimHost::without_drivers_for_test();
+    bolts.live[0].owner_source = Some(ProjectileCoord::new(99, 1, 2));
+    bolts.follow_owners(&host);
     let sources: Vec<_> = bolts.live.iter().map(|bolt| bolt.birth.from.x).collect();
     assert_eq!(sources, [99, 20], "only the owned bolt follows");
-    bolts.follow_owners(|_| Some(ProjectileCoord::new(0, 0, 0)));
+    bolts.live[0].owner_source = Some(ProjectileCoord::new(0, 0, 0));
+    bolts.follow_owners(&host);
     assert_eq!(bolts.live[0].birth.from, ProjectileCoord::new(99, 1, 2));
-    bolts.follow_owners(|_| None);
+    bolts.live[0].owner_source = None;
+    bolts.follow_owners(&host);
     assert_eq!(bolts.live[0].birth.owner, None, "the gone Unit detaches");
     assert_eq!(bolts.live[0].birth.from, ProjectileCoord::new(99, 1, 2));
 
@@ -439,4 +443,112 @@ fn a_unit_owns_one_bolt_whose_source_follows_it() {
         Some(owner),
         "the slot is free again"
     );
+}
+
+#[test]
+fn an_owned_bolt_follows_the_committed_muzzle_beside_a_lent_tick() {
+    use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
+    use crate::sim::combat::electric_bolt::ElectricBoltOwner;
+    use crate::sim::movement::ground_pose::object_location;
+    use crate::sim::runtime::{SimResources, SimRuntime};
+
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=TNK\n[TNK]\nStrength=100\n",
+    ))
+    .unwrap();
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 31);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let unit = sim
+        .spawn_object("TNK", "Americans", 10, 20, 0, &rules)
+        .unwrap();
+    let muzzle = object_location(sim.entities().get(unit).unwrap(), sim.resolved_terrain());
+    let initial = ProjectileCoord::new(muzzle.x, muzzle.y, muzzle.z);
+    let owner = ElectricBoltOwner {
+        unit,
+        weapon_index: 0,
+    };
+    let (mut birth, _, _) = lifetime_bolt();
+    birth.owner = Some(owner);
+    let mut bolts = ElectricBolts::default();
+    bolts.create(birth);
+
+    let mut host = SimHost::without_drivers_for_test();
+    host.install(Some(SimRuntime {
+        simulation: sim,
+        resources: SimResources::new(rules).into(),
+    }));
+    bolts.capture_owner_sources(&host);
+    assert!(host.lend(Box::new(move |runtime| {
+        let entity = runtime.simulation.entity_mut_for_test(unit).unwrap();
+        let mut location = muzzle;
+        location.z += 64;
+        entity.position.put_location(location);
+        Box::new(())
+    })));
+    bolts.follow_owners(&host);
+    assert_eq!(bolts.live[0].birth.owner, Some(owner));
+    assert_eq!(bolts.live[0].birth.from, initial);
+
+    assert!(host.take_job_result().is_some());
+    host.ensure_presentation_copy();
+    bolts.follow_owners(&host);
+    assert_eq!(
+        bolts.live[0].birth.from,
+        ProjectileCoord::new(initial.x, initial.y, initial.z + 64)
+    );
+}
+
+#[test]
+fn docked_viewport_origin_accepts_electric_bolts_inside_client_top_left_band() {
+    let from = ProjectileCoord::new(1280, 1280, 0);
+    let to = ProjectileCoord::new(1360, 1280, 0);
+    let (fx, fy) = crate::util::lepton::absolute_leptons_to_screen(from.x, from.y, from.z);
+    let viewport = SurfaceLineViewport {
+        camera: [fx as i32 - 20, fy as i32 - 10],
+        clip: [120, 40, 200, 150],
+        z_origin_y: 80,
+        zoom: 1.0,
+    };
+    let palette = ElectricBoltPalette {
+        ordinary: 0xFFFF,
+        alternate: 0x07E0,
+        center: 0x001F,
+    };
+    let mut bolts = ElectricBolts::default();
+    bolts.create(ElectricBoltBirth {
+        frame: 0,
+        from,
+        to,
+        z_adjust: 0,
+        phase: 0,
+        alternate_color: false,
+        colors: [None; 3],
+        owner: None,
+    });
+    let main = crate::sim::rng::MainRng::new(5);
+    let lines = bolts.composite(viewport, Some(palette), &mut main.draws(), |_| true);
+    assert!(!lines.is_empty());
+
+    // A bolt past the client viewport's right edge (`x >= 200`, though `< 120 + 200`)
+    // must be rejected rather than accepted by the frame-offset clip rect.
+    let overflow_viewport = SurfaceLineViewport {
+        camera: [fx as i32 - 220, fy as i32 - 10],
+        clip: [120, 40, 200, 150],
+        z_origin_y: 80,
+        zoom: 1.0,
+    };
+    let mut overflow = ElectricBolts::default();
+    overflow.create(ElectricBoltBirth {
+        frame: 0,
+        from,
+        to,
+        z_adjust: 0,
+        phase: 0,
+        alternate_color: false,
+        colors: [None; 3],
+        owner: None,
+    });
+    let lines = overflow.composite(overflow_viewport, Some(palette), &mut main.draws(), |_| true);
+    assert!(lines.is_empty());
 }

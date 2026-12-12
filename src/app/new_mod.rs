@@ -2,7 +2,7 @@
 //! main INI files, for the player to change. VERA-only; gamemd has no Mods
 //! folder. Each copy is the file the game folder gives with no mod in use,
 //! from an archive or loose, so an unchanged New Mod plays as the original
-//! game, and deleting its folder takes it away again (docs/modding.md).
+//! game, and deleting its folder takes it away again (docs/en/modding.md).
 //!
 //! The Mods folder and its list are `app::mods`'; this only adds a folder.
 
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The files New Mod copies, by the names the game reads them under: the
 /// rules, the art, the AI, the sounds, EVA's voice and the music.
-pub(crate) const COPIED: [&str; 6] = [
+pub const COPIED: [&str; 6] = [
     "rulesmd.ini",
     "artmd.ini",
     "aimd.ini",
@@ -23,7 +23,7 @@ pub(crate) const COPIED: [&str; 6] = [
 /// The files New Mod writes for the player to fill in, every key commented
 /// out so that each changes nothing until the player takes a `;` away.
 const STARTERS: [(&str, &str); 2] = [
-    // Every metadata line `util::mod_definition::ModDefinition` reads, so the folder's name stays the
+    // Every metadata line `assets::mod_definition::ModDefinition` reads, so the folder's name stays the
     // mod's name until the player gives it one.
     (
         "mod.ini",
@@ -37,14 +37,14 @@ const STARTERS: [(&str, &str); 2] = [
          ;Terms=What others may do with your work.\r\n",
     ),
     // `ui::match_layout`: with no `[Layouts]` every side keeps the original
-    // interface. The example is docs/interface-layout.md's own.
+    // interface. The example is docs/en/interface-layout.md's own.
     (
         "veraui.ini",
         "; The match screen's layout for this mod. While every line here starts\r\n\
          ; with ; the game shows the original layout.\r\n\
          ;\r\n\
          ; The guide explains every part and key, and has a full sample:\r\n\
-         ; https://github.com/YuriPlanet/vera20k/blob/main/docs/interface-layout.md\r\n\
+         ; https://github.com/YuriPlanet/vera20k/blob/main/docs/en/interface-layout.md\r\n\
          ;\r\n\
          ; To try it, take away the ; at the start of the lines below. Every side\r\n\
          ; then gets the sidebar on the left and the command bar on top.\r\n\
@@ -68,12 +68,12 @@ const MOST_OF_A_NAME: u32 = 99;
 
 /// The folder New Mod made.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Made {
+pub struct Made {
     /// Its name in `Mods`.
-    pub(crate) folder: String,
-    pub(crate) dir: PathBuf,
+    pub folder: String,
+    pub dir: PathBuf,
     /// The files of [`COPIED`] that the game gave.
-    pub(crate) copied: Vec<&'static str>,
+    pub copied: Vec<&'static str>,
 }
 
 /// Make a folder in `mods_dir` named `name`, or `name 2`, `name 3` and on
@@ -81,7 +81,7 @@ pub(crate) struct Made {
 /// [`COPIED`] that `original` gives, with the [`STARTERS`] to fill in. Never writes
 /// into a folder or over a file that was there; on a failure it takes away
 /// what it wrote.
-pub(crate) fn make(
+pub fn make(
     mods_dir: &Path,
     name: &str,
     original: impl Fn(&str) -> Option<Vec<u8>>,
@@ -143,7 +143,7 @@ pub(crate) fn make(
 
 /// `name` when it can be one folder's name on every system, else
 /// [`FALLBACK_NAME`].
-pub(crate) fn plain_name(name: &str) -> &str {
+pub fn plain_name(name: &str) -> &str {
     let name = name.trim();
     let plain = !name.is_empty()
         && !name.starts_with('.')
@@ -160,7 +160,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .write_all(bytes)
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_frontend_pages))]
 mod tests {
     use super::*;
 

@@ -4,13 +4,21 @@
 use super::gui_paint::{ButtonArt, FrameArt, GuiStyle};
 use super::in_game_shell::{self, InGamePaint};
 use super::launcher_options;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
-use crate::app::process_assets::ProcessAssets;
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_cursor::ShellCursorContext;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::input::menus_state::MatchMenusState;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::state::MatchPresentationState;
 use crate::app::renderer_state::RendererState;
 use crate::app::state::PlatformState;
+use crate::app::strings::Strings;
+use crate::net::live_commands::LiveCommandSession;
 use crate::render::hud_paint::Material;
+use crate::ui::game_screen::GameScreen;
+use crate::ui::shell::controller::DialogController;
 use crate::ui::shell::pause_menu::{
     FOOTER, INTERNET_CAPTIONS, INTERNET_GROUP, INTERNET_GROUP_LABEL, INTERNET_VALUES,
     InternetSlider, KEYBOARD_LABEL, PAUSE_MENU_FOOTER, PauseMenuButton, PauseMenuButtonState,
@@ -25,13 +33,22 @@ use crate::ui::shell::pause_menu::{
 /// statics paint from its `vera20k-gui` nodes ([`super::gui_paint`]), made
 /// current first every frame. The Options page's column buttons are its
 /// own dialog's nodes, painted as the menu's on the side's art.
-pub(crate) fn render_pause_menu_shell(
+pub fn render_pause_menu_shell(
     platform: &mut PlatformState,
     renderer: &mut RendererState,
-    frontend: &FrontendState,
-    match_state: &mut MatchState,
-    process_assets: &ProcessAssets,
-    persistence: &PersistenceState,
+    shell_art: &ShellArt,
+    screen: &GameScreen,
+    dialogs: &DialogController,
+    shell_layout: &ShellLayout,
+    sim_runtime: &SimHost,
+    input: &mut MatchInputState,
+    match_presentation: &mut MatchPresentationState,
+    live_network: Option<&LiveCommandSession>,
+    menus: &mut MatchMenusState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
+    cursor_ctx: ShellCursorContext,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
     buttons: [PauseMenuButtonState; 8],
@@ -39,9 +56,13 @@ pub(crate) fn render_pause_menu_shell(
     let (layout, page_layout) = crate::app::input::pause_menu::sync(
         platform,
         renderer,
-        frontend,
-        match_state,
-        persistence,
+        screen,
+        sim_runtime,
+        match_presentation,
+        live_network,
+        menus,
+        rules,
+        settings,
         &buttons,
     )
     .expect("active shell");
@@ -53,17 +74,29 @@ pub(crate) fn render_pause_menu_shell(
         PauseMenuTemplate::Internet => "Active Pause Menu FF",
     };
     let frame = {
-        let mut paint = InGamePaint::new(platform, renderer, frontend, match_state, persistence);
+        let mut paint = InGamePaint::new(
+            platform,
+            renderer,
+            shell_art,
+            screen,
+            shell_layout,
+            sim_runtime,
+            match_presentation,
+            menus,
+            rules,
+            settings,
+        );
         let (ime, bit_font) = (&platform.ime, &renderer.bit_font);
-        let ui = &match_state.match_presentation.dialog_ui;
-        let pause = &match_state.match_presentation.internet_pause;
-        let shared_pause = crate::app::input::pause_menu::multiplayer_control(match_state)
-            .map(|control| control.caption);
+        let ui = match_presentation.dialog_ui();
+        let pause = menus.internet_pause();
+        let shared_pause =
+            crate::app::input::pause_menu::multiplayer_control(sim_runtime, live_network)
+                .map(|control| control.caption);
         let slot = |ids: [u16; 2], id: u16| -> Option<InternetSlider> {
             let index = ids.iter().position(|of| *of == id)?;
             Some(InternetSlider::ALL[index])
         };
-        let caption = |(key, fallback): (&str, &str)| process_assets.csf_label(key, fallback);
+        let caption = |(key, fallback): (&str, &str)| strings.label(key, fallback);
         let text_of = |id: i32| -> Option<String> {
             let id = u16::try_from(id).ok()?;
             if let Some(button) = template.button(id) {
@@ -89,9 +122,7 @@ pub(crate) fn render_pause_menu_shell(
                 // The common handler shows the hovered control's 6040B0 help
                 // in 0x695.
                 FOOTER => Some(
-                    match crate::app::input::pause_menu::hovered_help(
-                        &match_state.match_presentation,
-                    ) {
+                    match crate::app::input::pause_menu::hovered_help(match_presentation, menus) {
                         Some(key) => caption((key, "")),
                         None => caption(PAUSE_MENU_FOOTER.caption()),
                     },
@@ -114,9 +145,10 @@ pub(crate) fn render_pause_menu_shell(
         paint.nodes(
             ime,
             bit_font,
-            frontend,
-            match_state,
-            process_assets,
+            shell_art,
+            dialogs,
+            rules,
+            strings,
             ui,
             &PauseMenuButton::ALL.map(|button| template.id(button)),
             style,
@@ -124,14 +156,15 @@ pub(crate) fn render_pause_menu_shell(
         paint.nodes(
             ime,
             bit_font,
-            frontend,
-            match_state,
-            process_assets,
+            shell_art,
+            dialogs,
+            rules,
+            strings,
             ui,
             &[TITLE, FOOTER],
             style,
         );
-        let page = match_state.match_presentation.options_page.as_ref();
+        let page = menus.options_page();
         if let (Some(page_layout), Some(page)) = (&page_layout, page) {
             // The page's sidebar buttons, Options or the Options column, are the
             // menu's own buttons, on this side's art; the page that shows is
@@ -143,9 +176,10 @@ pub(crate) fn render_pause_menu_shell(
             let mut widgets = launcher_options::paint_page(
                 ime,
                 bit_font,
-                frontend,
-                match_state,
-                process_assets,
+                shell_art,
+                dialogs,
+                rules,
+                strings,
                 &page.dialog,
                 page_layout.scale,
                 column,
@@ -160,7 +194,7 @@ pub(crate) fn render_pause_menu_shell(
         // FF's group box, then each plaque trackbar with its caption and
         // value static (60B7A0), where its page shows them and the control
         // art is there.
-        if frontend.skirmish_shell_chrome.is_some() {
+        if shell_art.skirmish_chrome().is_some() {
             let [connection, speed] = InternetSlider::ALL.map(InternetSlider::id);
             let internet = [
                 INTERNET_GROUP,
@@ -171,30 +205,28 @@ pub(crate) fn render_pause_menu_shell(
                 INTERNET_CAPTIONS[1],
                 INTERNET_VALUES[1],
             ];
-            paint.nodes(
-                ime,
-                bit_font,
-                frontend,
-                match_state,
-                process_assets,
-                ui,
-                &internet,
-                style,
-            );
+            paint.nodes(ime, bit_font, shell_art, dialogs, rules, strings, ui, &internet, style);
         }
         paint.finish(label)
     };
     in_game_shell::render_shell_frame(
         platform,
         renderer,
-        frontend,
-        match_state,
-        persistence,
+        shell_art,
+        screen,
+        None,
+        shell_layout,
+        sim_runtime,
+        input,
+        match_presentation,
+        menus,
+        rules,
+        settings,
         encoder,
         destination,
         frame,
         in_game_shell::ShellFrameArt::Sidebar,
         overlay,
-        in_game_shell::ShellFrameCursor::Visible,
+        in_game_shell::ShellFrameCursor::Visible(cursor_ctx),
     )
 }

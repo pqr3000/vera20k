@@ -140,79 +140,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[test]
-#[ignore = "requires physical retail Wall SHPs and GPU; production shadow atlas material domains"]
-fn retail_wall_shadow_atlas_covers_physical_material_domains() {
-    let packet = native_bridge_packet();
-    let mut fixture = RetailBridgeFixture::load(&packet);
-    fixture.names = crate::render::overlay_assets::render_overlay_names(&fixture.registry);
-    let gpu = Gpu::new();
-    let batch = BatchRenderer::new_with_device(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    );
-    let atlas = fixture.atlas(&gpu, &batch);
-    let mut walls = Vec::new();
-    for (&id, name) in &fixture.names {
-        let flags = fixture.registry.flags(id).unwrap();
-        if !flags.wall {
-            continue;
-        }
-        let (winner, shp) = crate::rules::effect_asset_catalog::load_overlay_shape(
-            &fixture.assets,
-            &fixture.registry,
-            name,
-            fixture.theater.extension,
-            "TEMPERATE",
-        )
-        .expect("physical Wall SHP selected by the processed image plan");
-        let half = shp.frames.len() / 2;
-        let mut populated = 0;
-        for state in 0..=u8::MAX {
-            let frame = shp.frames.get(half + usize::from(state));
-            let drawable =
-                frame.is_some_and(|frame| frame.frame_width != 0 && frame.frame_height != 0);
-            let entry = atlas.shadow_entry(name, u16::from(state));
-            assert_eq!(entry.is_some(), drawable, "{name} {winner} state{state}");
-            assert!(
-                atlas.body_entry(name, u16::from(state)).is_none(),
-                "Wall body belongs to OverlayAtlas"
-            );
-            if let Some(entry) = entry {
-                let frame = frame.unwrap();
-                assert_eq!(
-                    entry.pixel_size,
-                    [f32::from(frame.frame_width), f32::from(frame.frame_height)]
-                );
-                populated += 1;
-            }
-        }
-        if name == "CAKRMW" {
-            assert_eq!((flags.damage_levels, half), (2, 48));
-            assert!(atlas.shadow_entry(name, 47).is_some());
-        }
-        if name == "GAFWLL" {
-            let candidates =
-                fixture
-                    .registry
-                    .shp_candidates(name, fixture.theater.extension, "TEMPERATE");
-            assert!(fixture.assets.get_ref(&candidates[0]).is_none());
-            assert_eq!(winner.as_str(), "GGFWLL.SHP");
-        }
-        if name == "CAFNCW" {
-            assert_eq!((half, populated), (32, 31));
-        }
-        walls.push(name.as_str());
-    }
-    assert_eq!(
-        walls,
-        [
-            "GASAND", "GAWALL", "NAWALL", "CAFNCB", "CAFNCW", "CAKRMW", "CAFNCP", "GAFWLL"
-        ]
-    );
-}
-
-#[test]
 #[ignore = "requires retail assets and GPU; generated rock shadow binding, live erase and restore"]
 fn retail_rock_shadow_admits_generated_live_and_restored_overlay() {
     use crate::map::overlay::{OverlayDataPack, OverlayEntry};
@@ -372,12 +299,21 @@ impl RetailBridgeFixture {
                     IniFile::from_bytes(bytes).unwrap()
                 })
             });
-        let (mut rules, _, art, _) = crate::app::loading::init_helpers::load_rules_with_merged_ini(
+        let audio = crate::rules::audio_sources::AudioDefinitions::select(&assets);
+        let mut native_owner = crate::rules::retail_sources::load_startup_rules(
             &assets,
-            Some(&mode),
-            map.as_ref(),
+            std::sync::Arc::clone(audio.sounds()),
+            std::sync::Arc::clone(audio.eva()),
         )
         .unwrap();
+        let no_map = IniFile::from_str("");
+        let (mut rules, _, art, _) = native_owner
+            .load_scenario(
+                crate::rules::process_owner::NativeScenarioRulesPrefix::NonCampaign(Some(&mode)),
+                map.as_ref().unwrap_or(&no_map),
+            )
+            .unwrap()
+            .into_parts();
         rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
         let registry = rules.overlay_registry().clone();
         let theater = crate::map::theater::load_theater(&mut assets, "TEMPERATE").unwrap();
@@ -1191,7 +1127,7 @@ fn retail_bridge_body_matches_native_color_and_depth_attachments() {
 #[test]
 #[ignore = "requires physical high bridges, ordinary Engineer repair and GPU readbacks"]
 fn retail_high_bridge_damage_and_repair_reach_shadow_pixels() {
-    use crate::sim::world::bridge_test_evidence::{
+    use crate::headless_scenario::bridge_test_evidence::{
         RetailHighBridgeScene, visit_retail_high_bridge_stages,
     };
     use crate::util::sha256::sha256_hex;

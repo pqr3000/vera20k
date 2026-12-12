@@ -3,8 +3,7 @@
 //! Frame-local line commands use the existing selection, Display, projection
 //! and surface A/Z owners. There is no bracket raster or retained state here.
 
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
+use crate::app::presentation::world::PresentationMatch;
 use crate::map::entities::EntityCategory;
 use crate::render::surface_line::{SurfaceLine, SurfaceLineBlend};
 use crate::util::lepton::absolute_leptons_to_screen;
@@ -131,8 +130,8 @@ pub(super) fn building_bracket_lines(
 /// Palette entries are the existing PALETTE.PAL Convert's packed indices 15/12.
 /// GetHeight 5F5F40 chooses 12 below -4; DrawExtras 6F51AA skips sinking objects.
 pub(crate) fn build_selection_bracket_lines(
-    frontend: &FrontendState,
-    match_state: &MatchState,
+    match_state: PresentationMatch<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     camera: [i32; 2],
     palette: [u16; 2],
     parents: impl IntoIterator<Item = u64>,
@@ -144,10 +143,13 @@ pub(crate) fn build_selection_bracket_lines(
     else {
         return BTreeMap::new();
     };
-    let Some(rules) = crate::app::state::active_rules(frontend, match_state) else {
+    let Some(rules) = rules else {
         return BTreeMap::new();
     };
-    let Some(frame) = match_state.sim_runtime.frame() else {
+    let Some(frame) = match_state
+        .match_presentation
+        .frame(&match_state.sim_runtime)
+    else {
         return BTreeMap::new();
     };
     parents
@@ -156,12 +158,18 @@ pub(crate) fn build_selection_bracket_lines(
         .filter(|e| e.category() == EntityCategory::Structure && e.selection.is_selected())
         .filter_map(|e| {
             let object = rules.object(sim.interner().resolve(e.type_ref()))?;
+            // Phobos `HealthBar.Hide=` also suppresses the selected-building
+            // bracket (`0x6D9134` returns before `DrawSelectBox`).
+            if object.health_bar_hide() {
+                return None;
+            }
             // `ground_pose::object_get_coords` and
             // `air_movement::queried_flight_height` (GetHeight), captured.
             let center = e.hud.get_coords;
             let color = palette[usize::from(e.place.flight_height < -4)];
             let correction = crate::render::locomotor_visual::building_terrain_correction(
                 i32::from(e.position.z() as i8),
+                frame.high_terrain_lift(),
             );
             let mut lines = building_bracket_lines(
                 [center.x, center.y, center.z],

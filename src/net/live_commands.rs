@@ -22,19 +22,22 @@ mod sequenced;
 mod startup;
 mod timing;
 pub use sequenced::{
-    CommandDeliveryTrace, DeliveryCounters, MatchConnectionChange, MatchPauseChange,
-    MatchSpeedChange, MultiplayerPauseStatus, NarrativeHold, SequencedError, SequencedTiming,
+    CommandDeliveryTrace, DeliveryCounters, MatchConnectionChange, MatchLagChange,
+    MatchPauseChange, MatchSpeedChange, MatchSpeedStatus, MultiplayerPauseStatus, NarrativeHold,
+    SequencedError, SequencedTiming,
 };
 pub use startup::{StartupAgreement, StartupError};
 /// The share of each second the relay lets a player's simulation take,
 /// which online render pacing leaves it.
 pub use vera20k_relay_protocol::SUSTAIN_PERCENT;
+/// Why the relay refused a game speed ([`MatchSpeedChange::Refused`]).
+pub use vera20k_relay_protocol::SpeedRefusal;
 /// The relay's turn length, which online playout follows.
 pub use vera20k_relay_protocol::turn_frames;
 /// The relay link measurements a match's network report reads.
 pub use vera20k_relay_protocol::{ClientLinkStats, LinkState};
 
-use crate::sim::world::{NetworkCommandQueues, NetworkQueueContext, NetworkQueuePass};
+use crate::sim::world::{NetworkQueueContext, NetworkQueuePass, NetworkQueues};
 
 use super::command_exchange::{
     CommandExchange, CommandExchangeError, CommandPeerProgress, FrameWait, RetainedSendProgress,
@@ -360,6 +363,22 @@ impl LiveCommandSession {
         changes
     }
 
+    /// VERA: players the relay started or stopped naming as unable to keep
+    /// up since the last call, this game's own among them. Another player
+    /// whose connection this game already removed is left out, as from
+    /// [`Self::take_connection_changes`].
+    pub fn take_lag_changes(&mut self) -> Vec<MatchLagChange> {
+        let mut changes = self
+            .sequenced
+            .as_mut()
+            .map_or_else(Vec::new, |session| session.take_lag_changes());
+        let peers = self.exchange.peers();
+        changes.retain(|change| {
+            change.own || peers.iter().any(|peer| peer.house_id() == change.house)
+        });
+        changes
+    }
+
     /// VERA: true once, when this game reaches a pause that found it catching
     /// up. `reached` is whether the simulation has reached the pause.
     pub fn take_caught_up_in_pause(&mut self, reached: bool, current_frame: u32) -> bool {
@@ -412,13 +431,14 @@ impl LiveCommandSession {
         }
     }
 
-    /// The relay's current frame rate: the match's own, or slower while a
-    /// player's PC cannot keep up. The simulation keeps the match's own.
+    /// The relay's current frame rate: the game speed players set, or slower
+    /// while a player's PC cannot keep up. The simulation keeps the match's
+    /// own.
     pub fn relay_frames_per_second(&self) -> Option<u16> {
         self.sequenced.as_ref().map(|session| session.pace_fps)
     }
 
-    /// The relay currently seals slower than the match's own rate.
+    /// The relay currently seals slower than the game speed players set.
     pub fn relay_slowed(&self) -> bool {
         self.sequenced
             .as_ref()
@@ -467,6 +487,24 @@ impl LiveCommandSession {
         self.sequenced
             .as_mut()
             .is_some_and(|session| session.request_pause(paused))
+    }
+
+    /// VERA: the match's game speed as players set it on the relay's clock
+    /// (relay README "Speed"). A direct LAN match has none; there each
+    /// player's GAMESPEED event sets it.
+    pub fn match_speed(&self) -> Option<MatchSpeedStatus> {
+        self.sequenced
+            .as_ref()
+            .map(|session| session.speed_status())
+    }
+
+    /// VERA: asks the relay to run the match at `frames_per_second`. Network
+    /// service retries the request; the relay's speed entry, never this
+    /// call, changes the speed.
+    pub fn request_match_speed(&mut self, frames_per_second: u16) -> bool {
+        self.sequenced
+            .as_mut()
+            .is_some_and(|session| session.request_speed(frames_per_second))
     }
 
     /// Authored presentation is a deliberate local hold on every player.
@@ -590,7 +628,7 @@ impl LiveCommandSession {
     /// keeps its existing post-Logic transfer boundary.
     pub fn service_pending_commands(
         &mut self,
-        queues: &mut NetworkCommandQueues<'_>,
+        queues: &mut impl NetworkQueues,
         now_wall_bucket: u32,
     ) {
         self.service_transport(now_wall_bucket);
@@ -826,7 +864,7 @@ impl LiveCommandSession {
     /// accidentally be replayed by polling it again.
     pub fn poll(
         &mut self,
-        queues: &mut NetworkCommandQueues<'_>,
+        queues: &mut impl NetworkQueues,
         context: NetworkQueueContext,
         max_ahead: i32,
         now_wall_bucket: u32,
@@ -868,7 +906,7 @@ impl LiveCommandSession {
 
     fn poll_inner(
         &mut self,
-        queues: &mut NetworkCommandQueues<'_>,
+        queues: &mut impl NetworkQueues,
         context: NetworkQueueContext,
         max_ahead: i32,
         now: u32,
@@ -1097,7 +1135,7 @@ impl LiveCommandSession {
 
     fn prepare_timing(
         &mut self,
-        queues: &mut NetworkCommandQueues<'_>,
+        queues: &mut impl NetworkQueues,
         frame: u32,
         max_ahead: i32,
         latency_fudge: i32,
@@ -1199,7 +1237,7 @@ impl LiveCommandSession {
     fn service_and_receive(
         &mut self,
         now: u32,
-        queues: &mut NetworkCommandQueues<'_>,
+        queues: &mut impl NetworkQueues,
     ) -> Result<(), LiveCommandError> {
         //648B94 and649518 ignore the manager's failure return and continue
         //receiving/checking progress. Neither retry exhaustion nor a socket

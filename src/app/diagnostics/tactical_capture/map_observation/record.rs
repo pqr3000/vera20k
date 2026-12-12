@@ -2,12 +2,13 @@
 //! draw records, fingerprint, render readiness and the published run.
 
 use super::*;
+use crate::app::frontend::shell_art::ShellArt;
 
 impl TacticalCaptureSession {
     pub(super) fn record_map_frame(
         &mut self,
-        frontend: &FrontendState,
-        match_state: &MatchState,
+        match_state: &TacticalMatchView<'_>,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
         sfx_player: Option<&crate::audio::sfx::SfxPlayer>,
     ) -> Result<()> {
         let profile = &self
@@ -141,8 +142,11 @@ impl TacticalCaptureSession {
                         "deploying_6e1": leaf.deploy_begin_active(),
                         "undeploying_6e2": leaf.deploy_reverse_active(),
                         "landing_for_deploy_134": entity.landing_for_deploy(),
-                        "deploy_anim_130": animation, "stage_f8": entity.native_stage().value(),
-                        "body_counter_538": entity.body_frame_counter,
+                        "deploy_anim_130": animation, "stage_f8": sim.entities().stage(entity.stable_id()).unwrap_or_default().value(),
+                        "body_counter_538": sim
+                            .entities()
+                            .body_frame_counter(entity.stable_id())
+                            .unwrap_or_default(),
                         "current_weapon_138": entity.current_weapon_number(),
                         "current_turret_124": entity.current_turret_index()})
                 });
@@ -173,21 +177,25 @@ impl TacticalCaptureSession {
                     Some(json!({"body_state": entity.building_body_state(),
                     "queued_body_state": entity.queued_building_body_state(),
                     "construction_control": entity.building_construction_control(),
-                    "stage": entity.native_stage(), "ready_latch": entity.building_ready_latch(),
+                    "stage": sim.entities().stage(entity.stable_id()).unwrap_or_default(), "ready_latch": entity.building_ready_latch(),
                     "actually_placed": entity.building_art.actually_placed(),
                     "last_operational": entity.building.building_last_operational,
                     "animation_slots": slots,
                     "voxel_gun": {
                         "facing": entity.body_facing_current(sim.session().binary_frame()),
                         "elevation": entity.barrel_elevation().current(sim.session().binary_frame()),
-                        "hva_counter": entity.turret_anim_frame.frame(),
+                        "hva_counter": sim
+                            .entities()
+                            .turret_anim_frame(entity.stable_id())
+                            .unwrap_or_default()
+                            .frame(),
                         "recoil": entity.voxel_recoil().0,
                         "recoil_active": entity.voxel_recoil().1
                     }}))
                 } else {
                     None
                 };
-                let miner = entity.miner.as_ref().map(|miner| {
+                let miner = runtime.simulation.miner(entity.stable_id()).map(|miner| {
                     json!({"cargo_bales": miner.cargo().len(),
                         "capacity_bales": miner.capacity_bales(),
                         "unload_active": miner.unload_active(),
@@ -201,9 +209,8 @@ impl TacticalCaptureSession {
                 // Read the existing cloak/type owners, without advancing a
                 // timer or inferring a phase from the rendered pixels. Signed
                 // +224 progress is what the native visual query consumes.
-                let cloak = if let Some(cloak) = entity.cloak.as_ref() {
-                    let rules = crate::app::state::active_rules(frontend, match_state)
-                        .context("cloak observation rules absent")?;
+                let cloak = if let Some(cloak) = entity.cloak() {
+                    let rules = rules.context("cloak observation rules absent")?;
                     let object = rules
                         .object(type_name)
                         .context("cloak observation type absent")?;
@@ -233,7 +240,10 @@ impl TacticalCaptureSession {
                     "health": entity.health.current(), "active": entity.is_active(),
                     "veterancy_raw_bits": entity.veterancy.raw().bits(),
                     "veterancy_rank_cache": entity.veterancy.rank_cache(),
-                    "elite_flash_frames": entity.flashing.frames(),
+                    "elite_flash_frames": sim
+                        .entities()
+                        .flashing(id)
+                        .map_or(0, |flashing| flashing.frames()),
                     "object_alive": entity.is_object_alive(),
                     "in_limbo": entity.lifecycle.in_limbo(), "dying": entity.death.is_dying(),
                     // Techno +0x1C8, the offline latch (`sim::powered_unit`).
@@ -244,7 +254,7 @@ impl TacticalCaptureSession {
                     "mission": {"current": entity.mission.current().raw(),
                         "queued": entity.mission.queued().raw(), "suspended": entity.mission.suspended().raw(),
                         "effective": entity.mission.effective().raw(), "handler_state": entity.mission.handler_state(),
-                        "start_frame": entity.mission.mission_start_frame(), "ai_counter": entity.mission.ai_counter(),
+                        "start_frame": entity.mission.mission_start_frame(), "ai_counter": sim.entities().mission_ai_counter(id).unwrap_or_else(|| entity.mission.ai_counter()),
                         "dispatch_timer": {"start_frame": timer.start_frame(), "delay": timer.delay()}},
                     "target": entity.attack_target.target(),
                     "archive": entity.archive_target(), "nav": entity.navigation.nav_com(), "foot": foot,
@@ -256,8 +266,7 @@ impl TacticalCaptureSession {
                     "radio": {"contacts": contacts, "dock_entered_with": entity.seldom.tether.partner()},
                 });
                 if profile.observe_disguise_inputs == Some(true) {
-                    observation["disguise_inputs"] =
-                        disguise_inputs(frontend, match_state, entity)?;
+                    observation["disguise_inputs"] = disguise_inputs(match_state, rules, entity)?;
                 }
                 if profile.observe_lasers == Some(true)
                     || profile.observe_electric_bolts == Some(true)
@@ -273,8 +282,11 @@ impl TacticalCaptureSession {
                     || profile.observe_temporal == Some(true)
                     || profile.observe_cloak == Some(true)
                 {
-                    observation["fire"] =
-                        fire_observation(entity, sim.session().binary_frame() as i32);
+                    observation["fire"] = fire_observation(
+                        sim.entities(),
+                        entity,
+                        sim.session().binary_frame() as i32,
+                    );
                 }
                 if profile.observe_temporal == Some(true) {
                     observation["temporal"] = temporal_observation(entity);
@@ -289,8 +301,7 @@ impl TacticalCaptureSession {
                     {
                         Value::Null
                     } else {
-                        let rules = crate::app::state::active_rules(frontend, match_state)
-                            .context("action-line observation rules absent")?;
+                        let rules = rules.context("action-line observation rules absent")?;
                         let object = rules
                             .object(type_name)
                             .context("action-line observation type absent")?;
@@ -316,7 +327,7 @@ impl TacticalCaptureSession {
                                 entity, object, sim.entities(), rules, sim.interner())
                                 .map(|weapon| weapon.id.as_str()),
                             "turret_offset": crate::sim::combat::fire_coord::firer_art(rules, object)
-                                .map_or(0, |art| art.turret_offset),
+                                .map_or(0, |art| art.turret_offset[0]),
                             "rocking_angles_fixed_bits": entity.rocking.as_ref().map(|rocking| [
                                 rocking.angle_sideways().to_bits(), rocking.angle_forwards().to_bits()]),
                         })
@@ -360,7 +371,8 @@ impl TacticalCaptureSession {
                 row
             })
             .collect();
-        let local_owner = crate::app::input::commands::preferred_local_owner_name(match_state);
+        let local_owner =
+            crate::app::input::commands::preferred_local_owner_name(match_state.sim_runtime);
         let local_visibility_owner = local_owner
             .as_deref()
             .and_then(|owner| sim.interner().get(owner).map(|id| (owner, id)));
@@ -442,7 +454,7 @@ impl TacticalCaptureSession {
             audio_state: profile
                 .observe_audio
                 .as_ref()
-                .map(|_| sound_state(&match_state.sim_runtime, sfx_player, profile))
+                .map(|_| sound_state(match_state.sim_runtime, sfx_player, profile))
                 .transpose()?,
             actors,
             houses,
@@ -462,7 +474,7 @@ impl TacticalCaptureSession {
             radiation_beams: (profile.observe_radiation_beams == Some(true))
                 .then(|| {
                     MapRadiationBeamObservation::capture(
-                        &match_state.match_presentation.radiation_beams,
+                        match_state.match_presentation.effects().radiation_beams(),
                     )
                 })
                 .transpose()?,
@@ -474,17 +486,13 @@ impl TacticalCaptureSession {
                 .gestures
                 .as_ref()
                 .map(|_| {
-                    MapInputObservation::capture(
-                        frontend,
-                        match_state,
-                        profile.observes_local_input(),
-                    )
+                    MapInputObservation::capture(match_state, rules, profile.observes_local_input())
                 })
                 .transpose()?,
         };
         let sidebar = profile
             .observes_sidebar_step(&frame)
-            .then(|| MapSidebarObservation::capture(&match_state.match_presentation))
+            .then(|| MapSidebarObservation::capture(match_state.match_presentation))
             .transpose()?;
         let completed_steps = frame.completed_steps;
         let map = self.map_state_mut()?;
@@ -510,7 +518,7 @@ impl TacticalCaptureSession {
     pub(in crate::app::diagnostics::tactical_capture::session) fn observe_map_draw(
         &mut self,
         diag: &DiagnosticsState,
-        match_state: &MatchState,
+        match_state: &TacticalMatchView<'_>,
         gpu: &crate::render::gpu::GpuContext,
         output: &GameRenderOutput,
     ) -> Result<()> {
@@ -535,8 +543,10 @@ impl TacticalCaptureSession {
             "map draw differs from committed exact-step receipts"
         );
         ensure!(
-            crate::app::diagnostics::state::diagnostic_presentation_ms(diag, match_state)
-                == Some(output.times.radar_ms),
+            crate::app::diagnostics::state::diagnostic_presentation_ms(
+                diag,
+                match_state.sim_runtime.committed_tick(),
+            ) == Some(output.times.radar_ms),
             "map diagnostic presentation policy is not active"
         );
         let electric = self
@@ -550,7 +560,7 @@ impl TacticalCaptureSession {
         let radiation = (profile.observe_radiation_beams == Some(true))
             .then(|| {
                 MapRadiationBeamObservation::capture(
-                    &match_state.match_presentation.radiation_beams,
+                    match_state.match_presentation.effects().radiation_beams(),
                 )
             })
             .transpose()?;
@@ -627,7 +637,7 @@ impl TacticalCaptureSession {
         {
             let rendered = MapSidebarObservation::from_view(
                 output
-                    .drawn_sidebar_view(&match_state.match_presentation)
+                    .drawn_sidebar_view(match_state.match_presentation)
                     .context("requested sidebar draw is absent")?,
             )?;
             ensure!(
@@ -658,50 +668,96 @@ impl TacticalCaptureSession {
     pub(in crate::app::diagnostics::tactical_capture::session) fn map_render_readiness(
         &self,
         platform: &PlatformState,
+        config: &crate::app::config::Config,
         renderer: &RendererState,
         diag: &DiagnosticsState,
-        frontend: &FrontendState,
-        match_state: &mut MatchState,
+        shell_art: &ShellArt,
+        frontend: &TacticalFrontendView<'_>,
+        match_state: &mut TacticalMatchMut<'_>,
+        rules_source: crate::app::shell_rules::RulesSource,
+        shell_rules: &crate::app::shell_rules::ShellRules,
         process_assets: &ProcessAssets,
-        persistence: &PersistenceState,
+        settings: &RetailOptionsProfile,
         output: &GameRenderOutput,
     ) -> Result<(bool, Value)> {
-        validate_loaded_resources(frontend, match_state, process_assets)?;
-        let unit_atlas = unit_atlas_statistics(match_state.match_presentation.unit_atlas.as_ref())?;
+        let match_view = match_state.as_view();
+        validate_loaded_resources(
+            &match_view,
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_view.sim_runtime.rules(),
+            ),
+            process_assets,
+        )?;
+        let unit_atlas = unit_atlas_statistics(match_view.match_presentation.atlases().unit_atlas())?;
         let sidebar_drawn = output
-            .drawn_sidebar_view(&match_state.match_presentation)
+            .drawn_sidebar_view(match_view.match_presentation)
             .is_some();
         let ready = sidebar_drawn
-            && !match_state.paused()
+            && !match_view.paused()
             && !frontend.main_menu_dialog_open()
-            && !diag.debug_show_pathgrid
-            && !diag.debug_show_cell_grid
-            && !diag.debug_show_heightmap
+            && !diag.overlays.shows(DebugOverlay::TerrainCosts)
+            && !diag.overlays.shows(DebugOverlay::CellGrid)
+            && !diag.overlays.shows(DebugOverlay::Heightmap)
             && self.focus_violations == 0
             && self.input_violations == 0;
-        let static_default_cursor = crate::app::presentation::ui_overlays::static_default_cursor(
+        let software_cursor_active = match_view.software_cursor_active(
             platform,
             renderer,
+            shell_art,
             frontend,
-            match_state,
-            persistence,
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_view.sim_runtime.rules(),
+            ),
+            settings,
+        );
+        let static_default_cursor = crate::app::presentation::ui_overlays::static_default_cursor(
+            platform,
+            config,
+            renderer,
+            software_cursor_active,
+            frontend.chrome.screen(),
+            &mut match_state.presentation_mut_for_cursor(renderer, frontend.chrome.screen()),
+            rules_source,
+            shell_rules,
+            settings,
         );
         let camera_input_idle = crate::app::input::camera::camera_input_idle(
             renderer,
-            &frontend.screen,
-            &match_state.input,
+            frontend.chrome.screen(),
+            match_state.input,
         );
-        let cursor_position = [match_state.input.cursor_x, match_state.input.cursor_y];
+        let cursor_position = [match_state.input.cursor_x(), match_state.input.cursor_y()];
+        let match_view = match_state.as_view();
         ensure!(
             ready && static_default_cursor && camera_input_idle,
             "map observation requires every draw ready with a static cursor and idle camera input: ready={ready}, static_cursor={static_default_cursor}, camera_idle={camera_input_idle}, cursor_feedback={:?}, cursor_position={cursor_position:?}",
-            crate::app::input::cursor::current_cursor_feedback_kind(
+            match_view.current_cursor_feedback_kind(
                 platform,
+                config,
                 renderer,
                 frontend,
-                match_state,
-                persistence,
-                &crate::app::input::cursor::CursorTargets::read(platform, frontend, match_state),
+                crate::app::shell_rules::active_rules(
+                    rules_source,
+                    shell_rules,
+                    match_view.sim_runtime.rules()
+                ),
+                crate::app::shell_rules::active_overlays(
+                    shell_rules,
+                    match_view.sim_runtime.rules()
+                ),
+                settings,
+                &match_view.cursor_targets(
+                    config,
+                    crate::app::shell_rules::active_rules(
+                        rules_source,
+                        shell_rules,
+                        match_view.sim_runtime.rules()
+                    )
+                ),
             )
         );
         let profile = &self
@@ -725,15 +781,15 @@ impl TacticalCaptureSession {
         );
         let mut render = json!({"ready": ready, "sidebar_view_present": sidebar_drawn,
             "instance_counts": super::super::super::evidence::RenderInstanceCountEvidence::from_counts(output.instance_counts)?,
-            "internal_extent": [renderer.render_width(&frontend.screen), renderer.render_height(&frontend.screen)],
-            "surface_extent": [renderer.gpu.config.width, renderer.gpu.config.height],
+            "internal_extent": [renderer.render_width(frontend.chrome.screen()), renderer.render_height(frontend.chrome.screen())],
+            "surface_extent": [renderer.gpu.config().width, renderer.gpu.config().height],
             "gpu": super::super::super::evidence::GpuAdapterEvidence::from_observation(renderer.gpu.capture_adapter_observation()),
             "unit_atlas": unit_atlas,
             "frame_wall_mean_ms": frame_wall_mean_ms,
             "neutral_input": {"static_default_cursor": static_default_cursor, "camera_input_idle": camera_input_idle},
             "camera": {"requested_cell": profile.camera_cell,
-                "top_left": [match_state.input.camera_x, match_state.input.camera_y],
-                "zoom": match_state.input.zoom_level},
+                "top_left": [match_state.input.camera_x(), match_state.input.camera_y()],
+                "zoom": match_state.input.zoom_level()},
         });
         if profile.cursor_position.is_some() {
             render["cursor_position"] = json!(cursor_position);

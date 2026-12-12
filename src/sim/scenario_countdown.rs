@@ -39,7 +39,7 @@ impl ScenarioCountdown {
 impl ScenarioSession {
     /// gamemd.exe FUN_004c6180 @0x004C6180, 4C61B4..4C61DD, stores the
     /// signed remainder even when the countdown is stopped.
-    pub(crate) fn campaign_countdown_frames(&self) -> i32 {
+    pub fn campaign_countdown_frames(&self) -> i32 {
         self.scenario_countdown
             .timer
             .remaining(self.binary_frame as i32)
@@ -139,7 +139,8 @@ mod tests {
         .unwrap();
         for history in corpus["histories"].as_array().unwrap() {
             let mut sim = Simulation::new();
-            let rng = sim.rng_state();
+            let rng =
+                crate::sim::world::rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng);
             assert_eq!(history["initial"]["start"], -1);
             assert_eq!(history["initial"]["duration"], 0);
             for step in history["steps"].as_array().unwrap() {
@@ -191,7 +192,11 @@ mod tests {
                     expected["event14"] == 1,
                     "{context:?}"
                 );
-                assert_eq!(sim.rng_state(), rng, "timer actions pay no RNG draws");
+                assert_eq!(
+                    crate::sim::world::rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng),
+                    rng,
+                    "timer actions pay no RNG draws"
+                );
             }
         }
     }

@@ -2,6 +2,7 @@
 
 use crate::app::AppState;
 use crate::app::match_runtime::sim_host::SimWrite;
+use crate::app::ui_sound::{UiSounds, play_ui_sounds};
 
 /// Apply the validated world/resources and the already-prepared asset bundle.
 /// Recoverable preparation has finished before any outgoing state is cleared.
@@ -14,22 +15,32 @@ pub(crate) fn commit_prepared_load(
 ) {
     // Complete the outgoing frame with its live transport and before the
     // radar FIFO publishes a service input between frames.
-    crate::app::match_runtime::sim_tick::finish_threaded_frame(state);
+    crate::app::match_runtime::sim_tick_driver::finish_threaded_frame(state);
     let wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
+    );
+    let frontend_view = state
+        .frontend
+        .presentation_view(state.match_state.session_mode());
     crate::app::radar_movie::retire(
         &state.platform,
         &state.renderer,
         &state.diag,
-        &state.frontend,
-        &mut state.match_state,
+        frontend_view,
+        &mut state.match_state.presentation_mut(),
+        rules_source,
+        &state.shell_rules,
         &state.process_assets,
+        &state.strings,
         &mut state.audio,
-        &state.persistence,
+        &state.settings,
         wall_ms,
     );
     crate::app::chrono_screen::retire(
-        &state.frontend.screen,
-        &mut state.match_state,
+        state.frontend.chrome.screen(),
+        &mut state.match_state.presentation_mut(),
         &mut state.audio,
         wall_ms,
     );
@@ -54,24 +65,37 @@ pub(crate) fn commit_prepared_load(
         &mut state.match_state.input,
     );
     // The outgoing replay closes before the process dummy and runtime change.
-    crate::app::match_runtime::sim_tick::close_replay_segment_for_new_timeline(state);
+    crate::app::match_runtime::sim_tick_driver::close_replay_segment_for_new_timeline(state);
+    // VERA improvement (`[General] ResetScenarioScreenShake=`, default true)
+    // and NPatch (#2931): clear residual screen shake on scenario transitions.
+    let reset_screen_shake = crate::app::should_reset_scenario_screen_shake(
+        crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(
+                state.frontend.chrome.shell_route(),
+                state.frontend.chrome.screen(),
+            ),
+            &state.shell_rules,
+            state.match_state.sim_runtime.rules(),
+        ),
+    );
     crate::app::reset_scenario_exit_runtime(
         &mut state.frontend,
         &mut state.match_state,
         &mut state.audio,
+        reset_screen_shake,
     );
     let committed = prepared.commit_into(
         &mut state.process_assets,
-        &state.frontend.frontend_main_rng,
+        state.random.main(),
         &mut state.match_state.sim_runtime,
     );
     crate::app::audio_runtime::bind_match_eva_context(
-        &state.match_state.sim_runtime,
+        state.match_state.sim_runtime.runtime(),
         &mut state.audio,
     );
     // All preparation has succeeded. Surface allocation and saved camera
     // conversion now use the tactical upscaler dimensions on either route.
-    state.frontend.screen = crate::ui::game_screen::GameScreen::InGame;
+    state.frontend.chrome.set_screen(crate::ui::game_screen::GameScreen::InGame);
     // A validated saved timeline replaces the outgoing fresh-L0 evidence and
     // remains available to the ordinary pump and exact diagnostic stepping.
     state.process_assets.refresh_campaigns_if_available();
@@ -92,11 +116,11 @@ pub(crate) fn commit_prepared_load(
                 .simulation,
             committed.map.source(),
             state
-                .platform
-                .game_config
-                .as_ref()
+                .config
+                .game_config()
                 .map(|config| config.paths.ra2_dir.as_path()),
             launch_dir,
+            state.process_assets.manager(),
         )
     });
     // The client modules look for the saved map's file there too.
@@ -106,7 +130,7 @@ pub(crate) fn commit_prepared_load(
         // Main_Game sets State_Machine's admission latch at 0x0048CE7E
         // after shell admission, including a successful Load Saved Game.
         // The previous match's Abort may have cleared it at 0x0048CAA1.
-        state.match_state.match_presentation.modal_latch = true;
+        state.match_state.menus.set_modal_latch(true);
         crate::app::loading::pump::present_game_mode_blank(
             &state.platform,
             &state.renderer,
@@ -135,7 +159,11 @@ pub(crate) fn commit_prepared_load(
     state.match_state.scenario_elapsed_clock = committed.elapsed_clock;
     #[cfg(feature = "telemetry-dashboard")]
     crate::app::telemetry_capture::reset_observation(&mut state.diag, &mut state.match_state);
-    super::scenario_pause::load_clock(&mut state.match_state.match_presentation, wall_ms);
+    state
+        .match_state
+        .match_presentation
+        .effects_mut()
+        .set_scenario_pause(super::scenario_pause::ScenarioPauseClock::after_load(wall_ms));
     let pause_effects = state
         .match_state
         .sim_runtime
@@ -147,13 +175,10 @@ pub(crate) fn commit_prepared_load(
             )
         });
     // Load rearms614; reapply physical audio without a new pause acquisition.
-    super::scenario_pause::resume(
-        &state.frontend.screen,
-        &mut state.match_state,
-        &mut state.audio,
-        wall_ms,
-    );
-    state.match_state.sandbox_full_visibility = false;
+    state
+        .match_state
+        .resume_pause(state.frontend.chrome.screen(), &mut state.audio, wall_ms);
+    state.match_state.control.set_sandbox_full_visibility(false);
     let runtime = state
         .match_state
         .sim_runtime
@@ -177,63 +202,102 @@ pub(crate) fn commit_prepared_load(
         theater_name,
         theater_ext,
     };
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
+    );
     crate::app::loading::transitions::install_world_presentation(
         &state.platform,
+        &state.config,
         &mut state.renderer,
+        &mut state.shell_art,
         &mut state.frontend,
         &mut state.match_state,
-        &mut state.process_assets,
-        &state.persistence,
+        rules_source,
+        &mut state.shell_rules,
+        &state.process_assets,
+        &mut state.strings,
+        &state.settings,
         map,
         committed.presentation,
     );
     // MouseLoad5BE092 restores the radar as saved, TacticalMapAvailable
     // included, so the rebuilt radar starts from the loaded House's radar.
-    state.match_state.match_presentation.has_radar =
-        crate::app::presentation::building_anim::local_has_radar(
-            &state.frontend,
-            &state.match_state,
-        );
-    state.match_state.match_presentation.loaded_radar_housing = committed.radar_housing;
+    let rules = crate::app::shell_rules::active_rules(
+        crate::app::shell_rules::RulesSource::of(
+            state.frontend.chrome.shell_route(),
+            state.frontend.chrome.screen(),
+        ),
+        &state.shell_rules,
+        state.match_state.sim_runtime.rules(),
+    );
+    let has_radar = crate::app::presentation::building_anim::local_has_radar(
+        state.match_state.presentation_view(),
+        rules,
+    );
+    let radar = state.match_state.match_presentation.radar_mut();
+    radar.set_has_radar(has_radar);
+    radar.set_loaded_radar_housing(committed.radar_housing);
     // Load_Game's Set_View_Dimensions (`0x0067E7F9`): Init `0x005D3A60`
     // deletes every row and an open edit, and SetWidth `0x005D4AD0` leaves
     // the list tactical_w − 8 wide.
     let tactical_w = crate::app::input::camera::tactical_viewport_size(
         &state.platform,
         &state.renderer,
-        &state.frontend.screen,
-        &state.match_state.match_presentation,
-        &state.persistence,
+        state.frontend.chrome.screen(),
+        state.match_state.match_presentation.sidebar_layout_spec(),
+        &state.settings,
     )
     .0 as i32;
-    let message_list = &mut state.match_state.match_presentation.message_list;
-    *message_list = crate::ui::messages::MessageList::scenario();
-    message_list.set_width(tactical_w);
-    crate::app::input::messages::post_art_problems(
+    state.match_state.messages.reset_for_restore(tactical_w);
+    let mut sounds = UiSounds::default();
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
+    );
+    let mut ctx = state.match_state.message_ctx(
         &state.platform,
         &state.renderer,
         &state.diag,
         &state.frontend,
-        &mut state.match_state,
-        &state.process_assets,
+        rules_source,
+        &state.shell_rules,
+        &state.settings,
+    );
+    crate::app::input::messages::post_art_problems(&mut ctx, &mut sounds);
+    play_ui_sounds(
+        crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(
+                state.frontend.chrome.shell_route(),
+                state.frontend.chrome.screen(),
+            ),
+            &state.shell_rules,
+            state.match_state.sim_runtime.rules(),
+        ),
+        state.process_assets.audio_catalog(),
         &mut state.audio.sfx_player,
-        &state.persistence,
+        sounds,
     );
     state
         .match_state
         .match_presentation
-        .voxel_images
-        .borrow_mut()
+        .voxel_images_mut()
         .load_game();
 
     // MouseLoad5BE092 restores incoming Power; SidebarNoInit6A4F89/94
     // rearms only slide. Sample after world adoption so diagnostic time uses
     // the incoming tick too. Rejected preparation never reaches this commit.
-    let power_ms =
-        crate::app::diagnostics::state::radar_presentation_ms(&state.diag, &state.match_state);
+    let power_ms = crate::app::diagnostics::state::radar_presentation_ms(
+        &state.diag,
+        state.match_state.sim_runtime.committed_tick(),
+    );
     let mut power = committed.power_bar_anim;
     power.reanchor_after_load(power_ms);
-    state.match_state.match_presentation.power_bar_anim = power;
+    state
+        .match_state
+        .match_presentation
+        .sidebar_mut()
+        .set_power_bar_anim(power);
     // The loaded world's next frame is its first Sidebar Action visit: the
     // jump to the saved tick is not a run of missed visits.
     if let Some(tick) = state
@@ -245,7 +309,8 @@ pub(crate) fn commit_prepared_load(
         state
             .match_state
             .match_presentation
-            .sidebar_gadget_state
+            .sidebar_mut()
+            .gadgets_mut()
             .last_sim_tick = tick;
     }
 
@@ -259,7 +324,8 @@ pub(crate) fn commit_prepared_load(
     }
 
     crate::app::audio_runtime::bind_match_theme_context(
-        &state.match_state,
+        state.match_state.sim_runtime.runtime(),
+        state.match_state.local_player_owner(),
         &state.process_assets,
         &mut state.audio,
     );
@@ -267,7 +333,7 @@ pub(crate) fn commit_prepared_load(
     if let Some(assets) = state.process_assets.manager() {
         state.audio.restore_saved_theme(
             committed.map.theme_slots(),
-            state.persistence.options_profile.in_game_music,
+            state.settings.in_game_music(),
             assets,
             music_now_ms,
         );
@@ -280,28 +346,32 @@ pub(crate) fn commit_prepared_load(
     state
         .match_state
         .match_presentation
-        .target_lines
+        .effects_mut().target_lines_mut()
         .reanchor_after_load(binary_frame);
     state
         .match_state
         .match_presentation
-        .sinking_waterlines
-        .borrow_mut()
+        .sinking_waterlines_mut()
         .restore(committed.details.sinking_waterlines);
     state
         .match_state
         .match_presentation
-        .lighting
+        .effects_mut().lighting_mut()
         .restore_anim_intensities(committed.details.anim_intensities);
     // MouseLoad5BDF70->no-init5BE9B0 preserves the saved entry lists and the
     // open tab; their display keys refresh below against incoming rules/CSF
     // without reordering.
-    state.match_state.match_presentation.active_sidebar_tab =
+    let loaded_tab =
         crate::app::sidebar_projection::loaded_active_tab(committed.details.sidebar_order.as_ref());
     state
         .match_state
         .match_presentation
-        .sidebar_projection
+        .sidebar_mut()
+        .set_active_tab(loaded_tab);
+    state
+        .match_state
+        .match_presentation
+        .sidebar_mut().projection_mut()
         .model
         .restore_order(committed.details.sidebar_order);
 
@@ -309,7 +379,7 @@ pub(crate) fn commit_prepared_load(
     state
         .match_state
         .match_presentation
-        .sidebar_projection
+        .sidebar_mut().projection_mut()
         .model
         .restore_credits_counter(owner.as_deref(), committed.credits_counter);
     if let Some(owner) = owner {
@@ -321,10 +391,10 @@ pub(crate) fn commit_prepared_load(
             .simulation
             .prepare_fog_view_for(&owner);
     }
-    if let Some(shroud) = state.match_state.match_presentation.shroud_buffer.as_mut() {
+    if let Some(shroud) = state.match_state.match_presentation.atlases_mut().shroud_buffer_mut() {
         shroud.mark_stale();
     }
-    if let Some(minimap) = state.match_state.match_presentation.minimap.as_mut() {
+    if let Some(minimap) = state.match_state.match_presentation.radar_mut().minimap_mut() {
         minimap.mark_stale();
         minimap.restore_radar_events(committed.radar_events);
     }
@@ -332,14 +402,16 @@ pub(crate) fn commit_prepared_load(
     // Repair/Sell modes, with the saved Display's.
     committed.local_view.commit_into(
         &mut state.match_state.input,
-        &mut state.match_state.match_presentation.sidebar_gadget_state,
+        state.match_state.match_presentation.sidebar_mut().gadgets_mut(),
     );
+    let (input, world) = state.match_state.camera_mut();
     crate::app::input::camera::restore_tactical_view(
         &state.platform,
         &mut state.renderer,
-        &state.frontend.screen,
-        &mut state.match_state,
-        &state.persistence,
+        state.frontend.chrome.screen(),
+        input,
+        world,
+        &state.settings,
         committed.details.tactical_view,
     );
 
@@ -349,15 +421,25 @@ pub(crate) fn commit_prepared_load(
         .match_state
         .network_quality
         .reset(state.platform.frame_pacer.total_render_deferrals());
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
+    );
+    let frontend_view = state
+        .frontend
+        .presentation_view(state.match_state.session_mode());
     crate::app::presentation::sidebar_render::refresh_sidebar_projection(
         &state.platform,
         &state.renderer,
         &state.diag,
-        &state.frontend,
-        &mut state.match_state,
+        frontend_view,
+        &mut state.match_state.presentation_mut(),
+        rules_source,
+        &state.shell_rules,
         &state.process_assets,
+        &state.strings,
         &mut state.audio,
-        &state.persistence,
+        &state.settings,
     );
     // The incoming chrome owns the footer allowance; refresh its layout
     // before initializing derived geometry, including on a cold/different-side
@@ -365,41 +447,62 @@ pub(crate) fn commit_prepared_load(
     let power_budget = crate::app::presentation::building_anim::power_bar_budget_px(
         &state.platform,
         &state.renderer,
-        &state.frontend.screen,
+        state.frontend.chrome.screen(),
         &state.match_state.match_presentation,
-        &state.persistence,
+        &state.settings,
     );
     state
         .match_state
         .match_presentation
-        .power_bar_anim
+        .sidebar_mut().power_bar_anim_mut()
         .set_max_segments(power_budget);
     log::debug!(
         "Load: restored Power at {power_ms}ms: {:?}",
-        state.match_state.match_presentation.power_bar_anim,
+        state.match_state.match_presentation.sidebar_mut().power_bar_anim_mut(),
     );
     // Apply after the incoming local view, so lock cleanup cannot be undone
     // by the saved targeting/cursor projection.
-    super::sim_tick::apply_trigger_effects(state, &pause_effects);
+    super::sim_tick_driver::apply_trigger_effects(state, &pause_effects);
     // A save carries no client module (RFC 0001 section 10): the restored
     // match reads the mod's and the map's again and installs them as a new
     // match does; `client_on_start` comes with its first frame.
     let ui_sources = match (
         state.process_assets.manager(),
-        state.match_state.loaded_map_source.as_ref(),
+        state.match_state.map_meta.source(),
     ) {
         (Some(assets), Some(map_source)) => crate::app::ui_modules::UiModuleSources::read_restored(
             assets,
             map_source,
             state
-                .platform
-                .game_config
-                .as_ref()
+                .config
+                .game_config()
                 .map(|config| config.paths.ra2_dir.as_path()),
             launch_dir.as_deref(),
         ),
         _ => Default::default(),
     };
-    crate::app::ui_modules::install(state, ui_sources);
+    let mod_key = state
+        .frontend
+        .mods
+        .active()
+        .map(|active| crate::app::mods::name_and_version(active.dir.path(), &active.folder).0)
+        .unwrap_or_else(|| "RA2".to_owned());
+    let frontend = state
+        .frontend
+        .presentation_view(state.match_state.session_mode());
+    let mut ui_ctx = crate::app::ui_modules::UiModuleCtx {
+        platform: &state.platform,
+        config: &state.config,
+        renderer: &state.renderer,
+        diag: &state.diag,
+        frontend,
+        match_state: state.match_state.presentation_mut(),
+        shell_rules: &state.shell_rules,
+        process_assets: &state.process_assets,
+        strings: &state.strings,
+        sfx_player: &mut state.audio.sfx_player,
+        settings: &state.settings,
+    };
+    crate::app::ui_modules::install(&mut ui_ctx, &mod_key, ui_sources);
     log::info!("Load: restored simulation from {}", path.display());
 }

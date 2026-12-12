@@ -29,7 +29,7 @@ pub(in crate::app::shell_wol::live_service) struct RequestOwner(u32);
 impl RequestOwner {
     fn new(service_url: Option<&str>) -> anyhow::Result<Self> {
         // Built-in online play shares the gateway's origin; an external launch
-        // names its match API origin (docs/spawn.md).
+        // names its match API origin (docs/en/spawn.md).
         open(crate::net::udp::browser_proxy_url(), service_url)
             .map(Self)
             .map_err(|_| anyhow::anyhow!("could not initialize the browser lobby transport"))
@@ -56,10 +56,10 @@ async fn reply(promise: js_sys::Promise) -> Result<(u16, String), RequestFailure
     serde_json::from_str(&encoded).map_err(|_| RequestFailure::Status(0))
 }
 
-/// The chooser can ask for public stats before anyone has a session.
-pub(in crate::app::shell_wol) async fn browser_stats()
--> anyhow::Result<crate::app::shell_wol::login_info::LobbyStats> {
-    use crate::app::shell_wol::login_info::{MAX_STATS_BYTES, STATS_PATH};
+/// The sign-in page can ask for public stats before anyone has a session.
+pub async fn browser_stats()
+-> anyhow::Result<crate::app::services_protocol::LobbyStats> {
+    use crate::app::services_protocol::{MAX_STATS_BYTES, STATS_PATH};
     let owner = RequestOwner::new(None)?;
     let (status, body) = reply(fetch(
         owner.0,
@@ -85,8 +85,8 @@ impl Client {
             return Err(RequestFailure::Status(0));
         }
         let body = body.map(Value::to_string);
-        let headers =
-            (path == "/v1/sessions").then(|| json!(sign_in_headers(&self.changes)).to_string());
+        let headers = (path == "/v1/sessions")
+            .then(|| json!(sign_in_headers(&self.build_version, &self.changes)).to_string());
         let (status, body) = reply(fetch(
             self.browser,
             path,
@@ -107,6 +107,7 @@ impl Client {
 }
 
 pub(in crate::app::shell_wol::live_service) fn start(
+    build_version: String,
     input: Receiver<Request>,
     output: Sender<Response>,
     stopping: Arc<AtomicBool>,
@@ -114,7 +115,7 @@ pub(in crate::app::shell_wol::live_service) fn start(
 ) -> anyhow::Result<RequestOwner> {
     let owner = RequestOwner::new(service_url)?;
     let id = owner.0;
-    let client = Client::new(Arc::clone(&stopping), id);
+    let client = Client::new(Arc::clone(&stopping), build_version, id);
     let (jobs, translations) = std::sync::mpsc::channel::<TranslateJob>();
     let mut translator = client.sibling();
     let translated = output.clone();
