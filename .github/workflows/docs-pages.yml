@@ -11,9 +11,8 @@ name: Docs site
 # The old legacy `main:/docs` build does not run this generator.
 #
 # A pull request that touches the docs builds the site without publishing it.
-# The daily run refreshes the Atlas's drift report, which checks the paths and
-# Rust names a page cites against `src/` and the rest of the tree: the path
-# filters leave code changes out.
+# Run manually to refresh the Atlas drift report after code-only changes;
+# the push and pull request path filters are limited to documentation tooling.
 on:
   push:
     branches: [main]
@@ -32,8 +31,6 @@ on:
       - "tools/code_stats.py"
       - "tools/code_stats_shell.html"
       - ".github/workflows/docs-pages.yml"
-  schedule:
-    - cron: "17 2 * * *"
   workflow_dispatch:
 
 permissions:
