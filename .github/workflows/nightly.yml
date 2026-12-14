@@ -1,14 +1,11 @@
 name: Nightly
 
-# A dev build of main every day, through the Release workflow (release.yml): it
+# A manually requested dev build of main, through the Release workflow (release.yml): it
 # builds and tests every platform, publishes the installers as a pre-release
 # with the changes since the previous build, and prunes old dev builds. This
 # workflow only starts it, and skips the day when main has not changed since the
 # newest dev build. First version by HaoJun0823 (#2663).
 on:
-  schedule:
-    # 18:00 UTC. GitHub may start scheduled runs late when it is busy.
-    - cron: '0 18 * * *'
   workflow_dispatch:
 
 permissions:
